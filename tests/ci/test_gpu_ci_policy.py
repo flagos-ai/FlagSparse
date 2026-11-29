@@ -171,3 +171,19 @@ def test_csc_regular_benchmark_forwards_explicit_configuration():
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id == "_time_flagsparse_csc")
     assert any(key.arg == "config" for key in call.keywords)
+
+
+def test_abc_csr_candidates_use_existing_runner_and_accuracy_marker():
+    accuracy = _read(PROJECT_ROOT / "tests/pytest/test_spmv_csr_accuracy.py")
+    names = ("csr_aligned_vector_reduce", "csr_merge_classified_atomic",
+             "csr_rowwindow_smem_reduce", "csr_flat_smem_atomic",
+             "csr_vector_layout_reduce", "csr_static_layout_reduce", "csr_merge_smem_atomic")
+    assert all(name in accuracy for name in names)
+    assert "test_spmv_csr_abc_native" in accuracy and "@pytest.mark.spmv_csr" in accuracy
+    assert "test_spmv_csr_abc_b_shared_exchange" in accuracy
+    benchmark = _read(PROJECT_ROOT / "tests/test_spmv_csr.py")
+    assert "--exclude-tle" in benchmark and "run_type_combo_benchmark" in benchmark
+    runner = _read(PROJECT_ROOT / "run_flagsparse_pytest.py")
+    assert '"tests/test_spmv_csr.py"' in runner and '"--csv-csr"' in runner
+    assert "--op-benchmark-args" in runner and "--pytest-args" in runner
+    assert list((PROJECT_ROOT / "tests").rglob("test_spmv_csr_accuracy.py")) == [PROJECT_ROOT / "tests/pytest/test_spmv_csr_accuracy.py"]

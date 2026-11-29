@@ -124,6 +124,7 @@ def parser():
     p.add_argument(
         "--no-vendor", "--no-cusparse", dest="no_vendor", action="store_true"
     )
+    p.add_argument("--exclude-tle", action="store_true", help="exclude experimental TLE candidates from compare")
     p.add_argument("--fail-fast", action="store_true")
     return p
 
@@ -138,11 +139,15 @@ def choices(value, allowed):
     return names
 
 
-def compare_selection(specs, dtype, op, backend, index_dtype, indptr_dtype):
+def compare_selection(specs, dtype, op, backend, index_dtype, indptr_dtype, exclude_tle=False):
     """Select declared support only; prepare still checks device capabilities."""
     selected, excluded = [], {}
     for spec in specs:
         reasons = []
+        if exclude_tle and spec.get("uses_tle"):
+            reasons.append("excluded TLE")
+        if spec.get("unavailable_reason"):
+            reasons.append(spec["unavailable_reason"])
         for value, key in (
             (dtype, "value_dtypes"),
             (op, "ops"),
@@ -195,6 +200,8 @@ def main(argv=None):
     args.alg = args.alg.strip()
     if args.alg == "all":
         args.alg = "compare"
+    if args.config is not None and (args.alg in ("auto", "compare") or "," in args.alg):
+        p.error("--config requires one explicit algorithm")
     if args.warmup < 0 or args.iters < 1:
         p.error("require warmup >= 0 and iters >= 1")
     if args.locality_diagnostics and not args.csv_csr:
@@ -287,6 +294,7 @@ def main(argv=None):
                             common._backend_name(),
                             index_name,
                             ptr_name,
+                            exclude_tle=args.exclude_tle,
                         )
                         selections[key] = selected
                         print(
@@ -300,6 +308,8 @@ def main(argv=None):
             p.error("no registered algorithms support the selected combinations")
     else:
         explicit_algorithms = choices(args.alg, ("auto",) + registered)
+        if args.exclude_tle and any(fs.get_spmv_csr_algorithm_spec(a).get("uses_tle") for a in explicit_algorithms if a != "auto"):
+            p.error("--exclude-tle conflicts with an explicitly selected TLE algorithm")
     fields = FIELDS + (["process_gpu_ms", "compute_ms", "fused_plan_compute_ms", "init_ms", "producer_ms", "consumer_ms", "medium_consumer_ms", "long_consumer_ms", "consumer_fused_ms", "finish_ms", "scatter_ms", "reduce_ms"] if args.timing else [])
     fields += ["output_reused", "event_time_boundary", "output_allocation_policy", "consumer_timing_scope", "task_diagnostic_status", "task_diagnostic_reason", "task_diagnostic_path",
                "task_diagnostic_runs", "task_queue_order_variants", "timing_samples", "wall_samples"]
@@ -401,11 +411,12 @@ def main(argv=None):
                                 ci, rp = ci.to(getattr(torch, index_name)), rp.to(
                                     getattr(torch, ptr_name)
                                 )
-                                x = torch.randn(
-                                    shape[1] if op == "non" else shape[0],
-                                    dtype=dtype,
-                                    device=device,
-                                )
+                                import hashlib
+                                inner = shape[1] if op == "non" else shape[0]
+                                identity = f"{Path(str(name)).name}:{shape}:{dtype_name}:{op}"
+                                seed = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "little") % (2**63 - 1)
+                                generator = torch.Generator(device="cpu").manual_seed(seed)
+                                x = torch.randn(inner, dtype=dtype, generator=generator).to(device)
                                 ref = golden_csr(data, ci, rp, x, shape, op)
                                 rtol, atol = close_tolerances(dtype)
                                 base.update(m=shape[0], n=shape[1], nnz=data.numel())

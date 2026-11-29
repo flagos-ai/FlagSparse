@@ -22,7 +22,7 @@ import torch
 
 CSR_LOCALITY_FIELDS = ["locality_diagnostic_status", "locality_diagnostic_reason", "locality_diagnostic_path",
                        "locality_summary", "structure_fingerprint", "matrix_fingerprint", "rhs_fingerprint"]
-CSR_EXPERIMENT_FIELDS = ["event_count", "events_per_program", "atomic_scope", "local_ordering_scope",
+CSR_EXPERIMENT_FIELDS = ["compiler_tier", "flagtree_api", "flagtree_version", "tle_module_path", "shared_product_bytes_per_cta", "event_count", "events_per_program", "atomic_scope", "local_ordering_scope",
                          "row_order", "compute_timing_scope"]
 
 
@@ -248,6 +248,38 @@ def csr_tile_structure(indptr, *, tiles=(128, 256, 512, 1024), config=None):
             crossing_row_count=int(np.count_nonzero(parts > 1)),
             predicted_boundary_atomic_updates=int(parts[parts > 1].sum()))
     cfg = config or {}
+    if {"strips_per_program", "events_per_strip"} <= cfg.keys():
+        q = cfg["strips_per_program"] * cfg["events_per_strip"]
+        if type(q) is not int or q <= 0:
+            raise ValueError("event capacity must be a positive integer")
+        total = rows + nnz
+        count = (total + q - 1) // q
+        empty_tiles = single_tiles = single_nnz = 0
+        def corank(diagonal):
+            low, high = np.maximum(diagonal - nnz, 0), np.minimum(diagonal, rows)
+            while np.any(low < high):
+                active = low < high
+                mid = (low + high) // 2
+                boundary = p[np.minimum(mid + 1, rows)]
+                right = boundary < diagonal - mid
+                low = np.where(active & right, mid + 1, low)
+                high = np.where(active & ~right, mid, high)
+            return diagonal - low
+        for first in range(0, count, 65536):
+            diagonal = np.arange(first, min(first + 65536, count), dtype=np.int64) * q
+            begin, end = corank(diagonal), corank(np.minimum(diagonal + q, total))
+            live = begin < end
+            owner0 = np.searchsorted(p, begin, side="right") - 1
+            owner1 = np.searchsorted(p, np.maximum(end - 1, 0), side="right") - 1
+            single = live & (owner0 == owner1)
+            empty_tiles += int(np.count_nonzero(~live))
+            single_tiles += int(np.count_nonzero(single))
+            single_nnz += int((end - begin)[single].sum())
+        result["event_classification"] = dict(
+            events_per_program=q, program_count=count, empty_programs=empty_tiles,
+            single_owner_programs=single_tiles, complex_programs=count - empty_tiles - single_tiles,
+            single_owner_nnz=single_nnz, single_owner_nnz_fraction=single_nnz / nnz if nnz else None,
+            interpretation="CPU structural counts; not time fractions or predicted speedup")
     if "long_row_threshold" in cfg and "segment_nnz" in cfg:
         threshold, segment = cfg["long_row_threshold"], cfg["segment_nnz"]
         if threshold <= 0 or segment <= 0:
@@ -1016,14 +1048,24 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                     rhs = rhs.contiguous() if layout == "row" else rhs.T.contiguous().T
                 supported = query(op=op, dtype=dtype, rhs_dtype=rhs_dtype, out_dtype=output_dtype,
                                   backend=backend, **({"layout": layout} if matrix else {}))
+                excluded_tle = {}
+                if operator == "spmv_csr":
+                    for name in query():
+                        spec = module.get_spmv_csr_algorithm_spec(name)
+                        reason = spec.get("unavailable_reason")
+                        if getattr(args, "exclude_tle", False) and spec.get("uses_tle"):
+                            reason = "excluded TLE"
+                        if reason:
+                            excluded_tle[name] = reason
+                    supported = tuple(name for name in supported if name not in excluded_tle)
                 selected = list(supported) if requested in ("all", "compare") else requested.split(",")
                 if requested in ("all", "compare"):
                     print(f"[compare] {combo} {op}/{op_b} {layout}: {', '.join(selected) or '(none)'}")
                     for name in query():
                         if name not in supported:
-                            print(f"  excluded {name}: unsupported type/op/layout/backend combination")
+                            print(f"  excluded {name}: {excluded_tle.get(name, 'unsupported type/op/layout/backend combination')}")
                 elif requested != "auto" and any(name not in supported for name in selected):
-                    raise ValueError(f"{requested} does not support {combo}, {op}, {layout}, {backend}")
+                    raise ValueError(f"{requested} does not support {combo}, {op}, {layout}, {backend}; {excluded_tle}")
                 for index, ptr in ((i, p) for i in indices for p in (pointers or (i,))):
                     context.update(index_dtype=index, indptr_dtype=ptr)
                     progress("input_transfer", context)

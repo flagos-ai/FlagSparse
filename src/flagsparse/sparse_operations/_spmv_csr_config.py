@@ -18,6 +18,13 @@ NEW_ALGORITHMS += THREE_TIER_ALGORITHMS
 NON_ONLY_ALGORITHMS += THREE_TIER_ALGORITHMS
 EXPERIMENT_ALGORITHMS = ("csr_window_grouped_reduce", "csr_merge_event_atomic")
 NEW_ALGORITHMS += EXPERIMENT_ALGORITHMS
+ABC_A_ALGORITHMS = ("csr_aligned_vector_reduce", "csr_merge_classified_atomic")
+ABC_B_ALGORITHMS = ("csr_rowwindow_smem_reduce", "csr_flat_smem_atomic")
+ABC_C_ALGORITHMS = ("csr_vector_layout_reduce", "csr_static_layout_reduce", "csr_merge_smem_atomic")
+ABC_ALGORITHMS = ABC_A_ALGORITHMS + ABC_B_ALGORITHMS + ABC_C_ALGORITHMS
+TLE_ALGORITHMS = ABC_B_ALGORITHMS + ABC_C_ALGORITHMS
+ABC_ATOMIC_ALGORITHMS = ("csr_merge_classified_atomic", "csr_flat_smem_atomic", "csr_merge_smem_atomic")
+NEW_ALGORITHMS += ABC_ALGORITHMS
 LEGACY_ALGORITHMS = ("legacy_rowpar", "legacy_segbin", "legacy_bucket_vector")
 ALGORITHMS = LEGACY_ALGORITHMS + NEW_ALGORITHMS
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -26,6 +33,93 @@ VALUE_DTYPES = ("float16", "bfloat16", "float32", "float64", "complex64", "compl
 
 class BackendCapabilityUnavailable(NotImplementedError):
     """Known missing/unknown device capability, distinct from an implementation fault."""
+
+
+def abc_tle_reason(alg, *, version=None):
+    """Distribution-only gate: no Triton import or device initialization.
+
+    B deliberately uses the 0.5 common API on both measured compiler families.
+    C is restricted to the reviewed 0.7 family, not an arbitrary newer main.
+    """
+    if alg not in TLE_ALGORITHMS:
+        return None
+    if version is None:
+        from importlib.metadata import PackageNotFoundError, version as installed_version
+        try:
+            version = installed_version("flagtree")
+        except PackageNotFoundError:
+            return "FlagTree is not installed; this algorithm requires TLE"
+    family = ".".join(str(version).split(".")[:2])
+    allowed = ("0.5", "0.7") if alg in ABC_B_ALGORITHMS else ("0.7",)
+    if family not in allowed:
+        return f"{alg} requires FlagTree family {allowed}; installed {version}"
+    return None
+
+
+def abc_config_candidates(alg):
+    if alg == "csr_aligned_vector_reduce":
+        return dict(block_nnz=(128, 256, 512), alignment_nnz=(1, 16, 32, 64))
+    if alg in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
+        return dict(strips_per_program=(32, 64, 128), events_per_strip=(2, 4, 8),
+                    single_row_fastpath=(False, True))
+    if alg in ABC_B_ALGORITHMS:
+        return dict(block_nnz=(128, 256, 512), rows_per_group=(4, 8, 16), lanes_per_row=(4, 8, 16))
+    if alg == "csr_vector_layout_reduce":
+        return dict(block_nnz=(128, 256, 512), layout_mode=("compiler", "explicit"))
+    return dict(rows_per_group=(4, 8, 16), lanes_per_row=(4, 8, 16, 32),
+                layout_mode=("compiler", "explicit"))
+
+
+def resolve_abc_config(alg, caps, config=None):
+    if (caps.backend not in algorithm_spec(alg)["backends"] or not caps.int64 or not caps.reduction
+            or caps.subgroup_width not in (32, 64) or caps.max_threads_per_block <= 0):
+        raise BackendCapabilityUnavailable(f"{alg}: unknown/unsupported launch capabilities")
+    if alg in TLE_ALGORITHMS and caps.subgroup_width != 32:
+        raise BackendCapabilityUnavailable("reviewed NVIDIA TLE layouts require subgroup width 32")
+    if alg == "csr_aligned_vector_reduce":
+        cfg = dict(block_nnz=128, alignment_nnz=32)
+    elif alg in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
+        cfg = dict(strips_per_program=128, events_per_strip=4, single_row_fastpath=True)
+    elif alg in ABC_B_ALGORITHMS:
+        cfg = dict(block_nnz=256, rows_per_group=8, lanes_per_row=8)
+    elif alg == "csr_vector_layout_reduce":
+        cfg = dict(block_nnz=128, layout_mode="explicit")
+    else:
+        cfg = dict(rows_per_group=8, lanes_per_row=8, layout_mode="explicit")
+    warps = [w for w in (1, 2, 4, 8) if w * caps.subgroup_width <= caps.max_threads_per_block]
+    if not warps:
+        raise BackendCapabilityUnavailable("no legal ABC launch")
+    desired = 2 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce", "csr_static_layout_reduce") else 4
+    cfg.update(num_warps=max((w for w in warps if w <= desired), default=min(warps)), num_stages=1)
+    if alg in ABC_ATOMIC_ALGORITHMS:
+        cfg["workspace_limit_bytes"] = 268435456
+    supplied = {} if config is None else config
+    if not isinstance(supplied, dict):
+        raise TypeError("ABC config must be a dictionary")
+    if set(supplied) - set(cfg):
+        raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
+    cfg.update(supplied)
+    for key, value in cfg.items():
+        if key == "single_row_fastpath":
+            if type(value) is not bool:
+                raise ValueError("single_row_fastpath must be boolean")
+        elif key == "layout_mode":
+            if value not in ("compiler", "explicit"):
+                raise ValueError("invalid layout_mode")
+        elif type(value) is not int:
+            raise ValueError(f"{key} must be an integer")
+    for key, candidates in abc_config_candidates(alg).items():
+        if cfg[key] not in candidates:
+            raise ValueError(f"invalid {alg} {key}: {cfg[key]}")
+    if cfg["num_warps"] not in warps or cfg["num_stages"] != 1:
+        raise ValueError("invalid ABC launch")
+    if cfg.get("workspace_limit_bytes", 1) <= 0:
+        raise ValueError("workspace_limit_bytes must be positive")
+    if cfg.get("lanes_per_row", 1) > caps.subgroup_width:
+        raise ValueError("lanes_per_row exceeds subgroup width")
+    if alg == "csr_aligned_vector_reduce" and cfg["block_nnz"] % cfg["alignment_nnz"]:
+        raise ValueError("alignment_nnz must divide block_nnz")
+    return cfg, "explicit" if supplied else "abc-conservative-v1"
 
 
 @dataclass(frozen=True)
@@ -82,6 +176,25 @@ def algorithm_spec(alg):
     if name == "auto":
         raise ValueError("auto is a selection policy, not a concrete algorithm")
     new = name in NEW_ALGORITHMS
+    if name in ABC_ALGORITHMS:
+        atomic = name in ABC_ATOMIC_ALGORITHMS
+        return dict(
+            name=name, implementation_version=1, ops=("non", "trans", "conj"),
+            value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"),
+            indptr_dtypes=("int32", "int64"),
+            backends=("cuda",) if name in TLE_ALGORITHMS else ("cuda", "rocm"),
+            runtime_process=True, runtime_process_ops=("trans", "conj"),
+            transpose_strategy="per_run_csr_rebuild", cross_call_plan_cache=False,
+            capability_requirements=("int64", "reduction") + (("atomic_by_compute_dtype",) if atomic else ()) + (("scan",) if name == "csr_merge_classified_atomic" else ()),
+            compute_dtype="input_dependent",
+            compute_dtype_by_input={dt: compute_dtype(name, dt) for dt in VALUE_DTYPES},
+            half_output_dtypes={dt: (dt, "float32") for dt in ("float16", "bfloat16")},
+            config_candidates=abc_config_candidates(name),
+            uses_tle=name in TLE_ALGORITHMS,
+            compiler_tier="C" if name in ABC_C_ALGORITHMS else "B" if name in ABC_B_ALGORITHMS else "A",
+            flagtree_api="0.7" if name in ABC_C_ALGORITHMS else "0.5-common" if name in ABC_B_ALGORITHMS else None,
+            validation="hardware_unverified",
+        )
     return {
         "name": name,
         "implementation_version": 2 if name == "csr_nnz_local_reduce_atomic" else 1 if name in NON_ONLY_ALGORITHMS + EXPERIMENT_ALGORITHMS else IMPLEMENTATION_VERSION,
@@ -163,9 +276,9 @@ def list_algorithms(op=None, dtype=None, backend=None):
 
 def validate_support(alg, op, dtype, indices_dtype, indptr_dtype, caps):
     spec = algorithm_spec(alg)
-    if alg in ("csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic") and not caps.scan:
+    if alg in ("csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_merge_classified_atomic") and not caps.scan:
         raise BackendCapabilityUnavailable("rowgroup reduction requires scan capability")
-    if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic") + LONGROW_ALGORITHMS:
+    if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic") + LONGROW_ALGORITHMS + ABC_ATOMIC_ALGORITHMS:
         feature = "fp64_atomic" if compute_dtype(alg, dtype) in ("float64", "complex128") else "fp32_atomic"
         if getattr(caps, feature) is not True:
             raise BackendCapabilityUnavailable(f"{alg} requires known {feature} capability")
@@ -418,6 +531,9 @@ def fused_static_queue_capacity(rows, nnz, config, dtype):
 def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_nnz=0):
     if config is not None and not isinstance(config, dict):
         raise TypeError("CSR SpMV config must be a dictionary")
+    if alg in ABC_ALGORITHMS:
+        cfg, source = resolve_abc_config(alg, caps, config)
+        return (cfg, source, []) if return_rejections else (cfg, source)
     if alg in EXPERIMENT_ALGORITHMS:
         if (caps.backend not in ("cuda", "rocm") or caps.subgroup_width not in (32, 64)
                 or not caps.int64 or not caps.reduction

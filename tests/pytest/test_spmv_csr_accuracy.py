@@ -549,7 +549,7 @@ def test_spmv_csr_new_fallback_preserves_selection(alg, dtype, op, monkeypatch):
     data, col, ptr, x, shape = _native_case([0, 3, 65], dtype, torch.int64, torch.int64)
     if op != "non":
         x = _make_x(shape[0], dtype, data.device)
-    config = ({"window_rows": 32} if alg == "csr_window_grouped_reduce"
+    config = (None if alg in spmv_mod._csr_config.ABC_ALGORITHMS else {"window_rows": 32} if alg == "csr_window_grouped_reduce"
               else {"strips_per_program": 32} if alg == "csr_merge_event_atomic"
               else {"window_rows": 128} if alg == "csr_row_refill_reduce"
               else {"block_nnz": 64} if alg == "csr_rowgroup_stream_reduce"
@@ -562,8 +562,8 @@ def test_spmv_csr_new_fallback_preserves_selection(alg, dtype, op, monkeypatch):
               else {"block_nnz": 16} if alg == "csr_row_static_tile"
               else {"row_vector": {"block_nnz": 64}})
     prepared = _new_prepared(data, col, ptr, shape, alg, config=config, op=op)
-    if alg in spmv_mod._csr_config.LONGROW_ALGORITHMS + spmv_mod._csr_config.ROWQUEUE_ALGORITHMS + spmv_mod._csr_config.COOPERATIVE_ALGORITHMS + spmv_mod._csr_config.THREE_TIER_ALGORITHMS + ("csr_nnz_local_reduce_atomic",) + spmv_mod._csr_config.EXPERIMENT_ALGORITHMS:
-        name = {"csr_window_grouped_reduce": "run_window_or_merge", "csr_merge_event_atomic": "run_window_or_merge",
+    if alg in spmv_mod._csr_config.LONGROW_ALGORITHMS + spmv_mod._csr_config.ROWQUEUE_ALGORITHMS + spmv_mod._csr_config.COOPERATIVE_ALGORITHMS + spmv_mod._csr_config.THREE_TIER_ALGORITHMS + ("csr_nnz_local_reduce_atomic",) + spmv_mod._csr_config.EXPERIMENT_ALGORITHMS + spmv_mod._csr_config.ABC_ALGORITHMS:
+        name = "run_abc" if alg in spmv_mod._csr_config.ABC_ALGORITHMS else {"csr_window_grouped_reduce": "run_window_or_merge", "csr_merge_event_atomic": "run_window_or_merge",
                 "csr_longrow_queue_atomic": "run_longrow_queue", "csr_longrow_grid_atomic": "run_longrow_grid",
                 "csr_nnz_local_reduce_atomic": "run_nnz_local_reduce", "csr_short_rowqueue_vector": "run_short_rowqueue",
                 "csr_short_rowqueue_strided_vector": "run_short_rowqueue_strided",
@@ -2646,3 +2646,223 @@ def test_spmv_csr_window_merge_mixed_fallback(alg, dtype, op, monkeypatch):
             spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
     except BackendCapabilityUnavailable as exc:
         pytest.skip(str(exc))
+
+
+_ABC_CONFIGS = [
+    pytest.param("csr_aligned_vector_reduce", None, id="abc_a-aligned"),
+    pytest.param("csr_merge_classified_atomic", None, id="abc_a-classified"),
+    pytest.param("csr_rowwindow_smem_reduce", None, id="abc_b-rowwindow"),
+    pytest.param("csr_flat_smem_atomic", None, id="abc_b-flat"),
+    pytest.param("csr_vector_layout_reduce", None, id="abc_c-vector"),
+    pytest.param("csr_static_layout_reduce", None, id="abc_c-static"),
+    pytest.param("csr_merge_smem_atomic", None, id="abc_c-merge"),
+]
+if not _MIXED_QUICK_MODE:
+    _ABC_CONFIGS += [
+        pytest.param("csr_aligned_vector_reduce", dict(alignment_nnz=1), id="abc_a-unaligned"),
+        pytest.param("csr_aligned_vector_reduce", dict(block_nnz=512, alignment_nnz=64), id="abc_a-aligned-wide"),
+        pytest.param("csr_merge_classified_atomic", dict(single_row_fastpath=False), id="abc_a-no-fastpath"),
+        pytest.param("csr_merge_classified_atomic", dict(strips_per_program=32, events_per_strip=8), id="abc_a-c32-l8"),
+        pytest.param("csr_rowwindow_smem_reduce", dict(block_nnz=128, rows_per_group=16, lanes_per_row=4), id="abc_b-rowwindow-small"),
+        pytest.param("csr_flat_smem_atomic", dict(block_nnz=512, rows_per_group=4, lanes_per_row=16), id="abc_b-flat-large"),
+        pytest.param("csr_vector_layout_reduce", dict(layout_mode="compiler"), id="abc_c-vector-compiler"),
+        pytest.param("csr_static_layout_reduce", dict(layout_mode="compiler"), id="abc_c-static-compiler"),
+        pytest.param("csr_static_layout_reduce", dict(rows_per_group=4, lanes_per_row=32), id="abc_c-static-wide"),
+        pytest.param("csr_merge_smem_atomic", dict(single_row_fastpath=False), id="abc_c-no-fastpath"),
+        pytest.param("csr_merge_smem_atomic", dict(strips_per_program=32, events_per_strip=8), id="abc_c-c32-l8"),
+    ]
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES)
+@pytest.mark.parametrize("alg,config", _ABC_CONFIGS)
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+@pytest.mark.parametrize("case", ["boundary", "empty_rows"] if _MIXED_QUICK_MODE else ["boundary", "zero_rows", "zero_cols", "empty_rows"])
+@pytest.mark.parametrize("index_pair", [(torch.int64, torch.int32)] if _MIXED_QUICK_MODE else [
+    (torch.int32, torch.int32), (torch.int64, torch.int32),
+    (torch.int32, torch.int64), (torch.int64, torch.int64),
+])
+def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_pair,
+                                      monkeypatch, record_property):
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+
+    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    if reason:
+        pytest.skip(reason)
+    if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
+        pytest.skip("ABC backend profile unavailable")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("window/merge must not create a global split/bucket/queue plan")
+    for name in ("build_plan", "run_nnz_local_reduce", "run_three_tier_fused_static", "run_window_or_merge"):
+        monkeypatch.setattr(kernels, name, forbidden)
+    lengths = ([0] * 17 + [1, 2, 3, 4, 7, 8, 9, 31, 63, 64, 127, 128, 255, 256, 257, 2049, 0, 1]
+               if case == "boundary" else [] if case == "zero_rows" else [0] * 35)
+    if case == "boundary" and not _MIXED_QUICK_MODE:
+        lengths += [65537] + [0] * 129 + [1, 257, 0, 1]
+    a, i, p, _, shape = _native_case(lengths, dtype, *index_pair, n=0 if case == "zero_cols" else 19)
+    values = (torch.arange(a.numel(), device=a.device) % 7 - 3).float() / 16
+    a.copy_((torch.complex(values, values.flip(0) / 2) if dtype.is_complex else values).to(dtype))
+    inner, outer = (shape[1], shape[0]) if op == "non" else (shape[0], shape[1])
+    x_storage = torch.empty(inner * 3, dtype=dtype, device=a.device)
+    x = x_storage[::3]
+    xv = (torch.arange(inner, device=a.device) % 5 - 2).float() / 8
+    x.copy_((torch.complex(xv, xv.flip(0) / 2 + .25) if dtype.is_complex else xv).to(dtype))
+    originals = [t.clone() for t in (a, i, p, x)]
+    backing = torch.full((outer * 3,), float("nan"), dtype=output_dtype, device=a.device)
+    out = backing[::3]
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype), output_dtype=str(output_dtype),
+                           compute_dtype=spmv_mod._csr_config.compute_dtype(alg, dtype), opA=op, opB="non", config=config).items():
+        record_property(key, value)
+    try:
+        prepared = _new_prepared(a, i, p, shape, alg, op=op, config=config)
+        rtol, atol = close_tolerances(output_dtype)
+        ref_type = torch.complex128 if dtype.is_complex else torch.float64
+        for timing in (False, True):
+            out.fill_(float("nan"))
+            actual, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, timing=timing, return_meta=True)
+            expected = golden_csr(a.to(ref_type), i, p, x.to(ref_type), shape, op).to(output_dtype)
+            torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+            assert actual is out and meta["alg_resolved"] == alg
+            assert meta["ms"] == meta["gpu_ms"] + meta["process_cpu_ms"]
+            assert meta["process_cpu_ms"] == 0 and meta["descriptor_peak_bytes"] == 0
+            assert meta["y_stride"] == (3,)
+            if op == "non" and timing:
+                assert meta["process_gpu_ms"] == 0
+            spec = spmv_mod.get_spmv_csr_algorithm_spec(alg)
+            assert meta["compiler_tier"] == spec["compiler_tier"]
+            assert meta["execution_path"] == "native_" + alg
+            assert meta["validation"] == "hardware_unverified"
+            if spec["uses_tle"]:
+                assert meta["flagtree_version"] and meta["tle_module_path"]
+            if alg not in spmv_mod._csr_config.ABC_ATOMIC_ALGORITHMS:
+                assert meta["workspace_peak_bytes"] == 0 and meta["atomic_scope"] == "none"
+        direct = spmv_mod.flagsparse_spmv_csr(a, i, p, x, shape, alg=alg, config=config, op=op, out_dtype=output_dtype)
+        torch.testing.assert_close(direct, out, rtol=rtol, atol=atol)
+        with pytest.raises(ValueError, match="op"):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, op="non" if op != "non" else "trans")
+        with pytest.raises(ValueError):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, alg="row_vector")
+        if outer and a.numel() >= outer:
+            with pytest.raises(ValueError, match="overlap"):
+                spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=a[:outer])
+        if case == "boundary":
+            # Reuse prepared with changed values: there is no cached ordering or event plan.
+            a.neg_()
+            changed = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out_dtype=output_dtype)
+            torch.testing.assert_close(changed, -out, rtol=rtol, atol=atol)
+            a.neg_()
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
+    for value, original in zip((a, i, p, x), originals):
+        torch.testing.assert_close(value, original, rtol=0, atol=0)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", [pytest.param(a, id="abc_" + spmv_mod.get_spmv_csr_algorithm_spec(a)["compiler_tier"].lower() + "-" + a) for a in spmv_mod._csr_config.ABC_ALGORITHMS])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["mixed-f16", "mixed-bf16"])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_csr_abc_wide_output(alg, dtype, op, record_property):
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    if reason:
+        pytest.skip(reason)
+    if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
+        pytest.skip("ABC backend profile unavailable")
+    a, i, p, x, shape = _native_case([2, 0, 33], dtype, torch.int64, torch.int32, n=3)
+    increment = 2.0 ** (-12 if dtype == torch.float16 else -8)
+    a.zero_(); i.zero_(); x.fill_(1)
+    a[0], a[1], a[2], a[3] = 1, increment, 1, increment
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype), output_dtype="torch.float32",
+                           compute_dtype="float32", opA=op, opB="non").items():
+        record_property(key, value)
+    try:
+        prepared = _new_prepared(a, i, p, shape, alg, op=op)
+        actual = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out_dtype=torch.float32)
+        expected = golden_csr(a.double(), i, p, x.double(), shape, op).float()
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        assert bool((actual != actual.to(dtype).float()).any())
+        with pytest.raises(ValueError, match="out"):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=actual, out_dtype=dtype)
+        if alg in spmv_mod._csr_config.ABC_ATOMIC_ALGORITHMS:
+            limited = _new_prepared(a, i, p, shape, alg, op=op, config=dict(workspace_limit_bytes=1))
+            with pytest.raises(ValueError, match="workspace"):
+                spmv_mod.flagsparse_spmv_csr_run(limited, x)  # half output needs FP32 scratch
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", [pytest.param(a, id="abc_" + spmv_mod.get_spmv_csr_algorithm_spec(a)["compiler_tier"].lower() + "-" + a) for a in spmv_mod._csr_config.ABC_ALGORITHMS])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["mixed-f16", "mixed-bf16"])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_csr_abc_mixed_fallback(alg, dtype, op, monkeypatch):
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    if reason:
+        pytest.skip(reason)
+    if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
+        pytest.skip("ABC backend profile unavailable")
+    a, i, p, _, shape = _native_case([0, 7, 65], dtype, torch.int64, torch.int64, n=19)
+    x = torch.full((shape[1] if op == "non" else shape[0],), .25, dtype=dtype, device=a.device)
+    a.fill_(.125)
+    outer = shape[0] if op == "non" else shape[1]
+    out = torch.empty(2 * outer, dtype=torch.float32, device=a.device)[::2]
+    original = kernels.run_abc
+    def require_i32(route, vector, output, timing, phase):
+        if route.kernel_indices.dtype == torch.int64:
+            raise RuntimeError("unsupported int64 kernel indices")
+        assert route.alg == alg and route.config == prepared.config
+        assert output is out and output.dtype == torch.float32
+        return original(route, vector, output, timing, phase)
+    monkeypatch.setattr(kernels, "run_abc", require_i32)
+    try:
+        prepared = _new_prepared(a, i, p, shape, alg, op=op)
+        result, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, return_meta=True)
+        assert result is out and meta["alg_resolved"] == alg and meta["index_fallback_applied"]
+        expected = golden_csr(a.double(), i, p, x.double(), shape, op).float()
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        prepared.index_fallback_policy = "strict"
+        with pytest.raises(RuntimeError, match="unsupported int64"):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["regular-f32", "regular-f64"])
+def test_spmv_csr_abc_b_shared_exchange(dtype):
+    """Different producer/consumer indices across warps, including buffer reuse."""
+    import triton
+    import triton.language as tl
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    if spmv_mod._backend_name() != "cuda":
+        pytest.skip("reviewed TLE profile is NVIDIA only")
+    try:
+        kernels.prepare_abc_environment("csr_rowwindow_smem_reduce")
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    import triton.experimental.tle.language as tle
+
+    @triton.jit
+    def exchange(Y, FP64: tl.constexpr):
+        if FP64:
+            buf = tle.gpu.alloc([256], tl.float64, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+        else:
+            buf = tle.gpu.alloc([256], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+        lane = tl.arange(0, 256)
+        for iteration in range(3):
+            tl.store(tle.gpu.local_ptr(buf, [lane]), lane + iteration * 1024)
+            tl.debug_barrier()
+            other = (lane * 17 + 53) % 256
+            value = tl.load(tle.gpu.local_ptr(buf, [other]))
+            tl.store(Y + iteration * 256 + lane, value)
+            tl.debug_barrier()
+    result = torch.empty(3 * 256, dtype=dtype, device=accelerator_device())
+    exchange[(1,)](result, dtype == torch.float64, num_warps=4, num_stages=1)
+    expected = torch.cat([((torch.arange(256) * 17 + 53) % 256) + k * 1024 for k in range(3)]).to(dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)

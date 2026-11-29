@@ -466,7 +466,8 @@ class ConfigPolicy(unittest.TestCase):
                 self.assertNotIn(alg, policy.list_algorithms(dtype="float32"))
                 self.assertIn(alg, policy.list_algorithms(dtype="bfloat16", backend="rocm"))
                 continue
-            self.assertEqual(alg in policy.list_algorithms("non", "torch.float32", "rocm"), "non" in policy.algorithm_spec(alg)["ops"])
+            self.assertEqual(alg in policy.list_algorithms("non", "torch.float32", "rocm"),
+                             "non" in policy.algorithm_spec(alg)["ops"] and "rocm" in policy.algorithm_spec(alg)["backends"])
             self.assertEqual(alg in policy.list_algorithms("trans", "float32", "cuda"),
                              "trans" in policy.algorithm_spec(alg)["ops"])
             self.assertEqual(alg in policy.list_algorithms("non", "complex64", "cuda"), "non" in policy.algorithm_spec(alg)["ops"])
@@ -1770,3 +1771,119 @@ def test_csr_locality_models_preserve_duplicates_and_actual_adjacent_windows():
     assert empty["summary"]["sampled_windows"] == 0 and empty["summary"]["grouped_position_ratio"] is None
     with unittest.TestCase().assertRaises(ValueError):
         model([0, 1], [2], (1, 2))
+
+
+
+def test_abc_contracts_versions_and_configuration_isolation():
+    from dataclasses import replace
+    caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
+                              scan=True, fp32_atomic=True, fp64_atomic=True)
+    for alg in policy.ABC_ALGORITHMS:
+        spec = policy.algorithm_spec(alg)
+        cfg, source = policy.resolve_config(alg, caps)
+        assert source == "abc-conservative-v1" and cfg["num_stages"] == 1
+        assert spec["ops"] == ("non", "trans", "conj")
+        assert spec["value_dtypes"] == policy.VALUE_DTYPES and spec["validation"] == "hardware_unverified"
+        for dtype in policy.VALUE_DTYPES:
+            for op in spec["ops"]:
+                policy.validate_support(alg, op, dtype, "int64", "int32", caps)
+        for invalid in ({"num_stages": 2}, {"num_warps": 3}, {"unused": 1}, {"num_warps": True}):
+            with unittest.TestCase().assertRaises(ValueError):
+                policy.resolve_config(alg, caps, invalid)
+        with unittest.TestCase().assertRaises(ValueError):
+            policy.assert_route_match(alg, cfg, "row_vector", None, caps)
+        with unittest.TestCase().assertRaises(policy.BackendCapabilityUnavailable):
+            policy.validate_support(alg, "non", "float32", "int32", "int32", replace(caps, fp64=False))
+        if alg in policy.TLE_ALGORITHMS:
+            assert policy.abc_tle_reason(alg, version="0.7.0") is None
+            assert policy.abc_tle_reason(alg, version="0.8.0")
+            assert policy.abc_tle_reason(alg, version="0.4.0")
+            if alg in policy.ABC_C_ALGORITHMS:
+                assert policy.abc_tle_reason(alg, version="0.5.0")
+            else:
+                assert policy.abc_tle_reason(alg, version="0.5.0") is None
+            with unittest.TestCase().assertRaises(policy.BackendCapabilityUnavailable):
+                policy.resolve_config(alg, replace(caps, backend="rocm", subgroup_width=64))
+        else:
+            assert policy.abc_tle_reason(alg, version="no-flagtree") is None
+            policy.resolve_config(alg, replace(caps, backend="rocm", subgroup_width=64))
+        if alg in policy.ABC_ATOMIC_ALGORITHMS:
+            with unittest.TestCase().assertRaises(policy.BackendCapabilityUnavailable):
+                policy.validate_support(alg, "non", "float32", "int32", "int32", replace(caps, fp64_atomic=None))
+        else:
+            policy.validate_support(alg, "non", "float16", "int32", "int32", replace(caps, fp32_atomic=False))
+    for alg, invalid in (("csr_aligned_vector_reduce", {"alignment_nnz": 3}),
+                         ("csr_merge_classified_atomic", {"single_row_fastpath": 1}),
+                         ("csr_flat_smem_atomic", {"workspace_limit_bytes": 0}),
+                         ("csr_rowwindow_smem_reduce", {"layout_mode": "explicit"}),
+                         ("csr_static_layout_reduce", {"layout_mode": "guess"})):
+        with unittest.TestCase().assertRaises(ValueError):
+            policy.resolve_config(alg, caps, invalid)
+
+
+def test_abc_dispatch_lazy_import_and_old_kernel_isolation():
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = {n.name: ast.unparse(n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    runtime = functions["run_abc"]
+    for kernel in ("abc_aligned_vector_kernel", "abc_merge_classified_kernel", "abc_rowwindow_smem_kernel",
+                   "abc_flat_smem_kernel", "abc_vector_layout_kernel", "abc_static_layout_kernel", "abc_merge_smem_kernel"):
+        assert kernel in runtime and kernel in functions
+    for forbidden in (".item(", "build_plan(", "run_window_or_merge(", "prepare_abc_environment("):
+        assert forbidden not in runtime
+    for name in ("abc_rowwindow_smem_kernel", "abc_flat_smem_kernel", "abc_merge_smem_kernel"):
+        assert "tl.debug_barrier()" in functions[name]
+        assert "set_layout" not in functions[name]
+    assert "_merge_event_scan" in functions["abc_merge_classified_kernel"]
+    assert "_abc_tle" not in functions["abc_aligned_vector_kernel"]
+    assert "_abc_tle" not in functions["abc_merge_classified_kernel"]
+    assert not any(isinstance(n, (ast.Import, ast.ImportFrom)) and "tle" in ast.unparse(n) for n in tree.body)
+    assert "PackageNotFoundError" not in functions["run_abc"]
+    public = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
+    route = ast.unparse(next(n for n in public.body if isinstance(n, ast.FunctionDef) and n.name == "_execute_spmv_route"))
+    assert route.index("if needs_process:") < route.index("if alg in _csr_config.ABC_ALGORITHMS:")
+    assert "run_abc(execution, x, out, timing, _spmv_phase)" in route
+    exports = next(n.value for n in public.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "SPMV_CSR_NEW_ALGORITHMS" for t in n.targets))
+    assert set(policy.ABC_ALGORITHMS) <= set(ast.literal_eval(exports))
+    for path in ("ops_support.py", "conf/operators.yaml", "tests/ci/test_gpu_ci_policy.py"):
+        text = (ROOT / path).read_text(encoding="utf-8")
+        assert all(alg in text for alg in policy.ABC_ALGORITHMS)
+
+
+def test_abc_compare_version_exclusion_and_explicit_config_rule():
+    # AST extraction of the pure selection helper does not import the benchmark.
+    tree = ast.parse((ROOT / "tests/test_spmv_csr.py").read_text(encoding="utf-8"))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compare_selection")
+    namespace = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "abc_selection", "exec"), namespace)
+    specs = [policy.algorithm_spec(name) for name in policy.ABC_ALGORITHMS]
+    for spec in specs:
+        spec["unavailable_reason"] = policy.abc_tle_reason(spec["name"], version="0.5.0")
+    selected, excluded = namespace["compare_selection"](specs, "float16", "non", "cuda", "int32", "int64")
+    assert set(selected) == set(policy.ABC_A_ALGORITHMS + policy.ABC_B_ALGORITHMS)
+    assert set(excluded) == set(policy.ABC_C_ALGORITHMS)
+    selected, _ = namespace["compare_selection"](specs, "float16", "non", "cuda", "int32", "int64", exclude_tle=True)
+    assert tuple(selected) == policy.ABC_A_ALGORITHMS
+    text = (ROOT / "tests/benchmark_utils.py").read_text(encoding="utf-8")
+    assert 'getattr(args, "exclude_tle", False)' in text and 'excluded_tle.get(name' in text
+
+
+def test_abc_event_diagnostic_counts_match_explicit_stable_merge():
+    import numpy as np
+    tree = ast.parse((ROOT / "tests/benchmark_utils.py").read_text(encoding="utf-8"))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "csr_tile_structure")
+    namespace = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "abc_structure", "exec"), namespace)
+    for lengths in ([], [0] * 9, [0, 3, 0, 0, 11, 0, 1], [37], [1] * 25):
+        ptr = np.concatenate(([0], np.cumsum(lengths)))
+        events = sorted([(int(end), 0, r) for r, end in enumerate(ptr[1:])] +
+                        [(j, 1, int(np.searchsorted(ptr, j, side="right") - 1)) for j in range(int(ptr[-1]))])
+        empty = single = single_nnz = 0
+        for offset in range(0, len(events), 8):
+            owners = [owner for _, kind, owner in events[offset:offset + 8] if kind == 1]
+            empty += not owners
+            if owners and len(set(owners)) == 1:
+                single += 1
+                single_nnz += len(owners)
+        result = namespace["csr_tile_structure"](ptr, config=dict(strips_per_program=4, events_per_strip=2))
+        counts = result["event_classification"]
+        assert (counts["empty_programs"], counts["single_owner_programs"], counts["single_owner_nnz"]) == (empty, single, single_nnz)

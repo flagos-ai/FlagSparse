@@ -2322,3 +2322,416 @@ def subgroup_pair_mixed_kernel(A, I, P, X, Y, M, XS, YS,
         if CHUNKS == 2:
             acc0 += acc1
         tl.store(Y + row * YS, tl.sum(acc0, 1), valid)
+
+
+# A/B/C are independent candidates. No TLE import is needed for ordinary Triton.
+_abc_tle = None
+
+
+def prepare_abc_environment(alg):
+    from . import _spmv_csr_config as policy
+    if alg not in policy.TLE_ALGORITHMS:
+        return dict(compiler_tier="A", flagtree_api=None)
+    reason = policy.abc_tle_reason(alg)
+    if reason:
+        raise policy.BackendCapabilityUnavailable(reason)
+    if ".".join(triton.__version__.split(".")[:2]) != "3.6":
+        raise RuntimeError(f"reviewed FlagTree TLE package requires Triton 3.6; imported {triton.__version__} from {triton.__file__}")
+    from importlib import import_module
+    from importlib.metadata import version
+    global _abc_tle
+    if _abc_tle is None:
+        # A broken installation is an error, not an unsupported-device skip.
+        _abc_tle = import_module("triton.experimental.tle.language")
+    required = ("alloc", "local_ptr", "smem")
+    if alg in policy.ABC_C_ALGORITHMS:
+        required += ("set_layout", "BlockEncoding")
+    missing = [name for name in required if not hasattr(_abc_tle.gpu, name)]
+    if missing:
+        raise RuntimeError(f"FlagTree {version('flagtree')} lacks declared TLE APIs: {missing}")
+    return dict(compiler_tier="C" if alg in policy.ABC_C_ALGORITHMS else "B",
+                flagtree_api=policy.algorithm_spec(alg)["flagtree_api"],
+                flagtree_version=version("flagtree"), triton_version=triton.__version__,
+                tle_module_path=_abc_tle.__file__)
+
+
+def prepare_abc_layout(alg, config):
+    """Immutable launch metadata, created at prepare just like the 0.7 examples."""
+    if config.get("layout_mode") != "explicit":
+        return None
+    if alg == "csr_vector_layout_reduce":
+        return _abc_tle.gpu.BlockEncoding([1], [32], [config["num_warps"]], [0])
+    if alg == "csr_static_layout_reduce":
+        v = config["lanes_per_row"]
+        return _abc_tle.gpu.BlockEncoding([1, 1], [32 // v, v], [config["num_warps"], 1], [1, 0])
+    raise ValueError(f"layout config is not defined for {alg}")
+
+
+@triton.jit
+def abc_aligned_vector_kernel(A, I, P, X, Y, M, XS, YS,
+                              K: tl.constexpr, D: tl.constexpr,
+                              COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.load(P + row).to(tl.int64)
+    stop = tl.load(P + row + 1).to(tl.int64)
+    base = start // D * D
+    lane = tl.arange(0, K).to(tl.int64)
+    re, im = tl.zeros((K,), ACC), tl.zeros((K,), ACC)
+    for b in range(base, stop, K):
+        pos = b + lane
+        pr, pi = _short_row_product(A, I, X, pos, (pos >= start) & (pos < stop), XS, COMPLEX, ACC)
+        re += pr
+        if COMPLEX:
+            im += pi
+    _csr_direct_store(Y, row, tl.sum(re, 0), tl.sum(im, 0), row < M, YS, COMPLEX)
+
+
+@triton.jit
+def _abc_allocate(T: tl.constexpr, ACC: tl.constexpr):
+    # 0.5 checks dtype before unwrapping constexpr: use literal dtype branches.
+    if ACC == tl.float64:
+        return _abc_tle.gpu.alloc([T], tl.float64, scope=_abc_tle.gpu.smem,
+                                  nv_mma_shared_layout=False)
+    return _abc_tle.gpu.alloc([T], tl.float32, scope=_abc_tle.gpu.smem,
+                              nv_mma_shared_layout=False)
+
+
+@triton.jit
+def abc_rowwindow_smem_kernel(A, I, P, X, Y, M, XS, YS,
+                              T: tl.constexpr, R: tl.constexpr, V: tl.constexpr,
+                              COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    first = tl.program_id(0).to(tl.int64) * R
+    row = first + tl.arange(0, R).to(tl.int64)
+    start = tl.load(P + row, row < M, 0).to(tl.int64)
+    stop = tl.load(P + row + 1, row < M, 0).to(tl.int64)
+    begin = tl.load(P + first).to(tl.int64)
+    end = tl.load(P + tl.minimum(first + R, M)).to(tl.int64)
+    lane = tl.arange(0, V).to(tl.int64)
+    tile = tl.arange(0, T).to(tl.int64)
+    sr = _abc_allocate(T, ACC)
+    if COMPLEX:
+        si = _abc_allocate(T, ACC)
+    re, im = tl.zeros((R, V), ACC), tl.zeros((R, V), ACC)
+    for b in range(begin, end, T):
+        e = tl.minimum(b + T, end)
+        pr, pi = _short_row_product(A, I, X, b + tile, b + tile < e, XS, COMPLEX, ACC)
+        tl.store(_abc_tle.gpu.local_ptr(sr, [tile]), pr)
+        if COMPLEX:
+            tl.store(_abc_tle.gpu.local_ptr(si, [tile]), pi)
+        tl.debug_barrier()
+        lo, hi = tl.maximum(start, b), tl.minimum(stop, e)
+        length = tl.maximum(hi - lo, 0)
+        for q in range(tl.cdiv(tl.max(length, 0), V)):
+            pos = lo[:, None] + q * V + lane[None, :]
+            valid = (row[:, None] < M) & (pos < hi[:, None])
+            offset = tl.minimum(tl.maximum(pos - b, 0), T - 1)
+            re += tl.load(_abc_tle.gpu.local_ptr(sr, [offset]), valid, 0)
+            if COMPLEX:
+                im += tl.load(_abc_tle.gpu.local_ptr(si, [offset]), valid, 0)
+        tl.debug_barrier()
+    _csr_direct_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M, YS, COMPLEX)
+
+
+@triton.jit
+def abc_flat_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
+                         T: tl.constexpr, R: tl.constexpr, V: tl.constexpr,
+                         COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    b = tl.program_id(0).to(tl.int64) * T
+    e = tl.minimum(b + T, Z)
+    edges = tl.where(tl.arange(0, 2) == 0, b, e - 1)
+    owners = _nnz_local_owner(P, edges, tl.full((2,), True, tl.int1), 0, M - 1, 2)
+    first, last = tl.min(owners, 0), tl.max(owners, 0)
+    tile = tl.arange(0, T).to(tl.int64)
+    pr, pi = _short_row_product(A, I, X, b + tile, b + tile < e, XS, COMPLEX, ACC)
+    if first == last:
+        _nnz_local_write(Y, first, tl.sum(pr, 0), tl.sum(pi, 0), True, False, YS, COMPLEX, False)
+    else:
+        sr = _abc_allocate(T, ACC)
+        if COMPLEX:
+            si = _abc_allocate(T, ACC)
+        tl.store(_abc_tle.gpu.local_ptr(sr, [tile]), pr)
+        if COMPLEX:
+            tl.store(_abc_tle.gpu.local_ptr(si, [tile]), pi)
+        tl.debug_barrier()
+        lane = tl.arange(0, V).to(tl.int64)
+        for r0 in range(first, last + 1, R):
+            row = r0 + tl.arange(0, R).to(tl.int64)
+            valid = (row <= last) & (row < M)
+            start = tl.load(P + row, valid, 0).to(tl.int64)
+            stop = tl.load(P + row + 1, valid, 0).to(tl.int64)
+            lo, hi = tl.maximum(start, b), tl.minimum(stop, e)
+            length = tl.maximum(hi - lo, 0)
+            re, im = tl.zeros((R, V), ACC), tl.zeros((R, V), ACC)
+            for q in range(tl.cdiv(tl.max(length, 0), V)):
+                pos = lo[:, None] + q * V + lane[None, :]
+                mask = valid[:, None] & (pos < hi[:, None])
+                offset = tl.minimum(tl.maximum(pos - b, 0), T - 1)
+                re += tl.load(_abc_tle.gpu.local_ptr(sr, [offset]), mask, 0)
+                if COMPLEX:
+                    im += tl.load(_abc_tle.gpu.local_ptr(si, [offset]), mask, 0)
+            _nnz_local_write(Y, row, tl.sum(re, 1), tl.sum(im, 1), valid & (length > 0),
+                             False, YS, COMPLEX, False)
+        tl.debug_barrier()
+
+
+@triton.jit
+def _abc_event_consume(P, Y, PR, PI, PB, START, M, Z, YS,
+                       C: tl.constexpr, L: tl.constexpr,
+                       COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    Q: tl.constexpr = C * L
+    total = tl.cast(M, tl.int64) + tl.cast(Z, tl.int64)
+    diagonal = tl.minimum(START + tl.arange(0, C).to(tl.int64) * L, total)
+    row, pos = _merge_event_corank(P, diagonal, M, Z, C)
+    re, im = tl.zeros((C,), ACC), tl.zeros((C,), ACC)
+    has = tl.full((C,), False, tl.int1)
+    for step in tl.static_range(L):
+        active = diagonal + step < total
+        stop = tl.load(P + row + 1, active & (row < M), 0).to(tl.int64)
+        boundary = active & (row < M) & (stop <= pos)
+        nz = active & ~boundary & (pos < Z)
+        _nnz_local_write(Y, row, re, im, boundary & has, False, YS, COMPLEX, False)
+        offset = tl.minimum(tl.maximum(pos - PB, 0), Q - 1).to(tl.int32)
+        vr = tl.load(PR + offset, nz, 0)
+        if COMPLEX:
+            vi = tl.load(PI + offset, nz, 0)
+        re = tl.where(boundary, 0.0, re) + tl.where(nz, vr, 0.0)
+        if COMPLEX:
+            im = tl.where(boundary, 0.0, im) + tl.where(nz, vi, 0.0)
+        has = (has & ~boundary) | nz
+        row += boundary.to(tl.int64)
+        pos += nz.to(tl.int64)
+    _nnz_local_write(Y, row, re, im, has & (row < M), False, YS, COMPLEX, False)
+
+
+@triton.jit
+def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
+                                C: tl.constexpr, L: tl.constexpr, FAST: tl.constexpr,
+                                COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    Q: tl.constexpr = C * L
+    start = tl.program_id(0).to(tl.int64) * Q
+    total = tl.cast(M, tl.int64) + tl.cast(Z, tl.int64)
+    edges = tl.minimum(start + tl.arange(0, 2).to(tl.int64) * Q, total)
+    er, ep = _merge_event_corank(P, edges, M, Z, 2)
+    pb, pe = tl.min(ep, 0), tl.max(ep, 0)
+    if pb < pe:
+        pos = pb + tl.arange(0, Q).to(tl.int64)
+        pr, pi = _short_row_product(A, I, X, pos, pos < pe, XS, COMPLEX, ACC)
+        one = tl.full((), False, tl.int1)
+        owner = tl.full((), 0, tl.int64)
+        if FAST:
+            pair = tl.where(tl.arange(0, 2) == 0, pb, pe - 1)
+            own = _nnz_local_owner(P, pair, tl.full((2,), True, tl.int1), 0, M - 1, 2)
+            owner = tl.min(own, 0)
+            one = owner == tl.max(own, 0)
+        if one:
+            row_start = tl.load(P + owner).to(tl.int64)
+            row_end = tl.load(P + owner + 1).to(tl.int64)
+            _nnz_local_write(Y, owner, tl.sum(pr, 0), tl.sum(pi, 0), True,
+                             (row_start >= pb) & (row_end <= pe), YS, COMPLEX, True)
+        else:
+            diagonal = tl.minimum(start + tl.arange(0, C).to(tl.int64) * L, total)
+            row, p = _merge_event_corank(P, diagonal, M, Z, C)
+            p0 = p
+            first_owner, last_owner = row, row
+            seen = tl.full((C,), False, tl.int1)
+            has = tl.full((C,), False, tl.int1)
+            re, im = tl.zeros((C,), ACC), tl.zeros((C,), ACC)
+            first_re, first_im = tl.zeros((C,), ACC), tl.zeros((C,), ACC)
+            first_active = tl.full((C,), False, tl.int1)
+            for step in tl.static_range(0, L):
+                active = diagonal + step < total
+                stop = tl.load(P + row + 1, active & (row < M), 0).to(tl.int64)
+                boundary = active & (row < M) & (stop <= p)
+                nz = active & ~boundary & (p < Z)
+                row_start = tl.load(P + row, boundary & has, 0).to(tl.int64)
+                complete = boundary & has & (row_start >= p0)
+                _csr_direct_store(Y, row, re, im, complete, YS, COMPLEX)
+                fragment = boundary & has & ~complete
+                first_re = tl.where(fragment, re, first_re)
+                first_im = tl.where(fragment, im, first_im)
+                first_active = first_active | fragment
+                first_owner = tl.where(nz & ~seen, row, first_owner)
+                last_owner = tl.where(nz, row, last_owner)
+                seen = seen | nz
+                offset = tl.minimum(tl.maximum(p - pb, 0), Q - 1).to(tl.int32)
+                value_r = tl.gather(pr, offset, 0)
+                value_i = tl.gather(pi, offset, 0)
+                re = tl.where(boundary, 0.0, re) + tl.where(nz, value_r, 0.0)
+                im = tl.where(boundary, 0.0, im) + tl.where(nz, value_i, 0.0)
+                has = (has & ~boundary) | nz
+                row = row + boundary.to(tl.int64)
+                p = p + nz.to(tl.int64)
+            start = tl.load(P + row, has & (row < M), 0).to(tl.int64)
+            stop = tl.load(P + row + 1, has & (row < M), 0).to(tl.int64)
+            full = has & (start >= p0) & (stop <= p)
+            _csr_direct_store(Y, row, re, im, full, YS, COMPLEX)
+            tail = has & ~full
+            # If a strip contains only part of one row, keep it in its first slot.
+            to_first = tail & (first_owner == row)
+            first_re = tl.where(to_first, re, first_re)
+            first_im = tl.where(to_first, im, first_im)
+            first_active = first_active | to_first
+            owner = tl.reshape(tl.join(first_owner, last_owner), (2 * C,))
+            rr = tl.reshape(tl.join(first_re, tl.where(tail & ~to_first, re, 0.0)), (2 * C,))
+            ri = tl.reshape(tl.join(first_im, tl.where(tail & ~to_first, im, 0.0)), (2 * C,))
+            live = tl.reshape(tl.join(first_active, tail & ~to_first), (2 * C,))
+            slot = tl.arange(0, 2 * C)
+            previous = tl.gather(owner, tl.maximum(slot - 1, 0), 0)
+            following = tl.gather(owner, tl.minimum(slot + 1, 2 * C - 1), 0)
+            head = (slot == 0) | (owner != previous)
+            sr, si, sa, _ = tl.associative_scan((rr, ri, live, head), 0, _merge_event_scan)
+            emit = sa & (owner < M) & ((slot == 2 * C - 1) | (owner != following))
+            row_begin = tl.load(P + owner, emit, 0).to(tl.int64)
+            row_end = tl.load(P + owner + 1, emit, 0).to(tl.int64)
+            _nnz_local_write(Y, owner, sr, si, emit, (row_begin >= pb) & (row_end <= pe), YS, COMPLEX, True)
+
+
+@triton.jit
+def abc_merge_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
+                          C: tl.constexpr, L: tl.constexpr, FAST: tl.constexpr,
+                          COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    Q: tl.constexpr = C * L
+    start = tl.program_id(0).to(tl.int64) * Q
+    total = tl.cast(M, tl.int64) + tl.cast(Z, tl.int64)
+    edges = tl.minimum(start + tl.arange(0, 2).to(tl.int64) * Q, total)
+    er, ep = _merge_event_corank(P, edges, M, Z, 2)
+    pb, pe = tl.min(ep, 0), tl.max(ep, 0)
+    if pb < pe:
+        lane = tl.arange(0, Q).to(tl.int64)
+        pr, pi = _short_row_product(A, I, X, pb + lane, pb + lane < pe, XS, COMPLEX, ACC)
+        one = tl.full((), False, tl.int1)
+        owner = tl.full((), 0, tl.int64)
+        if FAST:
+            pair = tl.where(tl.arange(0, 2) == 0, pb, pe - 1)
+            own = _nnz_local_owner(P, pair, tl.full((2,), True, tl.int1), 0, M - 1, 2)
+            owner = tl.min(own, 0)
+            one = owner == tl.max(own, 0)
+        if one:
+            _nnz_local_write(Y, owner, tl.sum(pr, 0), tl.sum(pi, 0), True, False, YS, COMPLEX, False)
+        else:
+            sr = _abc_allocate(Q, ACC)
+            tl.store(_abc_tle.gpu.local_ptr(sr, [lane]), pr)
+            base_r = _abc_tle.gpu.local_ptr(sr, [0])
+            if COMPLEX:
+                si = _abc_allocate(Q, ACC)
+                tl.store(_abc_tle.gpu.local_ptr(si, [lane]), pi)
+                base_i = _abc_tle.gpu.local_ptr(si, [0])
+            else:
+                base_i = base_r
+            tl.debug_barrier()
+            _abc_event_consume(P, Y, base_r, base_i, pb, start, M, Z, YS, C, L, COMPLEX, ACC)
+            tl.debug_barrier()
+
+
+@triton.jit
+def abc_vector_layout_kernel(A, I, P, X, Y, M, XS, YS,
+                             K: tl.constexpr, EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr,
+                             COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.load(P + row).to(tl.int64)
+    stop = tl.load(P + row + 1).to(tl.int64)
+    lane = tl.arange(0, K).to(tl.int64)
+    re, im = tl.zeros((K,), ACC), tl.zeros((K,), ACC)
+    if EXPLICIT:
+        lane = _abc_tle.gpu.set_layout(lane, LAYOUT)
+        re = _abc_tle.gpu.set_layout(re, LAYOUT)
+        im = _abc_tle.gpu.set_layout(im, LAYOUT)
+    for b in range(start, stop, K):
+        pos = b + lane
+        pr, pi = _short_row_product(A, I, X, pos, pos < stop, XS, COMPLEX, ACC)
+        re += pr
+        if COMPLEX:
+            im += pi
+    _csr_direct_store(Y, row, tl.sum(re, 0), tl.sum(im, 0), row < M, YS, COMPLEX)
+
+
+@triton.jit
+def abc_static_layout_kernel(A, I, P, X, Y, M, XS, YS,
+                             R: tl.constexpr, V: tl.constexpr, EXPLICIT: tl.constexpr,
+                             LAYOUT: tl.constexpr, COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R).to(tl.int64)
+    start = tl.load(P + row, row < M, 0).to(tl.int64)
+    stop = tl.load(P + row + 1, row < M, 0).to(tl.int64)
+    lane = tl.arange(0, V).to(tl.int64)
+    offset = start[:, None] + lane[None, :]
+    re, im = tl.zeros((R, V), ACC), tl.zeros((R, V), ACC)
+    if EXPLICIT:
+        offset = _abc_tle.gpu.set_layout(offset, LAYOUT)
+        re = _abc_tle.gpu.set_layout(re, LAYOUT)
+        im = _abc_tle.gpu.set_layout(im, LAYOUT)
+    for q in range(tl.cdiv(tl.max(stop - start, 0), V)):
+        pos = offset + q * V
+        mask = (row[:, None] < M) & (pos < stop[:, None])
+        pr, pi = _short_row_product(A, I, X, pos, mask, XS, COMPLEX, ACC)
+        re += pr
+        if COMPLEX:
+            im += pi
+    _csr_direct_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M, YS, COMPLEX)
+
+
+def run_abc(prepared, x, out, timing, phase):
+    from . import _spmv_csr_config as policy
+    alg, cfg = prepared.alg, prepared.config
+    atomic = alg in policy.ABC_ATOMIC_ALGORITHMS
+    complex_input = prepared.data.is_complex()
+    component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
+    dtype = (torch.complex128 if component == torch.float64 else torch.complex64) if complex_input else component
+    y = out if out is not None else torch.empty(prepared.n_rows, dtype=prepared.data.dtype, device=x.device)
+    channels = 2 if complex_input else 1
+    width = (8 if component == torch.float64 else 4) * channels
+    extra = prepared.n_rows * width if atomic and y.dtype != dtype else 0
+    if atomic and extra > cfg["workspace_limit_bytes"]:
+        raise ValueError(f"{alg} numeric workspace {extra} exceeds workspace_limit_bytes")
+    if prepared.n_rows > (1 << 63) - 1 - prepared.data.numel():
+        raise ValueError("CSR row/NNZ event count exceeds int64")
+
+    def compute():
+        data, vector = prepared.data.resolve_conj().resolve_neg(), x.resolve_conj().resolve_neg()
+        target = torch.empty(prepared.n_rows, dtype=dtype, device=y.device) if extra else y
+        view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+        args = (view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target))
+        launch = dict(COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                      num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
+        m, z, xs, ys = prepared.n_rows, data.numel(), vector.stride(0), target.stride(0)
+        if atomic:
+            target.zero_()
+        if m and (z or not atomic):
+            if alg == "csr_aligned_vector_reduce":
+                abc_aligned_vector_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"], D=cfg["alignment_nnz"], **launch)
+            elif alg == "csr_rowwindow_smem_reduce":
+                abc_rowwindow_smem_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
+                    *args, m, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
+            elif alg == "csr_flat_smem_atomic":
+                abc_flat_smem_kernel[(triton.cdiv(z, cfg["block_nnz"]),)](
+                    *args, m, z, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
+            elif alg in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
+                kernel = abc_merge_classified_kernel if alg == "csr_merge_classified_atomic" else abc_merge_smem_kernel
+                q = cfg["strips_per_program"] * cfg["events_per_strip"]
+                kernel[(triton.cdiv(m + z, q),)](*args, m, z, xs, ys,
+                    C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"], **launch)
+            elif alg == "csr_vector_layout_reduce":
+                abc_vector_layout_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"],
+                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.abc_layout, **launch)
+            elif alg == "csr_static_layout_reduce":
+                abc_static_layout_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
+                    *args, m, xs, ys, R=cfg["rows_per_group"], V=cfg["lanes_per_row"],
+                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.abc_layout, **launch)
+            else:
+                raise ValueError(f"unrouted ABC algorithm {alg}")
+        if target is not y:
+            y.copy_(target)
+
+    _, compute_ms = phase(compute, timing)
+    tile = cfg.get("block_nnz", cfg.get("strips_per_program", 0) * cfg.get("events_per_strip", 0))
+    smem = tile * width if alg in ("csr_rowwindow_smem_reduce", "csr_flat_smem_atomic", "csr_merge_smem_atomic") else 0
+    return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
+        execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
+        execution_indptr_dtype=str(prepared.kernel_indptr.dtype).removeprefix("torch."),
+        **prepared.abc_environment, validation="hardware_unverified", plan_strategy="inside_compute_kernel",
+        workspace_peak_bytes=extra, descriptor_peak_bytes=0, shared_product_bytes_per_cta=smem,
+        output_buffer_identity="compute_precision_buffer" if extra else "output",
+        initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",
+        output_conversion="final_copy_cast" if extra else "final_store",
+        atomic_scope=("cross_program_row_fragments" if alg == "csr_merge_classified_atomic"
+                      else "all_local_fragments" if atomic else "none"),
+        x_stride=tuple(x.stride()), y_stride=tuple(y.stride()))
