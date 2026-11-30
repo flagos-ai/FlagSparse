@@ -1727,12 +1727,10 @@ def _run_csc_registered(prepared, dense, *, alg=None, config=None, op=None, out=
     def execute(phases):
         fallback_reason = None
         with phases.measure("process_gpu_ms"):
-            a = data.resolve_conj().contiguous()
+            # Triton reads physical storage, not PyTorch's lazy view bits.
+            a = data.resolve_conj().resolve_neg().contiguous()
             i, p = indices.contiguous(), ptr.contiguous()
-            b = dense.resolve_conj()
-            if selected in ("csc_subgroup_pair_mixed", "csc_panel_staged_mixed", "csc_col_partition_panel_atomic", "csc_col_scalar_bound", "csc_col_scalar_tail_reduce"):
-                a = data.resolve_conj().resolve_neg().contiguous()
-                b = dense.resolve_conj().resolve_neg()
+            b = dense.resolve_conj().resolve_neg()
             if selected == "csc_col_split_reduce" and data.dtype in (torch.float16, torch.bfloat16):
                 a, b = a.float(), b.float()
         stats = {}

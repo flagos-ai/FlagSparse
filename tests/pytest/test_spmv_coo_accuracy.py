@@ -726,3 +726,42 @@ def test_spmv_coo_independent_mixed_boundaries(config, dtype, wide, case):
         assert meta.get("alg_resolved", meta.get("algorithm")) == "coo_stream_prefetch_mixed"
     except BackendCapabilityUnavailable as exc:
         pytest.skip(str(exc))
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.parametrize("alg", ["coo_rowrun", "coo_atomic", "coo_segmented_stream_atomic"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+                         ids=["f16", "bf16", "f32", "f64"])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_coo_registered_strided_rhs(alg, dtype, op, record_property):
+    """Legacy kernels have no RHS stride parameter; extensions do."""
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    device = accelerator_device()
+    values = torch.tensor([2, -.5, 1.5, 3], device=device, dtype=dtype)
+    row = torch.tensor([0, 0, 2, 3], device=device, dtype=torch.int32)
+    col = torch.tensor([0, 3, 1, 4], device=device, dtype=torch.int64)
+    inner, outer = (5, 4) if op == "non" else (4, 5)
+    storage = torch.full((inner * 3,), 1000, device=device, dtype=dtype)
+    rhs = storage[::3]
+    rhs.copy_((torch.arange(inner, device=device) + 1).to(dtype) / 8)
+    snapshot = storage.clone()
+    matrix = torch.zeros((4, 5), dtype=torch.float64)
+    matrix.index_put_((row.cpu().long(), col.cpu().long()), values.cpu().double(), accumulate=True)
+    output_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    expected = ((matrix if op == "non" else matrix.T) @ rhs.cpu().double()).to(output_dtype)
+    out = torch.full((outer * 2,), float("nan"), device=device, dtype=output_dtype)[::2]
+    try:
+        plan = spmv_coo_mod.prepare_spmv_coo(values, row, col, (4, 5), alg=alg, op=op)
+        actual = spmv_coo_mod.flagsparse_spmv_coo_run(plan, rhs, out=out)
+        direct = spmv_coo_mod.flagsparse_spmv_coo(values, row, col, rhs, (4, 5),
+                                                alg=alg, op=op, out_dtype=output_dtype)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    rtol, atol = close_tolerances(output_dtype)
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+    torch.testing.assert_close(direct.cpu(), expected, rtol=rtol, atol=atol)
+    torch.testing.assert_close(storage, snapshot, rtol=0, atol=0)
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           output_dtype=str(output_dtype), opA=op, opB="non").items():
+        record_property(key, value)

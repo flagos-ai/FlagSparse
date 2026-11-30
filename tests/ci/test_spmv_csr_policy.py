@@ -1815,6 +1815,7 @@ def test_abc_contracts_versions_and_configuration_isolation():
         spec = policy.algorithm_spec(alg)
         cfg, source = policy.resolve_config(alg, caps)
         assert source == "abc-conservative-v1" and cfg["num_stages"] == 1
+        assert spec["implementation_version"] == (2 if alg == "csr_merge_classified_atomic" else 1)
         assert spec["ops"] == ("non", "trans", "conj")
         assert spec["value_dtypes"] == policy.VALUE_DTYPES and spec["validation"] == "hardware_unverified"
         for dtype in policy.VALUE_DTYPES:
@@ -1920,3 +1921,79 @@ def test_abc_event_diagnostic_counts_match_explicit_stable_merge():
         result = namespace["csr_tile_structure"](ptr, config=dict(strips_per_program=4, events_per_strip=2))
         counts = result["event_classification"]
         assert (counts["empty_programs"], counts["single_owner_programs"], counts["single_owner_nnz"]) == (empty, single, single_nnz)
+
+
+def test_abc_fast_slow_branches_keep_tensor_scopes_separate():
+    """Prevent scalar live-ins from becoming strip/record tensors in a branch.
+
+    These three fast/slow kernels deliberately use disjoint temporary scopes.
+    This is a source contract, not a substitute for Triton compilation.
+    """
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    def writes(nodes):
+        return {n.id for node in nodes for n in ast.walk(node)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+    def check_branch(statements, condition, liveins):
+        seen = set(liveins)
+        for statement in statements:
+            if isinstance(statement, ast.If) and ast.unparse(statement.test) == condition:
+                fast, slow = writes(statement.body), writes(statement.orelse)
+                assert not (fast & slow), f"branch temporaries overlap: {fast & slow}"
+                assert not ((fast | slow) & seen), f"branch overwrites live-ins: {(fast | slow) & seen}"
+                return True
+            if isinstance(statement, ast.If):
+                if check_branch(statement.body, condition, seen):
+                    return True
+                if check_branch(statement.orelse, condition, seen):
+                    return True
+            seen |= writes([statement])
+        return False
+
+    for name, condition in (("abc_merge_classified_kernel", "one"),
+                            ("abc_merge_smem_kernel", "one"),
+                            ("abc_flat_smem_kernel", "first == last")):
+        fn = functions[name]
+        assert check_branch(fn.body, condition, {arg.arg for arg in fn.args.args}), name
+
+
+def test_abc_launch_arguments_match_jit_signatures():
+    """Validate every direct/selected JIT launch without importing GPU code."""
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    runtime = functions["run_abc"]
+    assignments = {n.targets[0].id: n.value for n in ast.walk(runtime)
+                   if isinstance(n, ast.Assign) and len(n.targets) == 1
+                   and isinstance(n.targets[0], ast.Name)}
+    assert isinstance(assignments["args"], ast.Tuple)
+    bundled = len(assignments["args"].elts)
+    launch_keys = {k.arg for k in assignments["launch"].keywords}
+    options = {"num_warps", "num_stages", "enable_fp_fusion"}
+    visited = set()
+    for node in ast.walk(runtime):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+                and isinstance(node.func.value, ast.Name)):
+            continue
+        name = node.func.value.id
+        if name == "kernel":
+            selection = assignments[name]
+            assert isinstance(selection, ast.IfExp)
+            names = (selection.body.id, selection.orelse.id)
+        else:
+            names = (name,)
+        assert isinstance(node.args[0], ast.Starred) and node.args[0].value.id == "args"
+        assert sum(isinstance(arg, ast.Starred) for arg in node.args) == 1
+        positional = bundled + len(node.args) - 1
+        explicit = {k.arg for k in node.keywords if k.arg is not None}
+        assert not explicit & launch_keys
+        unpacked = [k.value for k in node.keywords if k.arg is None]
+        assert len(unpacked) == 1 and isinstance(unpacked[0], ast.Name) and unpacked[0].id == "launch"
+        for candidate in names:
+            params = [arg.arg for arg in functions[candidate].args.args]
+            assert not functions[candidate].args.defaults
+            assert set(params[positional:]) == explicit | (launch_keys - options), candidate
+            assert not set(params[:positional]) & explicit, candidate
+            visited.add(candidate)
+    assert visited == {name for name in functions if name.startswith("abc_") and name.endswith("_kernel")}

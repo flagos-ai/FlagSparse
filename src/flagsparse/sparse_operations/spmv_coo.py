@@ -1667,8 +1667,12 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
         with phases.measure("process_gpu_ms"):
             a, r, c = a.resolve_conj().resolve_neg().contiguous(), r.contiguous(), c.contiguous()
             vector = x.resolve_conj().resolve_neg()
-            if selected not in _COO_NEW_ALGORITHMS and data.dtype in (torch.float16, torch.bfloat16):
-                a, vector = a.float(), x.float()
+            if selected not in _COO_NEW_ALGORITHMS:
+                # Legacy kernels index X[col] without an X stride argument.
+                # Keep materialization inside run; extensions read actual strides.
+                if data.dtype in (torch.float16, torch.bfloat16):
+                    a, vector = a.float(), vector.float()
+                vector = vector.contiguous()
             if selected not in _COO_ATOMIC_ALGORITHMS:
                 a, r, c, starts = _coo_sorted_runs(a, r, c)
         with phases.measure("compute_ms"):

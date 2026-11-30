@@ -775,3 +775,51 @@ def test_spmm_csc_partition_fallback_and_wide_precision(dtype, monkeypatch):
     prepared.index_fallback_policy = "strict"
     with pytest.raises(RuntimeError, match="unsupported int64"):
         spmm_csc_mod.flagsparse_spmm_csc_run(prepared, b, out=out)
+
+
+@pytest.mark.spmm_csc
+@pytest.mark.parametrize("alg,op", [('csc_col_tile_panel_atomic', 'non'), ('csc_col_panel', 'trans'), ('csc_col_panel', 'conj'), ('csc_col_kparallel', 'trans'), ('csc_col_split_reduce', 'trans'), ('spmm_csc_base', 'non'), ('spmm_csc_base', 'conj')])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.complex64], ids=["f16", "bf16", "f32", "c64"])
+@pytest.mark.parametrize("view_operand", ["sparse_negative", "dense_negative", "sparse_conjugate"])
+def test_spmm_csc_registered_lazy_inputs(alg, op, dtype, view_operand, record_property):
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    device = accelerator_device()
+    source = torch.tensor([1, -.5, 2, .25], dtype=dtype, device=device)
+    if dtype.is_complex:
+        source += torch.tensor([.5j, 1j, -.25j, 2j], dtype=dtype, device=device)
+    values = (torch._neg_view(source) if view_operand == "sparse_negative" else
+              source.conj() if view_operand == "sparse_conjugate" else source)
+    indices = torch.tensor([0, 2, 1, 0], dtype=torch.int32, device=device)
+    ptr = torch.tensor([0, 2, 2, 3, 4], dtype=torch.int64, device=device)
+    inner, outer = (4, 3) if op == "non" else (3, 4)
+    rhs_source = (torch.arange(inner * 7, device=device).reshape(inner, 7).to(dtype) + 1) / 16
+    if dtype.is_complex:
+        rhs_source = rhs_source + .25j
+    # opB=conj also tests resolving conjugation exactly once in the public run.
+    operand = rhs_source.T
+    if view_operand == "dense_negative":
+        operand = torch._neg_view(operand)
+    originals = [t.clone() for t in (source, rhs_source)]
+    ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    sparse = torch.zeros((3, 4), dtype=ref_dtype)
+    sparse.index_put_((indices.cpu().long(), torch.tensor([0, 0, 2, 3])),
+                      values.resolve_conj().resolve_neg().cpu().to(ref_dtype), accumulate=True)
+    effective_a = sparse if op == "non" else sparse.T if op == "trans" else sparse.mH
+    rhs = operand.resolve_conj().resolve_neg().cpu().to(ref_dtype)
+    rhs = rhs.mH
+    output_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    expected = (effective_a @ rhs).to(output_dtype)
+    out = torch.full((outer, 14), float("nan"), dtype=output_dtype, device=device)[..., ::2]
+    try:
+        plan = spmm_csc_mod.prepare_spmm_csc_route(values, indices, ptr, (3, 4), alg=alg, op=op)
+        result = spmm_csc_mod.flagsparse_spmm_csc_run(plan, operand, out=out, op_b="conj")
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    assert result is out
+    rtol, atol = close_tolerances(output_dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    for value, original in zip((source, rhs_source), originals):
+        torch.testing.assert_close(value, original, rtol=0, atol=0)
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           output_dtype=str(output_dtype), opA=op, opB='conj').items():
+        record_property(key, value)

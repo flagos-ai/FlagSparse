@@ -629,3 +629,49 @@ def test_spmv_csc_independent_mixed_boundaries(config, dtype, wide, case):
         assert meta.get("alg_resolved", meta.get("algorithm")) == "csc_subgroup_pair_mixed"
     except BackendCapabilityUnavailable as exc:
         pytest.skip(str(exc))
+
+
+@pytest.mark.spmv_csc
+@pytest.mark.parametrize("alg,op", [('csc_col_tile_atomic', 'non'), ('csc_col_subgroup', 'trans'), ('csc_col_subgroup', 'conj'), ('csc_col_vector', 'trans'), ('csc_col_split_reduce', 'trans')])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.complex64], ids=["f16", "bf16", "f32", "c64"])
+@pytest.mark.parametrize("view_operand", ["sparse_negative", "dense_negative", "sparse_conjugate"])
+def test_spmv_csc_registered_lazy_inputs(alg, op, dtype, view_operand, record_property):
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    device = accelerator_device()
+    source = torch.tensor([1, -.5, 2, .25], dtype=dtype, device=device)
+    if dtype.is_complex:
+        source += torch.tensor([.5j, 1j, -.25j, 2j], dtype=dtype, device=device)
+    values = (torch._neg_view(source) if view_operand == "sparse_negative" else
+              source.conj() if view_operand == "sparse_conjugate" else source)
+    indices = torch.tensor([0, 2, 1, 0], dtype=torch.int32, device=device)
+    ptr = torch.tensor([0, 2, 2, 3, 4], dtype=torch.int64, device=device)
+    inner, outer = (4, 3) if op == "non" else (3, 4)
+    rhs_source = (torch.arange(inner, device=device).to(dtype) + 1) / 8
+    if dtype.is_complex:
+        rhs_source = rhs_source + .25j
+    operand = rhs_source
+    if view_operand == "dense_negative":
+        operand = torch._neg_view(operand)
+    originals = [t.clone() for t in (source, rhs_source)]
+    ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    sparse = torch.zeros((3, 4), dtype=ref_dtype)
+    sparse.index_put_((indices.cpu().long(), torch.tensor([0, 0, 2, 3])),
+                      values.resolve_conj().resolve_neg().cpu().to(ref_dtype), accumulate=True)
+    effective_a = sparse if op == "non" else sparse.T if op == "trans" else sparse.mH
+    rhs = operand.resolve_conj().resolve_neg().cpu().to(ref_dtype)
+    output_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    expected = (effective_a @ rhs).to(output_dtype)
+    out = torch.full((outer * 2,), float("nan"), dtype=output_dtype, device=device)[::2]
+    try:
+        plan = spmv_csc_mod.prepare_spmv_csc(values, indices, ptr, (3, 4), alg=alg, op=op)
+        result = spmv_csc_mod.flagsparse_spmv_csc_run(plan, operand, out=out)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    assert result is out
+    rtol, atol = close_tolerances(output_dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    for value, original in zip((source, rhs_source), originals):
+        torch.testing.assert_close(value, original, rtol=0, atol=0)
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           output_dtype=str(output_dtype), opA=op, opB='non').items():
+        record_property(key, value)

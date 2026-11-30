@@ -1792,12 +1792,15 @@ def flagsparse_spmm_csc_run(
         conversion_events[0].record()
     operand = B.resolve_conj().resolve_neg()
     half_input = prepared.data.dtype in (torch.float16, torch.bfloat16)
-    if half_input:
+    materialize_values = half_input or prepared.data.is_conj() or prepared.data.is_neg()
+    if materialize_values:
         from copy import copy
 
         execution = copy(prepared)
-        execution.data = prepared.data.float()
-        operand = operand.float()
+        execution.data = prepared.data.resolve_conj().resolve_neg()
+        if half_input:
+            execution.data = execution.data.float()
+            operand = operand.float()
     if conversion_events is not None:
         conversion_events[1].record()
     C, route_meta = _run_spmm_csc_prepared_with_fallback(
@@ -1837,7 +1840,7 @@ def flagsparse_spmm_csc_run(
             "rhs_dtype": str(B.dtype),
             "output_dtype": str(output_dtype),
             "compute_dtype": "torch.float32" if half_input else str(prepared.data.dtype),
-            "conversion_mode": "materialize" if half_input else "native",
+            "conversion_mode": "materialize" if materialize_values else "native",
             "block_n": route_meta.get("block_n", prepared.block_n),
             "block_nnz": route_meta.get("block_nnz", prepared.block_nnz),
             "launch_backend": route_meta.get("launch_backend"),

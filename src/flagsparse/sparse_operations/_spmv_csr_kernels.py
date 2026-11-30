@@ -2508,28 +2508,29 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
                                 C: tl.constexpr, L: tl.constexpr, FAST: tl.constexpr,
                                 COMPLEX: tl.constexpr, ACC: tl.constexpr):
     Q: tl.constexpr = C * L
-    start = tl.program_id(0).to(tl.int64) * Q
+    # Dynamic branches must not reuse scalar names for strip/boundary tensors.
+    program_start = tl.program_id(0).to(tl.int64) * Q
     total = tl.cast(M, tl.int64) + tl.cast(Z, tl.int64)
-    edges = tl.minimum(start + tl.arange(0, 2).to(tl.int64) * Q, total)
+    edges = tl.minimum(program_start + tl.arange(0, 2).to(tl.int64) * Q, total)
     er, ep = _merge_event_corank(P, edges, M, Z, 2)
     pb, pe = tl.min(ep, 0), tl.max(ep, 0)
     if pb < pe:
         pos = pb + tl.arange(0, Q).to(tl.int64)
         pr, pi = _short_row_product(A, I, X, pos, pos < pe, XS, COMPLEX, ACC)
         one = tl.full((), False, tl.int1)
-        owner = tl.full((), 0, tl.int64)
+        fast_owner = tl.full((), 0, tl.int64)
         if FAST:
             pair = tl.where(tl.arange(0, 2) == 0, pb, pe - 1)
             own = _nnz_local_owner(P, pair, tl.full((2,), True, tl.int1), 0, M - 1, 2)
-            owner = tl.min(own, 0)
-            one = owner == tl.max(own, 0)
+            fast_owner = tl.min(own, 0)
+            one = fast_owner == tl.max(own, 0)
         if one:
-            row_start = tl.load(P + owner).to(tl.int64)
-            row_end = tl.load(P + owner + 1).to(tl.int64)
-            _nnz_local_write(Y, owner, tl.sum(pr, 0), tl.sum(pi, 0), True,
-                             (row_start >= pb) & (row_end <= pe), YS, COMPLEX, True)
+            fast_row_begin = tl.load(P + fast_owner).to(tl.int64)
+            fast_row_end = tl.load(P + fast_owner + 1).to(tl.int64)
+            _nnz_local_write(Y, fast_owner, tl.sum(pr, 0), tl.sum(pi, 0), True,
+                             (fast_row_begin >= pb) & (fast_row_end <= pe), YS, COMPLEX, True)
         else:
-            diagonal = tl.minimum(start + tl.arange(0, C).to(tl.int64) * L, total)
+            diagonal = tl.minimum(program_start + tl.arange(0, C).to(tl.int64) * L, total)
             row, p = _merge_event_corank(P, diagonal, M, Z, C)
             p0 = p
             first_owner, last_owner = row, row
@@ -2540,11 +2541,11 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
             first_active = tl.full((C,), False, tl.int1)
             for step in tl.static_range(0, L):
                 active = diagonal + step < total
-                stop = tl.load(P + row + 1, active & (row < M), 0).to(tl.int64)
-                boundary = active & (row < M) & (stop <= p)
+                strip_row_end = tl.load(P + row + 1, active & (row < M), 0).to(tl.int64)
+                boundary = active & (row < M) & (strip_row_end <= p)
                 nz = active & ~boundary & (p < Z)
-                row_start = tl.load(P + row, boundary & has, 0).to(tl.int64)
-                complete = boundary & has & (row_start >= p0)
+                strip_row_begin = tl.load(P + row, boundary & has, 0).to(tl.int64)
+                complete = boundary & has & (strip_row_begin >= p0)
                 _csr_direct_store(Y, row, re, im, complete, YS, COMPLEX)
                 fragment = boundary & has & ~complete
                 first_re = tl.where(fragment, re, first_re)
@@ -2561,9 +2562,9 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
                 has = (has & ~boundary) | nz
                 row = row + boundary.to(tl.int64)
                 p = p + nz.to(tl.int64)
-            start = tl.load(P + row, has & (row < M), 0).to(tl.int64)
-            stop = tl.load(P + row + 1, has & (row < M), 0).to(tl.int64)
-            full = has & (start >= p0) & (stop <= p)
+            strip_row_begin = tl.load(P + row, has & (row < M), 0).to(tl.int64)
+            strip_row_end = tl.load(P + row + 1, has & (row < M), 0).to(tl.int64)
+            full = has & (strip_row_begin >= p0) & (strip_row_end <= p)
             _csr_direct_store(Y, row, re, im, full, YS, COMPLEX)
             tail = has & ~full
             # If a strip contains only part of one row, keep it in its first slot.
@@ -2571,19 +2572,19 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
             first_re = tl.where(to_first, re, first_re)
             first_im = tl.where(to_first, im, first_im)
             first_active = first_active | to_first
-            owner = tl.reshape(tl.join(first_owner, last_owner), (2 * C,))
+            boundary_owner = tl.reshape(tl.join(first_owner, last_owner), (2 * C,))
             rr = tl.reshape(tl.join(first_re, tl.where(tail & ~to_first, re, 0.0)), (2 * C,))
             ri = tl.reshape(tl.join(first_im, tl.where(tail & ~to_first, im, 0.0)), (2 * C,))
             live = tl.reshape(tl.join(first_active, tail & ~to_first), (2 * C,))
             slot = tl.arange(0, 2 * C)
-            previous = tl.gather(owner, tl.maximum(slot - 1, 0), 0)
-            following = tl.gather(owner, tl.minimum(slot + 1, 2 * C - 1), 0)
-            head = (slot == 0) | (owner != previous)
+            previous = tl.gather(boundary_owner, tl.maximum(slot - 1, 0), 0)
+            following = tl.gather(boundary_owner, tl.minimum(slot + 1, 2 * C - 1), 0)
+            head = (slot == 0) | (boundary_owner != previous)
             sr, si, sa, _ = tl.associative_scan((rr, ri, live, head), 0, _merge_event_scan)
-            emit = sa & (owner < M) & ((slot == 2 * C - 1) | (owner != following))
-            row_begin = tl.load(P + owner, emit, 0).to(tl.int64)
-            row_end = tl.load(P + owner + 1, emit, 0).to(tl.int64)
-            _nnz_local_write(Y, owner, sr, si, emit, (row_begin >= pb) & (row_end <= pe), YS, COMPLEX, True)
+            emit = sa & (boundary_owner < M) & ((slot == 2 * C - 1) | (boundary_owner != following))
+            boundary_row_begin = tl.load(P + boundary_owner, emit, 0).to(tl.int64)
+            boundary_row_end = tl.load(P + boundary_owner + 1, emit, 0).to(tl.int64)
+            _nnz_local_write(Y, boundary_owner, sr, si, emit, (boundary_row_begin >= pb) & (boundary_row_end <= pe), YS, COMPLEX, True)
 
 
 @triton.jit

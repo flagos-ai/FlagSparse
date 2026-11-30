@@ -343,3 +343,41 @@ ABC 是本方案的路线代号，不是新增格式或调度机制。原 `abc_e
 本次修复不改变七个 kernel 的计算体、默认参数、默认路由或计时口径。代码静态检查与实机编译/正确性/性能状态分开记录；计算节点结果仍待用户执行。
 
 本轮静态记录：工作分支 `zyq_sparse`，开始时 HEAD 为 `69ee9a1151fb88dcbab6084301533644729b0173`；4个修改的Python文件AST通过，slots写集合检查通过，kernel模块58个JIT函数与该HEAD逐定义AST一致，`git diff --check`通过。没有导入运行项目模块、执行pytest或编译kernel；没有暂存提交。
+
+
+### 10.5 2026-11-30：classified 编译失败与七候选静态复核
+
+本轮基线为 `40cca4bf3a923397a2cd43523b22ea6368a8d2ce`，分支 `zyq_sparse`。
+用户回传 aligned regular quick 24 个通过；classified 第一个 `regular-f32/non/boundary/int64-index+int32-indptr` 用例在 Triton 编译时失败。失败发生在 kernel 执行之前，不能记为数值误差、厂商 baseline 问题或算法性能退化。后续未完成的候选也不能据此记为已通过。
+
+**已确认根因及修复。** `abc_merge_classified_kernel` 的动态 `if one` 两个分支复用了不同形状的变量。Triton 3.6 不只检查 Python 语法，还要求动态分支的外部变量及共有变量具有兼容类型；即使该变量在分支后不再使用，也会执行此检查。依据为 [Triton 3.6 code_generator.py](https://github.com/triton-lang/triton/blob/v3.6.0/python/triton/compiler/code_generator.py) 的 `visit_if_scf` 分支类型检查。实际 FlagTree 编译 traceback 与这条规则一致。
+
+| 原变量 | 形状冲突 | 修复后职责 |
+|---|---|---|
+| `start` | program 标量 → `[C]` 行条带起点；本次首先报错 | `program_start` 与 `strip_row_begin` 分离 |
+| `owner` | fastpath 标量 → `[2C]` 边界记录 | `fast_owner` 与 `boundary_owner` 分离 |
+| `row_start` | fastpath 标量与慢路径 `[C]` 同名 | `fast_row_begin` 与 `strip_row_begin` 分离 |
+| `row_end` | fastpath 标量与慢路径 `[2C]` 同名 | `fast_row_end` 与 `boundary_row_end` 分离 |
+
+修复只区分变量的张量作用域，不改变分段归约、完整行直接写回、跨 program 片段 atomic 或求和精度。classified 实现版本升为 2，配置来源仍为原保守 profile。其余六个候选和旧 kernel 均不改计算体。
+
+**本轮审查范围与结论。** 下表的“未发现”仅指源码审阅，不能替代 GPU 编译、数值验证或性能验证。
+
+| 检查项 | 静态结论 / 剩余实机要求 |
+|---|---|
+| 七个 launch 到 JIT 形参 | 逐项核对位置参数、constexpr、选出的 merge kernel；新增 AST 参数集合契约，防止新增参数只改一端 |
+| classified、flat、SMEM merge 的动态分支 | classified 四处冲突已修复；其余两者未发现同类跨分支形状覆盖；新增分支临时名隔离契约 |
+| 循环状态 | row/position 使用 int64；实虚累加器保持对应计算类型和固定形状；未发现本轮其它确定的类型漂移 |
+| 两种 SMEM 消费与 SMEM merge | 写入后屏障、复用前屏障及均匀 CTA 控制流逐项审阅；`local_ptr` 布局转换、实际屏障 lowering 仍待 0.7 编译验证 |
+| C 的显式布局 | host 构造、constexpr 传入、compiler/explicit 两种特化保持原契约；源码合法不等于布局 lowering 已通过 |
+| gather 与尾块 | gather 索引先夹至合法范围，masked NNZ 不贡献结果；增加连续空行跨度数据，覆盖只有行界事件、没有 NNZ 的 tile |
+| store/atomic 归属 | 完整行独占直接写，跨 program 行统一 atomic；初始化先于计算；未改旧策略，仍需边界数值回归 |
+| 输出和精度 | 宽输出由公共 run 分配；atomic 使用计算精度目标；复数 stride 按分量地址处理；最终才转换，保留 strided out 身份 |
+| prepare / 转置副本 / int32 回退 | 已有 compiler_environment/thread_layout 字段初始化和复制仍在；转置先重建执行 CSR 再进入候选；未扩大缓存或默认分派 |
+| 测试与错误处理 | 只捕获明确 BackendCapabilityUnavailable 为 SKIP；本次编译错误继续 FAIL；baseline 与计时边界未修改 |
+
+**测试改动。** 原 `test_spmv_csr_abc_native` 的 quick 加入 classified 和 SMEM merge 的 `single_row_fastpath=False`；原来只在 normal 覆盖。增加 `event_gap` 数据：两段非空行之间有 513 个空行（normal 为 4097），随后含跨 tile 长行；用于覆盖空事件 tile、跨空行的混合 owner tile、fast/slow consumer 与尾块。沿用全部 regular/mixed 类型、三种 op、共享容差、原 marker/runner 和 JSON 记录。没有增加新测试脚本。
+
+本地执行范围：4 个修改的 Python 文件 AST 解析、分支写集合检查及 `git diff --check`；kernel 模块与基线比较，仅 `abc_merge_classified_kernel` 的函数 AST 改变，其余 74 个函数 AST 未变。新增的 pytest/CI 用例没有在本地执行，也没有导入项目、运行算子或进行离线编译。暂存区保持为空。
+
+重新验收应使用新结果目录：先跑 classified regular/mixed quick（包含默认与关闭 fastpath），再逐个跑其余候选和契约用例。旧目录中 failed 的结果不能通过补建 `smoke_ready` 变成通过；ready 文件只是流程标记，不是诊断或修复方法。normal 与性能阶段仍需前面的实际结果通过后执行。完整命令只在聊天提供。

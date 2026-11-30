@@ -2985,18 +2985,22 @@ def flagsparse_spmm_csr_run(
     # op_b creates views only; materialization belongs inside the event.
     runtime_B = B.resolve_conj().resolve_neg()
     half_legacy = not extension and prepared.data.dtype in (torch.float16, torch.bfloat16)
+    materialize_legacy = half_legacy or (not extension and (
+        runtime_prepared.data.is_conj() or runtime_prepared.data.is_neg()))
     conversion_events = None
-    if timing and half_legacy:
+    if timing and materialize_legacy:
         conversion_events = (_ACCEL.Event(enable_timing=True), _ACCEL.Event(enable_timing=True))
         conversion_events[0].record()
-    if half_legacy:
+    if materialize_legacy:
         from copy import copy
 
         runtime_prepared = copy(runtime_prepared)
-        runtime_prepared.data = runtime_prepared.data.float()
-        runtime_B = B.resolve_conj().float()
-        if algorithm.name in ("csr_base_accuracy", "spmm_csr_alg2_accuracy", "spmm_csr_alg2_accuracy_hp"):
-            route_kwargs["half_precision"] = True
+        runtime_prepared.data = runtime_prepared.data.resolve_conj().resolve_neg()
+        if half_legacy:
+            runtime_prepared.data = runtime_prepared.data.float()
+            runtime_B = runtime_B.float()
+            if algorithm.name in ("csr_base_accuracy", "spmm_csr_alg2_accuracy", "spmm_csr_alg2_accuracy_hp"):
+                route_kwargs["half_precision"] = True
     if conversion_events is not None:
         conversion_events[1].record()
     C, route_meta = algorithm.run(
@@ -3047,7 +3051,7 @@ def flagsparse_spmm_csr_run(
             "a_dtype": str(prepared.data.dtype),
             "rhs_dtype": str(B.dtype),
             "output_dtype": str(output_dtype),
-            "conversion_mode": "materialize" if half_legacy else route_meta.get("conversion_mode", "native"),
+            "conversion_mode": "materialize" if materialize_legacy else route_meta.get("conversion_mode", "native"),
             "operator_ms": operator_ms,
             "gpu_ms": gpu_ms,
             "process_cpu_ms": process_cpu_ms,

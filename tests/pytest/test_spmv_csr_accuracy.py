@@ -2656,19 +2656,20 @@ _ABC_CONFIGS = [
     pytest.param("csr_vector_layout_reduce", None, id="abc_c-vector"),
     pytest.param("csr_static_layout_reduce", None, id="abc_c-static"),
     pytest.param("csr_merge_smem_atomic", None, id="abc_c-merge"),
+    # Compile and execute both classification modes in quick, before long batches.
+    pytest.param("csr_merge_classified_atomic", dict(single_row_fastpath=False), id="abc_a-no-fastpath"),
+    pytest.param("csr_merge_smem_atomic", dict(single_row_fastpath=False), id="abc_c-no-fastpath"),
 ]
 if not _MIXED_QUICK_MODE:
     _ABC_CONFIGS += [
         pytest.param("csr_aligned_vector_reduce", dict(alignment_nnz=1), id="abc_a-unaligned"),
         pytest.param("csr_aligned_vector_reduce", dict(block_nnz=512, alignment_nnz=64), id="abc_a-aligned-wide"),
-        pytest.param("csr_merge_classified_atomic", dict(single_row_fastpath=False), id="abc_a-no-fastpath"),
         pytest.param("csr_merge_classified_atomic", dict(strips_per_program=32, events_per_strip=8), id="abc_a-c32-l8"),
         pytest.param("csr_rowwindow_smem_reduce", dict(block_nnz=128, rows_per_group=16, lanes_per_row=4), id="abc_b-rowwindow-small"),
         pytest.param("csr_flat_smem_atomic", dict(block_nnz=512, rows_per_group=4, lanes_per_row=16), id="abc_b-flat-large"),
         pytest.param("csr_vector_layout_reduce", dict(layout_mode="compiler"), id="abc_c-vector-compiler"),
         pytest.param("csr_static_layout_reduce", dict(layout_mode="compiler"), id="abc_c-static-compiler"),
         pytest.param("csr_static_layout_reduce", dict(rows_per_group=4, lanes_per_row=32), id="abc_c-static-wide"),
-        pytest.param("csr_merge_smem_atomic", dict(single_row_fastpath=False), id="abc_c-no-fastpath"),
         pytest.param("csr_merge_smem_atomic", dict(strips_per_program=32, events_per_strip=8), id="abc_c-c32-l8"),
     ]
 
@@ -2677,7 +2678,7 @@ if not _MIXED_QUICK_MODE:
 @pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES)
 @pytest.mark.parametrize("alg,config", _ABC_CONFIGS)
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
-@pytest.mark.parametrize("case", ["boundary", "empty_rows"] if _MIXED_QUICK_MODE else ["boundary", "zero_rows", "zero_cols", "empty_rows"])
+@pytest.mark.parametrize("case", ["boundary", "event_gap", "empty_rows"] if _MIXED_QUICK_MODE else ["boundary", "event_gap", "zero_rows", "zero_cols", "empty_rows"])
 @pytest.mark.parametrize("index_pair", [(torch.int64, torch.int32)] if _MIXED_QUICK_MODE else [
     (torch.int32, torch.int32), (torch.int64, torch.int32),
     (torch.int32, torch.int64), (torch.int64, torch.int64),
@@ -2701,6 +2702,10 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
                if case == "boundary" else [] if case == "zero_rows" else [0] * 35)
     if case == "boundary" and not _MIXED_QUICK_MODE:
         lengths += [65537] + [0] * 129 + [1, 257, 0, 1]
+    if case == "event_gap":
+        # Empty event tiles, a mixed-owner tile spanning empty rows, and a long
+        # row crossing tiles must all work in fast and forced-consumer modes.
+        lengths = [1] + [0] * (513 if _MIXED_QUICK_MODE else 4097) + [1, 2, 513, 0]
     a, i, p, _, shape = _native_case(lengths, dtype, *index_pair, n=0 if case == "zero_cols" else 19)
     values = (torch.arange(a.numel(), device=a.device) % 7 - 3).float() / 16
     a.copy_((torch.complex(values, values.flip(0) / 2) if dtype.is_complex else values).to(dtype))
