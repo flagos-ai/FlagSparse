@@ -1774,6 +1774,39 @@ def test_csr_locality_models_preserve_duplicates_and_actual_adjacent_windows():
 
 
 
+def test_prepared_csr_spmv_slots_cover_route_assignments():
+    """Static contract: adding a route field must not bypass the slotted class."""
+    tree = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PreparedCsrSpmv")
+    slot_expr = next(n.value for n in cls.body if isinstance(n, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "__slots__" for t in n.targets))
+    # Includes the conditional ROCm extension without executing its condition.
+    slots = {n.value for n in ast.walk(slot_expr) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    checked = [(cls, {"self"}), (functions["_configure_spmv_route"], {"prepared"}),
+               (functions["_spmv_prepared_with_int32_indices"], {"result"}),
+               (functions["_spmv_execution_matrix"], {"execution"})]
+    for scope, receivers in checked:
+        written = {n.attr for n in ast.walk(scope) if isinstance(n, ast.Attribute)
+                   and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name)
+                   and n.value.id in receivers}
+        assert written <= slots, f"{scope.name}: fields missing from __slots__: {written - slots}"
+    fields = {"compiler_environment", "thread_layout"}
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    initialized = {n.attr for n in ast.walk(init) if isinstance(n, ast.Attribute)
+                   and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name) and n.value.id == "self"}
+    assert fields <= initialized
+    fallback = functions["_spmv_prepared_with_int32_indices"]
+    copied = {n.attr for n in ast.walk(fallback) if isinstance(n, ast.Attribute)
+              and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name) and n.value.id == "result"}
+    assert fields | {"original_inputs"} <= copied
+    # Both assignments must also execute for non-TLE/legacy reconfiguration.
+    rebound = {t.attr for n in functions["_configure_spmv_route"].body if isinstance(n, ast.Assign)
+               for t in n.targets if isinstance(t, ast.Attribute)
+               and isinstance(t.value, ast.Name) and t.value.id == "prepared"}
+    assert fields <= rebound
+
+
 def test_abc_contracts_versions_and_configuration_isolation():
     from dataclasses import replace
     caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
@@ -1828,7 +1861,7 @@ def test_abc_dispatch_lazy_import_and_old_kernel_isolation():
     for kernel in ("abc_aligned_vector_kernel", "abc_merge_classified_kernel", "abc_rowwindow_smem_kernel",
                    "abc_flat_smem_kernel", "abc_vector_layout_kernel", "abc_static_layout_kernel", "abc_merge_smem_kernel"):
         assert kernel in runtime and kernel in functions
-    for forbidden in (".item(", "build_plan(", "run_window_or_merge(", "prepare_abc_environment("):
+    for forbidden in (".item(", "build_plan(", "run_window_or_merge(", "prepare_compiler_environment("):
         assert forbidden not in runtime
     for name in ("abc_rowwindow_smem_kernel", "abc_flat_smem_kernel", "abc_merge_smem_kernel"):
         assert "tl.debug_barrier()" in functions[name]

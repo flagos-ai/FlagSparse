@@ -158,6 +158,8 @@ class PreparedCsrSpmv:
         "config_source",
         "backend_caps",
         "config_rejections",
+        "compiler_environment",
+        "thread_layout",
     ) + (("rocm_nnz_plan",) if _is_rocm_runtime() else ())
 
     def __init__(
@@ -180,6 +182,7 @@ class PreparedCsrSpmv:
         index_fallback_applied=False,
         index_fallback_reason=None,
     ):
+        self.original_inputs = (data, kernel_indices, kernel_indptr)
         self.data = data
         self.kernel_indices = kernel_indices
         self.kernel_indptr = kernel_indptr
@@ -210,6 +213,9 @@ class PreparedCsrSpmv:
         self.config_source = "legacy"
         self.backend_caps = None
         self.config_rejections = []
+        # Host-only launch metadata; never a matrix execution plan or GPU cache.
+        self.compiler_environment = {}
+        self.thread_layout = None
         if _is_rocm_runtime():
             self.rocm_nnz_plan = None
 
@@ -1435,6 +1441,10 @@ def _spmv_prepared_with_int32_indices(prepared, reason):
     result.config_source = prepared.config_source
     result.backend_caps = prepared.backend_caps
     result.config_rejections = deepcopy(prepared.config_rejections)
+    result.original_inputs = prepared.original_inputs
+    result.compiler_environment = dict(prepared.compiler_environment)
+    # Layout descriptors are immutable and independent of the index width.
+    result.thread_layout = prepared.thread_layout
     if prepared.transpose_plan is not None:
         from . import _spmv_csr_transpose
         result.transpose_plan = _spmv_csr_transpose.prepare(kernel_indices, kernel_indptr, prepared.shape)
@@ -1562,10 +1572,15 @@ def _configure_spmv_route(prepared, alg, config=None):
         resolved, caps, config, return_rejections=True,
         mean_row_nnz=prepared.data.numel() / max(prepared.n_cols if prepared.transpose else prepared.n_rows, 1)
     )
+    compiler_environment, thread_layout = {}, None
     if resolved in _csr_config.ABC_ALGORITHMS:
-        from ._spmv_csr_kernels import prepare_abc_environment, prepare_abc_layout
-        prepared.abc_environment = prepare_abc_environment(resolved)
-        prepared.abc_layout = prepare_abc_layout(resolved, actual)
+        from ._spmv_csr_kernels import prepare_compiler_environment, prepare_thread_layout
+        compiler_environment = prepare_compiler_environment(resolved)
+        thread_layout = prepare_thread_layout(resolved, actual)
+    # A copied prepared may be rebound to a different algorithm/configuration.
+    # Rebuild or clear both fields instead of inheriting its previous layout.
+    prepared.compiler_environment = compiler_environment
+    prepared.thread_layout = thread_layout
     if (
         resolved == "row_tile"
         and caps.backend == "rocm"

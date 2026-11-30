@@ -2328,7 +2328,7 @@ def subgroup_pair_mixed_kernel(A, I, P, X, Y, M, XS, YS,
 _abc_tle = None
 
 
-def prepare_abc_environment(alg):
+def prepare_compiler_environment(alg):
     from . import _spmv_csr_config as policy
     if alg not in policy.TLE_ALGORITHMS:
         return dict(compiler_tier="A", flagtree_api=None)
@@ -2355,7 +2355,7 @@ def prepare_abc_environment(alg):
                 tle_module_path=_abc_tle.__file__)
 
 
-def prepare_abc_layout(alg, config):
+def prepare_thread_layout(alg, config):
     """Immutable launch metadata, created at prepare just like the 0.7 examples."""
     if config.get("layout_mode") != "explicit":
         return None
@@ -2711,11 +2711,11 @@ def run_abc(prepared, x, out, timing, phase):
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"], **launch)
             elif alg == "csr_vector_layout_reduce":
                 abc_vector_layout_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"],
-                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.abc_layout, **launch)
+                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout, **launch)
             elif alg == "csr_static_layout_reduce":
                 abc_static_layout_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
                     *args, m, xs, ys, R=cfg["rows_per_group"], V=cfg["lanes_per_row"],
-                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.abc_layout, **launch)
+                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout, **launch)
             else:
                 raise ValueError(f"unrouted ABC algorithm {alg}")
         if target is not y:
@@ -2727,7 +2727,7 @@ def run_abc(prepared, x, out, timing, phase):
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
         execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
         execution_indptr_dtype=str(prepared.kernel_indptr.dtype).removeprefix("torch."),
-        **prepared.abc_environment, validation="hardware_unverified", plan_strategy="inside_compute_kernel",
+        **prepared.compiler_environment, validation="hardware_unverified", plan_strategy="inside_compute_kernel",
         workspace_peak_bytes=extra, descriptor_peak_bytes=0, shared_product_bytes_per_cta=smem,
         output_buffer_identity="compute_precision_buffer" if extra else "output",
         initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",

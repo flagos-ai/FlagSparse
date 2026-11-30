@@ -200,7 +200,7 @@ COO/CSC/SpMM沿用各自现有规则，不复制CSR FP32高精度策略。AlphaS
 | 环境/集合 | 必须测试的对照 | 可以回答什么 |
 |---|---|---|
 | E05：现有0.5 | 原完整算法族+S128；A；B | A/B在现有环境的真实增量 |
-| E07：独立0.7 venv、同一SIF | 相同旧算法族+S128；A；能够兼容的B原代码；C | 编译器变化、算法变化分别多少 |
+| E07：用户已在原venv升级0.7、同一SIF | 相同旧算法族+S128；A；能够兼容的B原代码；C | 同一编译环境中比较算法；不能把跨版本旧结果当作同批控制 |
 
 记旧最佳为 `O05(m)`/`O07(m)`。`GM(O05/O07)`衡量升级编译器的观测收益；`GM(O07/min(O07,C))`衡量C在同编译器的新增收益。不能用旧0.5的单个慢算法直接对比0.7+C并全部归功于TLE。两套环境均重新测同格式cuSPARSE baseline，不自动backfill证明新收益。
 
@@ -300,3 +300,46 @@ quick 包含四种 half 组合、FP32/FP64/complex64/complex128 及三个 ops；
 本地静态验收记录：9 个修改的 Python 文件 AST 解析通过；`git diff --check` 通过；对照基线 AST，原 kernel 模块 63 个已有函数体全部未变，原 `_defaults` 与默认 transpose 路由判定未变。七个名称的公开常量、执行分支、准确性测试、registry 和支持表逐一核对。Git 暂存区为空。没有执行任何项目功能导入、pytest、算子、Triton 编译或性能采样。
 
 0.7 layout 对象的构造采用官方 [frontend 用例](https://github.com/flagos-ai/FlagTree/blob/0.7.0/python/test/tle/unit/test_tle.py) 的 host 构造、constexpr 参数传入方式；对象只依赖 fixed config，属于 prepare 的不可变 launch 元数据，并非矩阵运行计划或跨调用 GPU 缓存。
+
+### 10.4 2026-11-30：prepared 契约修复与重新验证顺序
+
+11.29/11.30 的七个候选均在 prepare 写入未声明的 slotted 属性时失败。此前的“源码接入”不等于完整调用链通过；这些 ERROR 不能用于判断新算法快慢。完整数据证据见 [11.30 分析](../../../test_mixed_data/11.30data/analysis/REPORT.md)。
+
+ABC 是本方案的路线代号，不是新增格式或调度机制。原 `abc_environment`、`abc_layout` 的用途分别是编译器能力/版本记录与编译期线程布局，命名现改为 `compiler_environment`、`thread_layout`；相应 helper 为 `prepare_compiler_environment`、`prepare_thread_layout`。公开算法名、CSV 的路线分类字段和旧 pytest 的 abc 分组仍保留，便于历史数据与测试选择兼容。普通 Triton 路径不因此导入 TLE。
+
+字段生命周期：
+
+| 场景 | 必须保持的契约 |
+|---|---|
+| 创建 prepared | slots 显式声明两个字段；环境初始化为空字典，布局初始化为 None |
+| 选择候选 | prepare 时检查能力并创建 host 布局；不是设备执行计划 |
+| 同一算法换布局配置 | 重新解析并构造，不能继承上一配置的 explicit 布局 |
+| 切换到旧算法 | 清空环境与布局；不改变旧算法默认配置 |
+| trans/conj 执行副本 | 浅拷贝保留不可变布局和只读环境信息；CSR 重建仍在原 run 边界 |
+| int64 安全回退 | 环境字典独立复制，布局对象按不可变元数据共享；保留原始输入别名检查来源 |
+| 完整 run | 不新增能力查询、布局构建、缓存或计时外设备工作 |
+
+在原 CI 策略文件补 AST 字段契约检查：class 初始化、route 配置、转置副本和索引回退的属性赋值必须落入 slots；新字段必须初始化、复制和在重绑定时清空。在原 `spmv_csr` accuracy 文件补充 native 执行副本字段检查、regular/mixed 的索引回退及配置重绑定检查。无需新增 marker、测试脚本或 runner 分支。
+
+计算节点按以下关卡推进，完整命令在聊天中提供，不放入本文：
+
+1. 七算法逐个 smoke，regular/mixed 分开，覆盖适用类型、三种 op 和布局字段；任一失败或环境能力跳过均不得视为七算法通过。
+2. 通过后运行契约用例和 normal。编译/执行失败保留原 traceback；不通过扩大 SKIP 或放宽容差继续。
+3. 原 benchmark 用小目标集开展交错实验：三轮的第1/3轮正序、第2轮逆序，减少固定启动顺序造成的偏差。所有记录独立保存，不取跨轮最小耗时代替重复统计。
+
+| 实验 | 目标矩阵 | 固定条件与开关 | 必须同批保留的对照 |
+|---|---|---|---|
+| 行起点对齐 | TSOPF，随后 mip1 | K128/warps2，D1 对 D32 | row_vector K128/warps2，以及全族旧最佳 |
+| 单 owner 快速路径 | mip1、wiki-Talk | C128/L4，fastpath=false/true | 旧 merge C128/L4 |
+| 行窗口 SMEM | neos3、roadNet-TX | R8/V8/warps4，T128/256 | scalar_bound、static_tile、S128 |
+| flat SMEM | mip1、wiki-Talk | R8/V8/warps4，T128/256 | 旧 nnz_local；同时核对混合 tile 行跨度 |
+| 显式布局 | TSOPF、neos3、roadNet-TX | vector 固定K128/warps2，static固定R8/V8/warps2；compiler/explicit | row_vector、static_tile |
+| SMEM merge | mip1、wiki-Talk | C128/L4，fastpath开关 | A classified、旧merge；区分atomic数变化与SMEM变化 |
+
+不预设这批候选有收益。目标集验证后再运行30矩阵的 compare，并独立补 S128。regular四类型和mixed四组合分别统计；non优先，trans/conj随后独立统计。regular转置当前 CuPy baseline 缺失时明确 N/A，不能借用mixed baseline。保留cuSPARSE baseline、分段诊断、吞吐与逻辑带宽，精度FAIL的有效时间仍保留。
+
+验收同时报告：新候选对自身控制的改善、相对旧最佳的差距、加入全族后逐矩阵最佳GM的变化、胜出margin和三轮稳定性。SMEM、布局源码形状不能代替寄存器/spill/访存证据；wiki空行跨度和单owner比例只用于筛选实验，不当成时间占比。
+
+本次修复不改变七个 kernel 的计算体、默认参数、默认路由或计时口径。代码静态检查与实机编译/正确性/性能状态分开记录；计算节点结果仍待用户执行。
+
+本轮静态记录：工作分支 `zyq_sparse`，开始时 HEAD 为 `69ee9a1151fb88dcbab6084301533644729b0173`；4个修改的Python文件AST通过，slots写集合检查通过，kernel模块58个JIT函数与该HEAD逐定义AST一致，`git diff --check`通过。没有导入运行项目模块、执行pytest或编译kernel；没有暂存提交。

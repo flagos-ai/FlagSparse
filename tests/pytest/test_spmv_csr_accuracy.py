@@ -2717,6 +2717,21 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
         record_property(key, value)
     try:
         prepared = _new_prepared(a, i, p, shape, alg, op=op, config=config)
+        spec = spmv_mod.get_spmv_csr_algorithm_spec(alg)
+        assert prepared.compiler_environment["compiler_tier"] == spec["compiler_tier"]
+        explicit_layout = prepared.config.get("layout_mode") == "explicit"
+        assert (prepared.thread_layout is not None) == explicit_layout
+        environment = dict(prepared.compiler_environment)
+        layout = prepared.thread_layout
+        run_candidate = kernels.run_abc
+
+        def check_execution_metadata(route, vector, output, measure, phase):
+            # Includes per-run transpose copies, not only the original prepared.
+            assert route.compiler_environment == environment
+            assert route.thread_layout is layout
+            return run_candidate(route, vector, output, measure, phase)
+
+        monkeypatch.setattr(kernels, "run_abc", check_execution_metadata)
         rtol, atol = close_tolerances(output_dtype)
         ref_type = torch.complex128 if dtype.is_complex else torch.float64
         for timing in (False, True):
@@ -2738,6 +2753,8 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
                 assert meta["flagtree_version"] and meta["tle_module_path"]
             if alg not in spmv_mod._csr_config.ABC_ATOMIC_ALGORITHMS:
                 assert meta["workspace_peak_bytes"] == 0 and meta["atomic_scope"] == "none"
+        # A fresh high-level prepare legitimately creates its own layout object.
+        monkeypatch.setattr(kernels, "run_abc", run_candidate)
         direct = spmv_mod.flagsparse_spmv_csr(a, i, p, x, shape, alg=alg, config=config, op=op, out_dtype=output_dtype)
         torch.testing.assert_close(direct, out, rtol=rtol, atol=atol)
         with pytest.raises(ValueError, match="op"):
@@ -2796,9 +2813,9 @@ def test_spmv_csr_abc_wide_output(alg, dtype, op, record_property):
 
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg", [pytest.param(a, id="abc_" + spmv_mod.get_spmv_csr_algorithm_spec(a)["compiler_tier"].lower() + "-" + a) for a in spmv_mod._csr_config.ABC_ALGORITHMS])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["mixed-f16", "mixed-bf16"])
+@pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES)
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
-def test_spmv_csr_abc_mixed_fallback(alg, dtype, op, monkeypatch):
+def test_spmv_csr_abc_index_fallback(alg, dtype, output_dtype, op, monkeypatch):
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
     reason = spmv_mod._csr_config.abc_tle_reason(alg)
@@ -2810,24 +2827,65 @@ def test_spmv_csr_abc_mixed_fallback(alg, dtype, op, monkeypatch):
     x = torch.full((shape[1] if op == "non" else shape[0],), .25, dtype=dtype, device=a.device)
     a.fill_(.125)
     outer = shape[0] if op == "non" else shape[1]
-    out = torch.empty(2 * outer, dtype=torch.float32, device=a.device)[::2]
+    out = torch.empty(2 * outer, dtype=output_dtype, device=a.device)[::2]
     original = kernels.run_abc
     def require_i32(route, vector, output, timing, phase):
         if route.kernel_indices.dtype == torch.int64:
             raise RuntimeError("unsupported int64 kernel indices")
         assert route.alg == alg and route.config == prepared.config
-        assert output is out and output.dtype == torch.float32
+        assert route.compiler_environment == prepared.compiler_environment
+        assert route.thread_layout is prepared.thread_layout
+        assert route.original_inputs is prepared.original_inputs
+        assert output is out and output.dtype == output_dtype
         return original(route, vector, output, timing, phase)
     monkeypatch.setattr(kernels, "run_abc", require_i32)
     try:
         prepared = _new_prepared(a, i, p, shape, alg, op=op)
         result, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, return_meta=True)
         assert result is out and meta["alg_resolved"] == alg and meta["index_fallback_applied"]
-        expected = golden_csr(a.double(), i, p, x.double(), shape, op).float()
+        ref_type = torch.complex128 if dtype.is_complex else torch.float64
+        expected = golden_csr(a.to(ref_type), i, p, x.to(ref_type), shape, op).to(output_dtype)
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
         prepared.index_fallback_policy = "strict"
         with pytest.raises(RuntimeError, match="unsupported int64"):
             spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", [pytest.param(a, id="abc-" + a) for a in spmv_mod._csr_config.ABC_ALGORITHMS])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["regular-f32", "mixed-f16"])
+def test_spmv_csr_compiler_metadata_rebind(alg, dtype):
+    from copy import copy
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+
+    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    if reason:
+        pytest.skip(reason)
+    if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
+        pytest.skip("compiler candidate backend profile unavailable")
+    a, i, p, _, shape = _native_case([0, 3, 7], dtype, torch.int64, torch.int64, n=11)
+    try:
+        prepared = _new_prepared(a, i, p, shape, alg)
+        environment, layout = dict(prepared.compiler_environment), prepared.thread_layout
+        old_config = dict(prepared.config)
+        legacy = spmv_mod._configure_spmv_route(copy(prepared), "row_vector")
+        assert legacy.compiler_environment == {} and legacy.thread_layout is None
+        assert prepared.compiler_environment == environment and prepared.thread_layout is layout
+        assert prepared.config == old_config and prepared.alg == alg
+        rebound = spmv_mod._configure_spmv_route(copy(legacy), alg)
+        assert rebound.compiler_environment == environment and rebound.config == old_config
+        fallback = spmv_mod._spmv_prepared_with_int32_indices(prepared, "unsupported int64 kernel indices")
+        assert fallback.compiler_environment == environment
+        assert fallback.compiler_environment is not prepared.compiler_environment
+        assert fallback.thread_layout is layout
+        assert fallback.original_inputs is prepared.original_inputs
+        if alg in ("csr_vector_layout_reduce", "csr_static_layout_reduce"):
+            implicit = spmv_mod._configure_spmv_route(copy(prepared), alg, {"layout_mode": "compiler"})
+            assert implicit.thread_layout is None and prepared.thread_layout is layout
+            explicit = spmv_mod._configure_spmv_route(copy(implicit), alg, {"layout_mode": "explicit"})
+            assert explicit.thread_layout is not None
     except BackendCapabilityUnavailable as exc:
         pytest.skip(str(exc))
 
@@ -2843,7 +2901,7 @@ def test_spmv_csr_abc_b_shared_exchange(dtype):
     if spmv_mod._backend_name() != "cuda":
         pytest.skip("reviewed TLE profile is NVIDIA only")
     try:
-        kernels.prepare_abc_environment("csr_rowwindow_smem_reduce")
+        kernels.prepare_compiler_environment("csr_rowwindow_smem_reduce")
     except BackendCapabilityUnavailable as exc:
         pytest.skip(str(exc))
     import triton.experimental.tle.language as tle
