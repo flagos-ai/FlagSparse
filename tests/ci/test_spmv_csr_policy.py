@@ -1815,7 +1815,9 @@ def test_abc_contracts_versions_and_configuration_isolation():
         spec = policy.algorithm_spec(alg)
         cfg, source = policy.resolve_config(alg, caps)
         assert source == "abc-conservative-v1" and cfg["num_stages"] == 1
-        assert spec["implementation_version"] == (2 if alg == "csr_merge_classified_atomic" else 1)
+        revised = {"csr_merge_classified_atomic", "csr_rowwindow_smem_reduce",
+                   "csr_flat_smem_atomic", "csr_merge_smem_atomic", "csr_vector_layout_reduce"}
+        assert spec["implementation_version"] == (2 if alg in revised else 1)
         assert spec["ops"] == ("non", "trans", "conj")
         assert spec["value_dtypes"] == policy.VALUE_DTYPES and spec["validation"] == "hardware_unverified"
         for dtype in policy.VALUE_DTYPES:
@@ -1997,3 +1999,37 @@ def test_abc_launch_arguments_match_jit_signatures():
             assert not set(params[:positional]) & explicit, candidate
             visited.add(candidate)
     assert visited == {name for name in functions if name.startswith("abc_") and name.endswith("_kernel")}
+
+
+def test_abc_shared_allocation_has_no_mixed_type_fallthrough():
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    allocate = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_abc_allocate")
+    # The observed FP64 failure was an if-return followed by an FP32 return.
+    # Both returns must belong to mutually exclusive constexpr branches.
+    assert len(allocate.body) == 1 and isinstance(allocate.body[0], ast.If)
+    branch = allocate.body[0]
+    assert ast.unparse(branch.test) == "ACC == tl.float64"
+    for body, dtype in ((branch.body, "tl.float64"), (branch.orelse, "tl.float32")):
+        assert len(body) == 1 and isinstance(body[0], ast.Return)
+        assert ast.unparse(body[0].value.args[1]) == dtype
+
+
+def test_abc_vector_layout_matches_reduction_rank():
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    host = functions["prepare_thread_layout"]
+    gpu = types.SimpleNamespace(BlockEncoding=lambda *parts: parts)
+    namespace = {"_abc_tle": types.SimpleNamespace(gpu=gpu)}
+    exec(compile(ast.Module(body=[host], type_ignores=[]), "thread_layout", "exec"), namespace)
+    for warps in (1, 2, 4, 8):
+        layout = namespace["prepare_thread_layout"](
+            "csr_vector_layout_reduce", dict(layout_mode="explicit", num_warps=warps))
+        assert layout == ([1, 1], [1, 32], [1, warps], [1, 0])
+    assert namespace["prepare_thread_layout"](
+        "csr_vector_layout_reduce", dict(layout_mode="compiler")) is None
+    kernel = functions["abc_vector_layout_kernel"]
+    for call in (n for n in ast.walk(kernel) if isinstance(n, ast.Call)):
+        if ast.unparse(call.func) == "tl.zeros":
+            assert ast.unparse(call.args[0]) == "(1, K)"
+        if ast.unparse(call.func) == "tl.sum":
+            assert ast.literal_eval(call.args[1]) == 1

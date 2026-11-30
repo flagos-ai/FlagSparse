@@ -29,6 +29,7 @@ if str(SRC) not in sys.path:
 # Imported by name rather than with a from-import: that line would pass 79
 # columns, which isort and black wrap in opposite directions forever.
 transpose = importlib.import_module("flagsparse.sparse_operations._spmv_csr_transpose")
+common = importlib.import_module("flagsparse.sparse_operations._common")
 
 
 class MusaLikeTensor(torch.Tensor):
@@ -95,3 +96,36 @@ def test_real_values_keep_the_direct_index(monkeypatch):
     transpose.gather(values, torch.ones(1), plan, n_rows=1)
 
     torch.testing.assert_close(plan[-1]["values"], values[order])
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize("stride", [1, 2])
+@pytest.mark.parametrize("view_kind", ["conjugate", "negative", "negative_conjugate"])
+def test_complex_reorder_and_scatter_resolve_source_views(dtype, stride, view_kind):
+    real = torch.arange(6 * stride, dtype=torch.float64)
+    storage = torch.complex(real + .25, -real - .5).to(dtype)
+    original = storage.clone()
+    source = storage[::stride]
+    expected = source.clone()
+    if "conjugate" in view_kind:
+        source = source.conj()
+        expected = torch.complex(expected.real, -expected.imag)
+    if "negative" in view_kind:
+        source = torch._neg_view(source)
+        expected = -expected
+    bits = (source.is_conj(), source.is_neg())
+    order = torch.tensor([4, 0, 4, 2, 1, 3])
+    gathered = common._gather_values(source, order)
+    torch.testing.assert_close(gathered, expected[order], rtol=0, atol=0)
+
+    # Duplicated destinations exercise summation, not just a permutation.
+    destinations = torch.tensor([0, 2, 0, 1, 2, 1])
+    target = torch.zeros(6, dtype=dtype)[::2]
+    reference = torch.zeros(3, dtype=dtype)
+    for index, value in zip(destinations.tolist(), expected):
+        reference[index] += value
+    result = common._index_add_values(target, 0, destinations, source)
+    assert result is target
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    torch.testing.assert_close(storage, original, rtol=0, atol=0)
+    assert (source.is_conj(), source.is_neg()) == bits

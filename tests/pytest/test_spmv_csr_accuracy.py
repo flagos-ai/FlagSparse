@@ -2659,6 +2659,10 @@ _ABC_CONFIGS = [
     # Compile and execute both classification modes in quick, before long batches.
     pytest.param("csr_merge_classified_atomic", dict(single_row_fastpath=False), id="abc_a-no-fastpath"),
     pytest.param("csr_merge_smem_atomic", dict(single_row_fastpath=False), id="abc_c-no-fastpath"),
+    # Compile the control layouts in quick too, so an explicit-layout failure
+    # can be isolated without starting the full normal matrix of cases.
+    pytest.param("csr_vector_layout_reduce", dict(layout_mode="compiler"), id="abc_c-vector-compiler"),
+    pytest.param("csr_static_layout_reduce", dict(layout_mode="compiler"), id="abc_c-static-compiler"),
 ]
 if not _MIXED_QUICK_MODE:
     _ABC_CONFIGS += [
@@ -2667,8 +2671,6 @@ if not _MIXED_QUICK_MODE:
         pytest.param("csr_merge_classified_atomic", dict(strips_per_program=32, events_per_strip=8), id="abc_a-c32-l8"),
         pytest.param("csr_rowwindow_smem_reduce", dict(block_nnz=128, rows_per_group=16, lanes_per_row=4), id="abc_b-rowwindow-small"),
         pytest.param("csr_flat_smem_atomic", dict(block_nnz=512, rows_per_group=4, lanes_per_row=16), id="abc_b-flat-large"),
-        pytest.param("csr_vector_layout_reduce", dict(layout_mode="compiler"), id="abc_c-vector-compiler"),
-        pytest.param("csr_static_layout_reduce", dict(layout_mode="compiler"), id="abc_c-static-compiler"),
         pytest.param("csr_static_layout_reduce", dict(rows_per_group=4, lanes_per_row=32), id="abc_c-static-wide"),
         pytest.param("csr_merge_smem_atomic", dict(strips_per_program=32, events_per_strip=8), id="abc_c-c32-l8"),
     ]

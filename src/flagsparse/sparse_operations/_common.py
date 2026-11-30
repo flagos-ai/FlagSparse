@@ -617,6 +617,9 @@ def _gather_values(values, order):
     """
     if not _is_complex_dtype(values.dtype):
         return values[order]
+    # Contiguous tensors may still carry lazy conjugate/negative view bits.
+    # Resolve at the reorder boundary, before exposing their real storage.
+    values = values.resolve_conj().resolve_neg()
     real_view = torch.view_as_real(values if values.is_contiguous() else values.contiguous())
     return torch.view_as_complex(real_view[order].contiguous())
 
@@ -640,6 +643,8 @@ def _index_add_values(acc, dim, index, source):
         acc.index_add_(dim, index, source)
         return acc
     acc_real = torch.view_as_real(acc)
+    # Only the read-only source may be materialized: acc must retain its storage.
+    source = source.resolve_conj().resolve_neg()
     src_real = torch.view_as_real(source if source.is_contiguous() else source.contiguous())
     acc_real.index_add_(dim, index, src_real)
     return acc

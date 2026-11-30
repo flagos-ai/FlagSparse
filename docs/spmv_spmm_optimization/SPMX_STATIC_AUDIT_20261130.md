@@ -54,3 +54,39 @@ CSC/CSR 新用例包含 FP16/BF16/FP32/complex64，使用 CPU FP64/complex128 �
 ## 静态验收
 
 当前工作区全部 12 个修改的 Python 文件通过 AST 解析（包括上一轮 4 个文件）；`git diff --check` 通过。新增/修改测试函数名未重复。未运行任何 pytest 或 GPU 编译；未暂存、未提交。当前源码交付与计算节点验收分别记录。
+
+## static_fix_172200 返回后的修复与二次审查
+
+本节对应基线 `167e246a64e08791e1e9d6e8be0f42f30e1a44c3`、分支 `zyq_sparse`。
+上文是前次源码检查记录，不能作为本批硬件验收结论。返回的 smoke 共 246 项通过、3 项失败，853 项因 `-x` 未执行；三项失败均不是数值容差失败。
+
+| 实机证据 | 修复 | 验证边界 |
+|---|---|---|
+| B rowwindow FP32 输入：`_abc_allocate` 的 FP64 与 FP32 buffered tensor 返回类型冲突 | 用显式 `if/else` 互斥 constexpr 分支分配共享内存，保持 FP32 输入按 FP64 计算；共享该 helper 的 flat/SMEM merge 同步受益 | 源码分支检查完成，FP64 和复数实机编译待复测 |
+| C vector FP16：`ConvertTritonToTritonGPU` 触发 `SliceEncodingAttr` 的 parent rank >= 2 断言 | vector 保持每 program 一行，逻辑张量改为 `[1,K]`；BlockEncoding 同为二维，沿轴 1 归约，输出为 `[1]`，不再产生显式一维布局到标量归约 | 是依据本次 IR 设计的修复，不能在未编译前宣称当前 FlagTree 已通过 |
+| CSR SpMM base 的 complex64/conjugate view/trans：重排时 `view_as_real` 报错 | `_gather_values` 在复数存储视图之前解析 conj/negative 标志；物化发生在调用者原本的重排阶段，早于旧 legacy 输入转换 | 保留输入、默认路由、格式及计时边界，GPU 用例待复测 |
+| 二次复查发现同类遗漏：`_index_add_values` 的只读 complex source 也直接转 real view | 仅解析 source，不复制可写 acc，保持返回对象和原地累加身份 | 新增连续/非连续、复数两种精度、重复目的索引的辅助函数回归，尚未执行 |
+
+C vector 的 compiler 对照也使用 `[1,K]` 计算体，避免对照同时改变布局和逻辑形状。配置字段、每 program 行数、K、warp 数、数值策略均不变；实现版本升为 2。三个共享内存算法也升为版本 2，classified 保留已有版本 2；aligned/static 的实现版本不变。比较历史 C vector 数据时必须区分实现版本。
+
+### 二次审查覆盖与结果
+
+| 审查项 | 实际检查内容 | 结论与保留限制 |
+|---|---|---|
+| JIT 多返回函数 | 检索 SpMV/SpMM/shared 模块中所有有多个 return 的 JIT helper；核对形状和计算类型 | 分配 helper 的不同 buffered dtype 必须隔离；其余乘积 helper 返回相同形状、相同累加精度的二元组，未进行无意义改写 |
+| 显式布局 | vector 的 `[1,K]` 与二维 layout、轴 1 reduce、`[1]` out owner 对齐；static 原二维路径单独保留 | 去掉已观察到的一维父布局触发形式；不能由 AST 推断编译器所有 pass 正确 |
+| 动态分支与同步 | classified 的 scalar/strip/record 命名分离；flat/merge 的动态条件为 CTA 统一标量；SMEM 写入后、复用前 barrier 保留 | 不改变旧分工、浮点精度、atomic 策略；实际竞争和编译行为仍需硬件验证 |
+| 视图与阶段 | 从 CSR SpMM run 追踪到转置、gather、real view；检查共用 gather 和 scatter-source 边界 | 修复在故障发生之前，而不是在之后补转换；不预转换测试输入来绕过算子 |
+| 输出和索引 | vector 输出行张量与归约结果同形状，沿原 YS 写回；索引与地址保持 int64；空行归约初值为零 | 不引入 reshape 输出副本，不扩大索引支持声明 |
+| 调用链及范围 | JIT 签名、原 launch 参数、prepared/thread_layout 传递及同算法 fallback；diff 对照基线 | 未改公开签名、默认配置、默认路由、baseline、runner 或计时公式 |
+
+### 回归覆盖更新
+
+- 原 `test_spmv_csr_accuracy.py`：把 C vector/static 的 compiler 对照配置移入 quick（normal 继续包含），原显式配置和七个算法保留。
+- 原 `test_spmm_csr_accuracy.py`：lazy sparse 用例补 FP64/complex128 和同时存在 negative/conjugate 标志；继续覆盖 non/trans/conj、strided out、输入不变。
+- 原 `test_spmv_csr_transpose_complex_gather.py`：增加 helper 层的复数 gather/index_add 视图回归，覆盖连续/非连续、重复索引及 acc 身份；不新增测试入口。
+- 原 `test_spmv_csr_policy.py`：补共享内存返回分支、host layout 与 kernel reduction rank 的源码契约，更新版本断言。源码契约测试不能替代 GPU 编译测试。
+
+二次静态检查：37 个相关源码/accuracy/policy 文件完成 AST 和符号表解析；修改文件无重复顶层测试名，JIT 签名未改变，`git diff --check` 通过。未执行测试函数、功能导入、pytest、Triton 编译或算子；未暂存、未提交。没有新增异常捕获、重试、静默 fallback、容差放宽或编译失败后自动切换布局。
+
+下一次必须先独立复测三个失败路径，再按候选分别运行 smoke，避免首个候选失败阻断其他候选。源码修复完成、编译通过、数值正确是三个不同状态。本次只完成第一个状态及静态复查。

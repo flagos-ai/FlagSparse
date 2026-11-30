@@ -2360,7 +2360,9 @@ def prepare_thread_layout(alg, config):
     if config.get("layout_mode") != "explicit":
         return None
     if alg == "csr_vector_layout_reduce":
-        return _abc_tle.gpu.BlockEncoding([1], [32], [config["num_warps"]], [0])
+        # Keep a row axis after the reduction. FlagTree 0.7's conversion pass
+        # rejects a rank-one parent when building the scalar slice encoding.
+        return _abc_tle.gpu.BlockEncoding([1, 1], [1, 32], [1, config["num_warps"]], [1, 0])
     if alg == "csr_static_layout_reduce":
         v = config["lanes_per_row"]
         return _abc_tle.gpu.BlockEncoding([1, 1], [32 // v, v], [config["num_warps"], 1], [1, 0])
@@ -2392,8 +2394,9 @@ def _abc_allocate(T: tl.constexpr, ACC: tl.constexpr):
     if ACC == tl.float64:
         return _abc_tle.gpu.alloc([T], tl.float64, scope=_abc_tle.gpu.smem,
                                   nv_mma_shared_layout=False)
-    return _abc_tle.gpu.alloc([T], tl.float32, scope=_abc_tle.gpu.smem,
-                              nv_mma_shared_layout=False)
+    else:
+        return _abc_tle.gpu.alloc([T], tl.float32, scope=_abc_tle.gpu.smem,
+                                  nv_mma_shared_layout=False)
 
 
 @triton.jit
@@ -2631,8 +2634,10 @@ def abc_vector_layout_kernel(A, I, P, X, Y, M, XS, YS,
     row = tl.program_id(0).to(tl.int64)
     start = tl.load(P + row).to(tl.int64)
     stop = tl.load(P + row + 1).to(tl.int64)
-    lane = tl.arange(0, K).to(tl.int64)
-    re, im = tl.zeros((K,), ACC), tl.zeros((K,), ACC)
+    # Use the same [1, K] computation in compiler and explicit modes; the
+    # experiment varies layout only, not the number of rows or accumulators.
+    lane = tl.arange(0, K)[None, :].to(tl.int64)
+    re, im = tl.zeros((1, K), ACC), tl.zeros((1, K), ACC)
     if EXPLICIT:
         lane = _abc_tle.gpu.set_layout(lane, LAYOUT)
         re = _abc_tle.gpu.set_layout(re, LAYOUT)
@@ -2643,7 +2648,8 @@ def abc_vector_layout_kernel(A, I, P, X, Y, M, XS, YS,
         re += pr
         if COMPLEX:
             im += pi
-    _csr_direct_store(Y, row, tl.sum(re, 0), tl.sum(im, 0), row < M, YS, COMPLEX)
+    output_row = row + tl.arange(0, 1).to(tl.int64)
+    _csr_direct_store(Y, output_row, tl.sum(re, 1), tl.sum(im, 1), output_row < M, YS, COMPLEX)
 
 
 @triton.jit

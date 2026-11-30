@@ -818,10 +818,11 @@ def test_csr_nnz_atomic_single_execution_row(dtype, op, n):
 
 @pytest.mark.spmm_csr
 @pytest.mark.parametrize("alg", ["csr_base", "spmm_csr_alg2"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.complex64],
-                         ids=["f16", "bf16", "f32", "c64"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64,
+                                  torch.complex64, torch.complex128],
+                         ids=["f16", "bf16", "f32", "f64", "c64", "c128"])
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
-@pytest.mark.parametrize("view_kind", ["negative", "conjugate"])
+@pytest.mark.parametrize("view_kind", ["negative", "conjugate", "negative_conjugate"])
 def test_spmm_csr_registered_lazy_sparse_values(alg, dtype, op, view_kind, record_property):
     from importlib import import_module
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
@@ -830,7 +831,9 @@ def test_spmm_csr_registered_lazy_sparse_values(alg, dtype, op, view_kind, recor
     source = torch.tensor([1, -.5, 2, .25], dtype=dtype, device=device)
     if dtype.is_complex:
         source += torch.tensor([.5j, 1j, -.25j, 2j], dtype=dtype, device=device)
-    values = torch._neg_view(source) if view_kind == "negative" else source.conj()
+    values = source.conj() if "conjugate" in view_kind else source
+    if "negative" in view_kind:
+        values = torch._neg_view(values)
     indices = torch.tensor([0, 2, 1, 3], dtype=torch.int32, device=device)
     ptr = torch.tensor([0, 2, 2, 4], dtype=torch.int32, device=device)
     inner, outer = (4, 3) if op == "non" else (3, 4)
@@ -856,8 +859,8 @@ def test_spmm_csr_registered_lazy_sparse_values(alg, dtype, op, view_kind, recor
     torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
     torch.testing.assert_close(source, original, rtol=0, atol=0)
     # Preparing/running must not clear view bits on the user's tensor.
-    assert values.is_neg() == (view_kind == "negative")
-    assert values.is_conj() == (view_kind == "conjugate" and dtype.is_complex)
+    assert values.is_neg() == ("negative" in view_kind)
+    assert values.is_conj() == ("conjugate" in view_kind and dtype.is_complex)
     for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
                            output_dtype=str(output_dtype), opA=op, opB="non").items():
         record_property(key, value)
