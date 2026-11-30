@@ -179,9 +179,9 @@ def algorithm_spec(alg):
     if name in ABC_ALGORITHMS:
         atomic = name in ABC_ATOMIC_ALGORITHMS
         return dict(
-            name=name, implementation_version=2 if name in (
+            name=name, implementation_version=3 if name == "csr_vector_layout_reduce" else 2 if name in (
                 "csr_merge_classified_atomic", "csr_rowwindow_smem_reduce",
-                "csr_flat_smem_atomic", "csr_merge_smem_atomic", "csr_vector_layout_reduce",
+                "csr_flat_smem_atomic", "csr_merge_smem_atomic", "csr_static_layout_reduce",
             ) else 1,
             ops=("non", "trans", "conj"),
             value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"),

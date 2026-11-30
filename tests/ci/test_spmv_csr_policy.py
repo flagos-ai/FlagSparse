@@ -1816,8 +1816,8 @@ def test_abc_contracts_versions_and_configuration_isolation():
         cfg, source = policy.resolve_config(alg, caps)
         assert source == "abc-conservative-v1" and cfg["num_stages"] == 1
         revised = {"csr_merge_classified_atomic", "csr_rowwindow_smem_reduce",
-                   "csr_flat_smem_atomic", "csr_merge_smem_atomic", "csr_vector_layout_reduce"}
-        assert spec["implementation_version"] == (2 if alg in revised else 1)
+                   "csr_flat_smem_atomic", "csr_merge_smem_atomic", "csr_static_layout_reduce"}
+        assert spec["implementation_version"] == (3 if alg == "csr_vector_layout_reduce" else 2 if alg in revised else 1)
         assert spec["ops"] == ("non", "trans", "conj")
         assert spec["value_dtypes"] == policy.VALUE_DTYPES and spec["validation"] == "hardware_unverified"
         for dtype in policy.VALUE_DTYPES:
@@ -2018,13 +2018,21 @@ def test_abc_vector_layout_matches_reduction_rank():
     tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     host = functions["prepare_thread_layout"]
-    gpu = types.SimpleNamespace(BlockEncoding=lambda *parts: parts)
+    gpu = types.SimpleNamespace(BlockEncoding=lambda *parts: parts,
+                                SlicedEncoding=lambda axis, parent: (axis, parent))
     namespace = {"_abc_tle": types.SimpleNamespace(gpu=gpu)}
     exec(compile(ast.Module(body=[host], type_ignores=[]), "thread_layout", "exec"), namespace)
     for warps in (1, 2, 4, 8):
         layout = namespace["prepare_thread_layout"](
             "csr_vector_layout_reduce", dict(layout_mode="explicit", num_warps=warps))
-        assert layout == ([1, 1], [1, 32], [1, warps], [1, 0])
+        parent = ([1, 1], [1, 32], [1, warps], [1, 0])
+        assert layout == (parent, (1, parent), (0, parent))
+        for lanes in (4, 8, 16, 32):
+            static = namespace["prepare_thread_layout"](
+                "csr_static_layout_reduce",
+                dict(layout_mode="explicit", num_warps=warps, lanes_per_row=lanes))
+            parent = ([1, 1], [32 // lanes, lanes], [warps, 1], [1, 0])
+            assert static == (parent, (1, parent), (0, parent))
     assert namespace["prepare_thread_layout"](
         "csr_vector_layout_reduce", dict(layout_mode="compiler")) is None
     kernel = functions["abc_vector_layout_kernel"]
@@ -2033,3 +2041,27 @@ def test_abc_vector_layout_matches_reduction_rank():
             assert ast.unparse(call.args[0]) == "(1, K)"
         if ast.unparse(call.func) == "tl.sum":
             assert ast.literal_eval(call.args[1]) == 1
+
+
+def test_abc_layout_memory_operands_and_control_bound_are_explicit():
+    """The 0.7 hint pass does not reconcile StoreOp's three operands for us."""
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    store = functions["_abc_layout_store"]
+    marked = {ast.unparse(n.args[0]): ast.unparse(n.args[1]) for n in ast.walk(store)
+              if isinstance(n, ast.Call) and ast.unparse(n.func) == "_abc_tle.gpu.set_layout"}
+    assert marked == {name: "LAYOUT[1]" for name in
+                      ("real_ptr", "imag_ptr", "real_value", "imag_value", "valid")}
+    for name in ("abc_vector_layout_kernel", "abc_static_layout_kernel"):
+        calls = [n for n in ast.walk(functions[name]) if isinstance(n, ast.Call)]
+        assert any(ast.unparse(n.func) == "_abc_layout_store" for n in calls)
+        assert not any(ast.unparse(n.func) == "tl.max" for n in calls)
+    static = functions["abc_static_layout_kernel"]
+    marked = {ast.unparse(n.args[0]): ast.unparse(n.args[1]) for n in ast.walk(static)
+              if isinstance(n, ast.Call) and ast.unparse(n.func) == "_abc_tle.gpu.set_layout"}
+    assert marked["row_ids"] == "LAYOUT[1]" and marked["lane_ids"] == "LAYOUT[2]"
+    # The bound uses scalar loads, not a rank-one encoded reduction to scalar.
+    control = next(n for n in static.body if isinstance(n, ast.For)
+                   and ast.unparse(n.iter) == "tl.static_range(R)")
+    assert "tl.load(P + control_row" in ast.unparse(control)
+    assert "tl.maximum(max_length, control_stop - control_start)" in ast.unparse(control)

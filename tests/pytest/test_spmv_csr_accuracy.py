@@ -2678,6 +2678,45 @@ if not _MIXED_QUICK_MODE:
 
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES)
+@pytest.mark.parametrize("alg,config", [
+    pytest.param("csr_vector_layout_reduce", dict(block_nnz=128, num_warps=2), id="abc_c-vector"),
+    pytest.param("csr_static_layout_reduce", dict(rows_per_group=4, lanes_per_row=4), id="abc_c-static-equal"),
+    pytest.param("csr_static_layout_reduce", dict(rows_per_group=4, lanes_per_row=8), id="abc_c-static-unequal"),
+])
+@pytest.mark.parametrize("layout_mode", ["compiler", "explicit"])
+def test_spmv_csr_abc_layout_memory(dtype, output_dtype, alg, config, layout_mode, record_property):
+    """Isolate layout inference, final casts and strided stores on a small case."""
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    if reason:
+        pytest.skip(reason)
+    a, i, p, x, shape = _native_case([0, 1, 3, 4, 5, 129, 0], dtype,
+                                    torch.int64, torch.int32, n=17)
+    config = dict(config, layout_mode=layout_mode)
+    backing = torch.full((3 * shape[0],), float("nan"), dtype=output_dtype, device=a.device)
+    out = backing[::3]
+    originals = [t.clone() for t in (a, i, p, x)]
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           compute_dtype=spmv_mod._csr_config.compute_dtype(alg, dtype),
+                           output_dtype=str(output_dtype), opA="non", config=config).items():
+        record_property(key, value)
+    try:
+        prepared = _new_prepared(a, i, p, shape, alg, config=config)
+        result = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    ref_type = torch.complex128 if dtype.is_complex else torch.float64
+    expected = golden_csr(a.to(ref_type), i, p, x.to(ref_type), shape, "non").to(output_dtype)
+    rtol, atol = close_tolerances(output_dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    assert result is out
+    assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
+    for value, original in zip((a, i, p, x), originals):
+        torch.testing.assert_close(value, original, rtol=0, atol=0)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES)
 @pytest.mark.parametrize("alg,config", _ABC_CONFIGS)
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
 @pytest.mark.parametrize("case", ["boundary", "event_gap", "empty_rows"] if _MIXED_QUICK_MODE else ["boundary", "event_gap", "zero_rows", "zero_cols", "empty_rows"])

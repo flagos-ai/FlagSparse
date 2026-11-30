@@ -2346,6 +2346,8 @@ def prepare_compiler_environment(alg):
     required = ("alloc", "local_ptr", "smem")
     if alg in policy.ABC_C_ALGORITHMS:
         required += ("set_layout", "BlockEncoding")
+    if alg in ("csr_vector_layout_reduce", "csr_static_layout_reduce"):
+        required += ("SlicedEncoding",)
     missing = [name for name in required if not hasattr(_abc_tle.gpu, name)]
     if missing:
         raise RuntimeError(f"FlagTree {version('flagtree')} lacks declared TLE APIs: {missing}")
@@ -2356,17 +2358,20 @@ def prepare_compiler_environment(alg):
 
 
 def prepare_thread_layout(alg, config):
-    """Immutable launch metadata, created at prepare just like the 0.7 examples."""
+    """Parent, row slice and lane slice; immutable metadata for one config."""
     if config.get("layout_mode") != "explicit":
         return None
     if alg == "csr_vector_layout_reduce":
         # Keep a row axis after the reduction. FlagTree 0.7's conversion pass
         # rejects a rank-one parent when building the scalar slice encoding.
-        return _abc_tle.gpu.BlockEncoding([1, 1], [1, 32], [1, config["num_warps"]], [1, 0])
-    if alg == "csr_static_layout_reduce":
+        parent = _abc_tle.gpu.BlockEncoding([1, 1], [1, 32], [1, config["num_warps"]], [1, 0])
+    elif alg == "csr_static_layout_reduce":
         v = config["lanes_per_row"]
-        return _abc_tle.gpu.BlockEncoding([1, 1], [32 // v, v], [config["num_warps"], 1], [1, 0])
-    raise ValueError(f"layout config is not defined for {alg}")
+        parent = _abc_tle.gpu.BlockEncoding([1, 1], [32 // v, v], [config["num_warps"], 1], [1, 0])
+    else:
+        raise ValueError(f"layout config is not defined for {alg}")
+    return (parent, _abc_tle.gpu.SlicedEncoding(1, parent),
+            _abc_tle.gpu.SlicedEncoding(0, parent))
 
 
 @triton.jit
@@ -2628,6 +2633,32 @@ def abc_merge_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
 
 
 @triton.jit
+def _abc_layout_store(Y, row, re, im, valid, YS,
+                      COMPLEX: tl.constexpr, EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr):
+    # Store has no results: 0.7's forward hint propagation does not reconcile
+    # its independent pointer/value/mask operands. Give all three the row
+    # slice encoding of the reduction, not a fresh default blocked encoding.
+    offset = row.to(tl.int64) * tl.cast(YS, tl.int64)
+    if COMPLEX:
+        real_ptr, imag_ptr = Y + 2 * offset, Y + 2 * offset + 1
+    else:
+        real_ptr = Y + offset
+    real_value = re.to(Y.dtype.element_ty)
+    if COMPLEX:
+        imag_value = im.to(Y.dtype.element_ty)
+    if EXPLICIT:
+        real_ptr = _abc_tle.gpu.set_layout(real_ptr, LAYOUT[1])
+        real_value = _abc_tle.gpu.set_layout(real_value, LAYOUT[1])
+        valid = _abc_tle.gpu.set_layout(valid, LAYOUT[1])
+        if COMPLEX:
+            imag_ptr = _abc_tle.gpu.set_layout(imag_ptr, LAYOUT[1])
+            imag_value = _abc_tle.gpu.set_layout(imag_value, LAYOUT[1])
+    tl.store(real_ptr, real_value, valid)
+    if COMPLEX:
+        tl.store(imag_ptr, imag_value, valid)
+
+
+@triton.jit
 def abc_vector_layout_kernel(A, I, P, X, Y, M, XS, YS,
                              K: tl.constexpr, EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr,
                              COMPLEX: tl.constexpr, ACC: tl.constexpr):
@@ -2636,12 +2667,15 @@ def abc_vector_layout_kernel(A, I, P, X, Y, M, XS, YS,
     stop = tl.load(P + row + 1).to(tl.int64)
     # Use the same [1, K] computation in compiler and explicit modes; the
     # experiment varies layout only, not the number of rows or accumulators.
-    lane = tl.arange(0, K)[None, :].to(tl.int64)
+    lane_ids = tl.arange(0, K)
+    if EXPLICIT:
+        lane_ids = _abc_tle.gpu.set_layout(lane_ids, LAYOUT[2])
+    lane = lane_ids[None, :].to(tl.int64)
     re, im = tl.zeros((1, K), ACC), tl.zeros((1, K), ACC)
     if EXPLICIT:
-        lane = _abc_tle.gpu.set_layout(lane, LAYOUT)
-        re = _abc_tle.gpu.set_layout(re, LAYOUT)
-        im = _abc_tle.gpu.set_layout(im, LAYOUT)
+        re = _abc_tle.gpu.set_layout(re, LAYOUT[0])
+        if COMPLEX:
+            im = _abc_tle.gpu.set_layout(im, LAYOUT[0])
     for b in range(start, stop, K):
         pos = b + lane
         pr, pi = _short_row_product(A, I, X, pos, pos < stop, XS, COMPLEX, ACC)
@@ -2649,31 +2683,52 @@ def abc_vector_layout_kernel(A, I, P, X, Y, M, XS, YS,
         if COMPLEX:
             im += pi
     output_row = row + tl.arange(0, 1).to(tl.int64)
-    _csr_direct_store(Y, output_row, tl.sum(re, 1), tl.sum(im, 1), output_row < M, YS, COMPLEX)
+    _abc_layout_store(Y, output_row, tl.sum(re, 1), tl.sum(im, 1), output_row < M,
+                      YS, COMPLEX, EXPLICIT, LAYOUT)
 
 
 @triton.jit
 def abc_static_layout_kernel(A, I, P, X, Y, M, XS, YS,
                              R: tl.constexpr, V: tl.constexpr, EXPLICIT: tl.constexpr,
                              LAYOUT: tl.constexpr, COMPLEX: tl.constexpr, ACC: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R).to(tl.int64)
+    first = tl.program_id(0).to(tl.int64) * R
+    row_ids = tl.arange(0, R)
+    lane_ids = tl.arange(0, V)
+    if EXPLICIT:
+        # Equal R/V ranges are CSE'd before hint propagation. Separate them
+        # with set_layout BEFORE casts/expand_dims give them hard row/lane
+        # encodings. The shared range source then has only soft hints.
+        row_ids = _abc_tle.gpu.set_layout(row_ids, LAYOUT[1])
+        lane_ids = _abc_tle.gpu.set_layout(lane_ids, LAYOUT[2])
+    row = first + row_ids.to(tl.int64)
     start = tl.load(P + row, row < M, 0).to(tl.int64)
     stop = tl.load(P + row + 1, row < M, 0).to(tl.int64)
-    lane = tl.arange(0, V).to(tl.int64)
+    lane = lane_ids.to(tl.int64)
     offset = start[:, None] + lane[None, :]
     re, im = tl.zeros((R, V), ACC), tl.zeros((R, V), ACC)
     if EXPLICIT:
-        offset = _abc_tle.gpu.set_layout(offset, LAYOUT)
-        re = _abc_tle.gpu.set_layout(re, LAYOUT)
-        im = _abc_tle.gpu.set_layout(im, LAYOUT)
-    for q in range(tl.cdiv(tl.max(stop - start, 0), V)):
+        re = _abc_tle.gpu.set_layout(re, LAYOUT[0])
+        if COMPLEX:
+            im = _abc_tle.gpu.set_layout(im, LAYOUT[0])
+    # Keep scalar loop control outside the explicit row-slice graph. A rank-1
+    # tl.max with a propagated encoding creates an invalid rank-0 slice in
+    # 0.7. Scalar pointer loads have no distributed encoding. Both experiment
+    # modes use this exact bound (and its extra 2*R pointer loads).
+    max_length = tl.full((), 0, tl.int64)
+    for r in tl.static_range(R):
+        control_row = first + r
+        control_start = tl.load(P + control_row, control_row < M, 0).to(tl.int64)
+        control_stop = tl.load(P + control_row + 1, control_row < M, 0).to(tl.int64)
+        max_length = tl.maximum(max_length, control_stop - control_start)
+    for q in range(tl.cdiv(max_length, V)):
         pos = offset + q * V
         mask = (row[:, None] < M) & (pos < stop[:, None])
         pr, pi = _short_row_product(A, I, X, pos, mask, XS, COMPLEX, ACC)
         re += pr
         if COMPLEX:
             im += pi
-    _csr_direct_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M, YS, COMPLEX)
+    _abc_layout_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M,
+                      YS, COMPLEX, EXPLICIT, LAYOUT)
 
 
 def run_abc(prepared, x, out, timing, phase):
@@ -2739,6 +2794,9 @@ def run_abc(prepared, x, out, timing, phase):
         output_buffer_identity="compute_precision_buffer" if extra else "output",
         initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",
         output_conversion="final_copy_cast" if extra else "final_store",
+        layout_contract=("parent_row_lane_slices" if cfg.get("layout_mode") == "explicit" else "compiler"),
+        loop_bound_strategy=("scalar_row_pointer_fold" if alg == "csr_static_layout_reduce" else "native"),
+        control_pointer_loads_model_per_cta=(2 * cfg["rows_per_group"] if alg == "csr_static_layout_reduce" else 0),
         atomic_scope=("cross_program_row_fragments" if alg == "csr_merge_classified_atomic"
                       else "all_local_fragments" if atomic else "none"),
         x_stride=tuple(x.stride()), y_stride=tuple(y.stride()))

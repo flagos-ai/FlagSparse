@@ -90,3 +90,21 @@ C vector 的 compiler 对照也使用 `[1,K]` 计算体，避免对照同时改�
 二次静态检查：37 个相关源码/accuracy/policy 文件完成 AST 和符号表解析；修改文件无重复顶层测试名，JIT 签名未改变，`git diff --check` 通过。未执行测试函数、功能导入、pytest、Triton 编译或算子；未暂存、未提交。没有新增异常捕获、重试、静默 fallback、容差放宽或编译失败后自动切换布局。
 
 下一次必须先独立复测三个失败路径，再按候选分别运行 smoke，避免首个候选失败阻断其他候选。源码修复完成、编译通过、数值正确是三个不同状态。本次只完成第一个状态及静态复查。
+
+## smoke_repair_185328：C 层布局传播遗漏的后续修复
+
+本轮基线为 `594c71b4605a797903b474efe439e01b7b676c0c`。返回数据中，regular/mixed 的 aligned、classified（含禁用快速路径）、B rowwindow/flat、C SMEM merge（含禁用快速路径）各 36 项通过。C vector/static 及触发 vector 的 contracts 仍有编译错误，没有证据将其归为精度失败。同日 CSR SpMM 的 lazy-view 修复已有 72 项 regular 用例通过。
+
+上一节对 C vector 的修复仅解决归约秩，遗漏了完整的编码传播。依据 FlagTree 0.7 固定源码 `47970467c4d75a9cfffb84426383c7e7a9f2557a` 的 `propagateTleEncodingHints`、StoreOp 转换及 ReduceOp 编码推断，补充以下内容：
+
+| 确认点 | 修复及边界 |
+|---|---|
+| vector 的 store 指针/值/mask 编码不同 | 专用 `_abc_layout_store` 对三者显式指定相同 row-slice；复数两分量及最终 dtype 转换、真实 stride 保留。旧共享 store 不改 |
+| static R=V 时 arange/cast 被 CSE 合并后收到两种硬编码 | 在 cast/expand 之前分别 set_layout，保留 row/lane 两条转换边界 |
+| static 一维显式 max→标量还可能产生不合法 slice | 用标量行指针读取与标量折叠构建准确上界；compiler/explicit 均使用该方式，源码额外 2R 次标量指针加载模型写入元数据，收益待测 |
+| 布局元数据 | prepared 保存不可变 parent/row-slice/lane-slice 三元组；vector/static 检查 `SlicedEncoding` API；不扩大 B 层依赖 |
+| 实现版本 | vector 升为 3，static 升为 2；其余算法版本、默认参数和路由不变 |
+
+新增原 accuracy 用例覆盖等长/不等长轴、compiler/explicit、四 regular/四 mixed 组合及 strided out；继续使用原 marker、共享容差和 JSON。编译失败不跳过或回退。复测将 compiler 与 explicit 独立运行，避免 `-x` 令对照未执行。
+
+本轮再次检查 63 个相关文件的 AST/符号表，原 JIT 签名未改；仅 C vector/static 计算体及相关布局/元数据修改，未改 baseline、runner 或计时口径。详细日志统计、官方源码链接与成本说明存于工作区 `test_mixed_data/11.30data/smoke_repair_185328/REPAIR_REVIEW.md`。本地未执行算子、pytest、功能导入或离线编译，未暂存提交；新修复仍待计算节点验证。
