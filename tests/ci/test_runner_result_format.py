@@ -40,6 +40,107 @@ from tools.delivery_variants import load_delivery_variants
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("common,per_op,expected", [
+    (["--profile", "nsys"], {}, True),
+    ([], {"spmv_csr": ["--profile=ncu"]}, True),
+    (["--profile-timeout", "30"], {}, False),
+    (["--alg", "compare"], {}, False),
+])
+def test_profiler_cancellation_scope_is_opt_in(common, per_op, expected):
+    assert runner._profiling_requested(common, per_op) is expected
+
+
+def test_disabled_profiler_scope_preserves_handlers(monkeypatch):
+    def unexpected(*args):
+        raise AssertionError("ordinary runner must not install signal handlers")
+
+    monkeypatch.setattr(runner.signal, "signal", unexpected)
+    monkeypatch.setattr(runner, "_PROFILE_RUN_CANCELLATION", None)
+    with runner._profile_run_scope(False) as scope:
+        assert scope is None
+        assert runner._PROFILE_RUN_CANCELLATION is None
+
+
+def test_profile_cancel_stops_registered_groups_and_blocks_later_launches(monkeypatch):
+    processes, stopped = [], []
+
+    def launch(*args, **kwargs):
+        proc = object()
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(runner.subprocess, "Popen", launch)
+    monkeypatch.setattr(runner, "_terminate_process_group", stopped.append)
+    scope = runner._ProfileRunCancellation()
+    first = scope.start(["python", "benchmark.py"])
+    second = scope.start(["python", "benchmark.py"])
+    scope.discard(first)
+    scope.cancel()
+    assert stopped == [second]
+    assert scope.cancelled.is_set()
+    with pytest.raises(KeyboardInterrupt, match="cancelled"):
+        scope.start(["python", "later_benchmark.py"])
+    assert len(processes) == 2
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_profile_subprocess_always_unregisters(monkeypatch, tmp_path, interrupted):
+    stopped = []
+
+    class Process:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            if interrupted:
+                raise KeyboardInterrupt()
+            return "stdout", "stderr"
+
+    proc = Process()
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(runner, "_terminate_process_group", stopped.append)
+    scope = runner._ProfileRunCancellation()
+    monkeypatch.setattr(runner, "_PROFILE_RUN_CANCELLATION", scope)
+    kwargs = dict(project_root=tmp_path, env={}, timeout=0)
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_subprocess(["python", "benchmark.py"], **kwargs)
+        assert stopped == [proc]
+    else:
+        result = runner.run_subprocess(["python", "benchmark.py"], **kwargs)
+        assert result[:3] == (0, "stdout", "stderr")
+        assert not stopped
+    assert not scope.processes
+
+
+@pytest.mark.parametrize("signum", [runner.signal.SIGINT, runner.signal.SIGTERM])
+def test_profile_signal_cancels_children_and_restores_prior_handlers(monkeypatch, signum):
+    signal = runner.signal
+    originals = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+    installed, stopped = dict(originals), []
+
+    def install(number, handler):
+        previous = installed[number]
+        installed[number] = handler
+        return previous
+
+    monkeypatch.setattr(signal, "getsignal", installed.__getitem__)
+    monkeypatch.setattr(signal, "signal", install)
+    monkeypatch.setattr(runner, "_terminate_process_group", stopped.append)
+    monkeypatch.setattr(runner, "_PROFILE_RUN_CANCELLATION", None)
+    process = object()
+    expected = KeyboardInterrupt if signum == signal.SIGINT else SystemExit
+    with pytest.raises(expected) as raised:
+        with runner._profile_run_scope(True) as scope:
+            scope.processes.add(process)
+            installed[signum](signum, None)
+    assert process in stopped
+    assert scope.cancelled.is_set()
+    assert installed == originals
+    assert runner._PROFILE_RUN_CANCELLATION is None
+    if signum == signal.SIGTERM:
+        assert raised.value.code == 128 + signum
+
+
 def _gather_accuracy_artifact(op_dir: Path) -> Path:
     """A raw pytest artifact shaped like the real gather accuracy run.
 

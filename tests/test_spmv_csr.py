@@ -575,6 +575,11 @@ def main(argv=None):
                                     row.update(status="ERROR", reason=str(exc))
                                     failures += 1
                                 emit(row)
+                                if args.profile and row["status"] in ("PASS", "FAIL") and row.get("ms", 0) > 0:
+                                    from benchmark_utils import profile_benchmark_case
+
+                                    profile_benchmark_case("spmv_csr", args, row, (data, ci, rp), x,
+                                                           shape, args.config, out=value)
                                 if args.fail_fast and row["status"] == "ERROR":
                                     raise RuntimeError(row["reason"])
     finally:

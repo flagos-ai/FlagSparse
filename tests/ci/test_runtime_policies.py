@@ -779,3 +779,285 @@ def test_vendor_scan_reuses_native_measurements_outside_timing():
     assert "emit" in names and "finite_speedup" in names and "run" not in names
     assert not any(isinstance(n, ast.Compare) and any(isinstance(v, ast.Constant) and v.value == "PASS"
                    for v in n.comparators) for n in ast.walk(variant_loop))
+
+
+def _profiler_policy_args(tmp_path, **changes):
+    from types import SimpleNamespace
+
+    options = dict(profile="nsys", profile_iters=3, profile_timeout=300.0,
+                   alg="row_vector", csv=str(tmp_path / "results.csv"),
+                   type_combos=None, vendor_diagnostic=None, vendor_alg="default",
+                   vendor_preprocess=None)
+    options.update(changes)
+    return SimpleNamespace(**options)
+
+
+def test_profiler_cli_is_opt_in():
+    import argparse
+    from tests.benchmark_utils import add_profiler_arguments
+
+    parser = argparse.ArgumentParser()
+    add_profiler_arguments(parser)
+    defaults = parser.parse_args([])
+    assert defaults.profile is None
+    assert defaults.profile_iters == 3
+    assert defaults.profile_timeout == 300
+    requested = parser.parse_args(["--profile", "both", "--profile-iters", "2",
+                                   "--profile-timeout", "60"])
+    assert (requested.profile, requested.profile_iters, requested.profile_timeout) == ("both", 2, 60)
+
+
+@pytest.mark.parametrize("algorithm", [None, "", "auto", "all", "compare", " compare ", "row_tile,row_vector"])
+def test_profiler_requires_one_explicit_algorithm(tmp_path, algorithm):
+    import argparse
+    from tests.benchmark_utils import validate_profiler_arguments
+
+    with pytest.raises(SystemExit) as error:
+        validate_profiler_arguments("spmv_csr", _profiler_policy_args(tmp_path, alg=algorithm),
+                                    argparse.ArgumentParser())
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("operator", ["spmv_csr", "spmv_coo", "spmv_csc",
+                                     "spmm_csr", "spmm_coo", "spmm_csc"])
+def test_profiler_accepts_registered_mixed_routes(tmp_path, operator):
+    import argparse
+    from tests.benchmark_utils import validate_profiler_arguments
+
+    args = _profiler_policy_args(tmp_path, type_combos="bfloat16:bfloat16:float32")
+    # Route-specific algorithm support is checked by the original registry.
+    validate_profiler_arguments(operator, args, argparse.ArgumentParser())
+
+
+def test_profiler_accepts_regular_csr_and_preserves_disabled_defaults(tmp_path):
+    import argparse
+    from tests.benchmark_utils import validate_profiler_arguments
+
+    validate_profiler_arguments("spmv_csr", _profiler_policy_args(tmp_path), argparse.ArgumentParser())
+    args = _profiler_policy_args(tmp_path, profile=None, alg="auto", csv=None)
+    validate_profiler_arguments("spmm_csc", args, argparse.ArgumentParser())
+
+
+@pytest.mark.parametrize("operator,combos", [
+    ("spmm_csr", None), ("spmv_coo", None), ("spmm_csc", None),
+    ("spmv_bsr", "float16:float16:float32"),
+])
+def test_profiler_rejects_unwired_legacy_routes(tmp_path, operator, combos):
+    import argparse
+    from tests.benchmark_utils import validate_profiler_arguments
+
+    with pytest.raises(SystemExit) as error:
+        validate_profiler_arguments(operator, _profiler_policy_args(tmp_path, type_combos=combos),
+                                    argparse.ArgumentParser())
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("changes", [
+    {"csv": None}, {"profile_iters": 0}, {"profile_iters": -1},
+    {"profile_timeout": 0}, {"profile_timeout": float("nan")},
+    {"vendor_diagnostic": "ones_fanin"}, {"vendor_alg": "default,csr_alg1"},
+    {"vendor_preprocess": "off,on"},
+])
+def test_profiler_rejects_ambiguous_or_unbounded_requests(tmp_path, changes):
+    import argparse
+    from tests.benchmark_utils import validate_profiler_arguments
+
+    with pytest.raises(SystemExit) as error:
+        validate_profiler_arguments("spmv_csr", _profiler_policy_args(tmp_path, **changes),
+                                    argparse.ArgumentParser())
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("filename,function_name", [
+    ("benchmark_utils.py", "run_type_combo_benchmark"),
+    ("test_spmv_csr.py", "main"),
+])
+def test_profiler_hooks_follow_persisted_results_and_not_samples(filename, function_name):
+    import ast
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / filename
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == function_name)
+
+    def calls(node, name):
+        return [child for child in ast.walk(node) if isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name) and child.func.id == name]
+
+    profiles = calls(function, "profile_benchmark_case")
+    assert profiles
+    parents = {child: parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
+    for call in profiles:
+        # Profiling has its own artifact result; never replace a timed row.
+        assert isinstance(parents[call], ast.Expr)
+        child = call
+        persisted = False
+        while child is not function:
+            parent = parents[child]
+            for _, value in ast.iter_fields(parent):
+                if isinstance(value, list) and child in value:
+                    persisted |= any(calls(sibling, "emit") for sibling in value[:value.index(child)])
+            child = parent
+        assert persisted, "a timed row must be emitted before profiler work starts"
+
+    for loop in ast.walk(function):
+        if isinstance(loop, ast.For) and any(isinstance(node, ast.Attribute)
+                                            and node.attr in ("iters", "warmup")
+                                            for node in ast.walk(loop.iter)):
+            assert not calls(loop, "profile_benchmark_case")
+    emit = next(node for node in ast.walk(function) if isinstance(node, ast.FunctionDef) and node.name == "emit")
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and node.func.attr == "flush" for node in ast.walk(emit))
+
+
+@pytest.mark.parametrize("tool", ["nsys", "ncu"])
+def test_profiler_commands_capture_only_diagnostic_worker(tmp_path, tool):
+    import sys
+    from tests.benchmark_utils import _profiler_command
+
+    payload = tmp_path / "case with spaces" / "payload.pt"
+    prefix = tmp_path / "profile results" / "report"
+    executable = "/container/tools/" + tool
+    command = _profiler_command(tool, executable, payload, prefix,
+                                sections=("LaunchStats", "Occupancy"))
+    assert isinstance(command, list) and command[0] == executable
+    assert sys.executable in command
+    worker_index = command.index(sys.executable)
+    assert command[worker_index + 1:worker_index + 3] == ["-S", "-c"]
+    assert command[worker_index + 4:] == ["tests.benchmark_utils", "--_profile-worker", str(payload)]
+    assert "tests.benchmark_utils" in command and "--_profile-worker" in command
+    assert str(payload) in command  # one argv item, including spaces
+    assert not any(token in command for token in ("--alg", "--type-combos", "--no-vendor", "--timing"))
+
+    def option(name):
+        for index, token in enumerate(command):
+            if token == name:
+                return command[index + 1]
+            if token.startswith(name + "="):
+                return token.split("=", 1)[1]
+        raise AssertionError(f"missing profiler option: {name}")
+
+    if tool == "nsys":
+        assert option("--capture-range") == "cudaProfilerApi"
+    else:
+        assert option("--profile-from-start") == "off"
+        assert option("--replay-mode") == "application"
+        assert "LaunchStats" in command and "Occupancy" in command
+
+
+def test_profiler_bootstrap_restores_current_python_environment(tmp_path, monkeypatch):
+    import ast
+    import encodings
+    import sys
+    from pathlib import Path
+    from tests.benchmark_utils import _profile_python_launch_state
+
+    wrong_prefix = str(tmp_path / "unrelated-python")
+    monkeypatch.setenv("PYTHONHOME", wrong_prefix)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "unrelated-search-path"))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-profiler-example")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/container/vendor/libs")
+    bootstrap, environment = _profile_python_launch_state()
+    tree = ast.parse(bootstrap)  # Inspect the bootstrap; never execute it here.
+    restored = {}
+    restored_path = None
+    for assignment in (node for node in tree.body if isinstance(node, ast.Assign)):
+        for target in assignment.targets:
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "sys":
+                if target.attr in ("prefix", "exec_prefix", "base_prefix", "base_exec_prefix"):
+                    restored[target.attr] = ast.literal_eval(assignment.value)
+            elif (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute)
+                  and isinstance(target.value.value, ast.Name) and target.value.value.id == "sys"
+                  and target.value.attr == "path"):
+                restored_path = ast.literal_eval(assignment.value)
+    assert restored == {name: getattr(sys, name) for name in
+                        ("prefix", "exec_prefix", "base_prefix", "base_exec_prefix")}
+    assert restored_path == environment["PYTHONPATH"].split(os.pathsep)
+    assert str(Path(encodings.__file__).parent.parent) in restored_path
+    assert "PYTHONHOME" not in environment
+    assert os.environ["PYTHONHOME"] == wrong_prefix  # Do not alter the working parent process.
+    assert environment["CUDA_VISIBLE_DEVICES"] == "GPU-profiler-example"
+    assert environment["LD_LIBRARY_PATH"] == "/container/vendor/libs"
+
+
+@pytest.mark.parametrize("returncode,log,timed_out,report_exists,expected", [
+    (0, "", False, True, "PROFILE_OK"),
+    (0, "", False, False, "PROFILE_ERROR"),
+    (0, "==WARNING== No kernels were profiled.", False, False, "PROFILE_SKIPPED"),
+    (1, "Traceback: kernel compilation failed", False, False, "PROFILE_ERROR"),
+    (1, "ERR_NVGPUCTRPERM: permission denied", False, False, "PROFILE_UNAVAILABLE"),
+    (None, "", True, False, "PROFILE_TIMEOUT"),
+])
+def test_profiler_failures_are_separate_from_accuracy(returncode, log, timed_out, report_exists, expected):
+    from tests.benchmark_utils import _profiler_result_status
+
+    status, reason = _profiler_result_status(returncode, log, timed_out=timed_out,
+                                            report_exists=report_exists)
+    assert status == expected
+    if status != "PROFILE_OK":
+        assert reason
+
+
+def test_disabled_profiler_never_changes_performance_or_launches(tmp_path, monkeypatch):
+    import copy
+    import subprocess
+    from tests.benchmark_utils import profile_benchmark_case
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("disabled profiling must not start a worker")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    row = dict(matrix="input.mtx", status="FAIL", ms=0.125, gpu_ms=0.125,
+               process_cpu_ms=0.0, vendor_ms=0.25, speedup_vs_vendor=2.0)
+    before = copy.deepcopy(row)
+    result = profile_benchmark_case("spmv_csr", _profiler_policy_args(tmp_path, profile=None),
+                                    row, (), None, (0, 0), {})
+    assert result is None and row == before
+    assert not list(tmp_path.iterdir())
+
+
+def test_missing_profiler_preserves_failed_case_performance(tmp_path, monkeypatch):
+    import copy
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+    from tests.benchmark_utils import profile_benchmark_case
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("missing profiler must not start a worker")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    row = dict(matrix="input.mtx", alg="row_vector", status="FAIL", reason="accuracy mismatch",
+               ms=0.125, gpu_ms=0.125, process_cpu_ms=0.0, vendor_ms=0.25, speedup_vs_vendor=2.0)
+    before = copy.deepcopy(row)
+    rhs = SimpleNamespace(device=SimpleNamespace(type="cuda"))
+    result = profile_benchmark_case("spmv_csr", _profiler_policy_args(tmp_path, profile="both"),
+                                    row, (), rhs, (3, 5), {})
+    assert row == before
+    assert result["status"] == "PROFILE_UNAVAILABLE"
+    assert set(result["tools"]) == {"nsys", "ncu"}
+    saved = json.loads(Path(result["summary_path"]).read_text(encoding="utf-8"))
+    assert saved["status"] == "PROFILE_UNAVAILABLE"
+    assert not list(tmp_path.rglob("input.pt"))
+
+
+def test_profiler_replay_preserves_strided_tensor_geometry():
+    from tests.benchmark_utils import _profile_snapshot, _profile_restore
+
+    original = torch.arange(60, dtype=torch.float32).as_strided((3, 4), (11, 2), 3)
+    before = original.clone()
+    snapshot = _profile_snapshot(original)
+    restored = _profile_restore(snapshot, "cpu")
+    assert restored.shape == original.shape
+    assert restored.stride() == original.stride()
+    assert restored.storage_offset() == original.storage_offset()
+    assert restored.dtype == original.dtype
+    assert torch.equal(restored, original)
+    assert torch.equal(before, original)
+    assert restored.untyped_storage().data_ptr() != original.untyped_storage().data_ptr()

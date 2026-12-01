@@ -677,6 +677,7 @@ def csc_column_structure(indptr, indices, n_rows, *, op="non"):
 
 def add_type_combo_arguments(parser, *, spmm=False):
     """Extend the existing CLIs without changing their legacy defaults."""
+    add_profiler_arguments(parser)
     parser.add_argument("--type-combos", help="A:RHS:output triples, comma-separated")
     if spmm:
         parser.add_argument("--op-b", default="non", help="non,trans,conj or all (type-combos)")
@@ -772,6 +773,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     import traceback
 
     tokens = list(sys.argv[1:] if argv is None else argv)
+    validate_profiler_arguments(operator, args, parser)
     if getattr(args, "locality_diagnostics", False) and (operator != "spmv_csr" or not args.perf_metrics):
         parser.error("--locality-diagnostics requires SpMV CSR and --perf-metrics")
     if getattr(args, "task_diagnostics", False) and (operator != "spmv_csr" or not args.perf_metrics or not 1 <= args.task_diagnostic_repeats <= 16):
@@ -1075,6 +1077,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                     vendor_case += 1
                     for alg in selected:
                         checkpoint = None
+                        emitted = False
                         row = dict(matrix=source_name, dtype=combo[0], type_combo=":".join(combo), a_dtype=combo[0],
                                    rhs_dtype=combo[1], compute_dtype="float32", output_dtype=combo[2], op=op,
                                    op_a=op, op_b=op_b, layout=layout, dense_cols=ncols, index_dtype=index,
@@ -1238,12 +1241,14 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                     row["speedup_vs_vendor"] = finite_speedup(row.get("vendor_ms"), row.get("ms"))
                                     _write_benchmark_state(checkpoint, dict(row, checkpoint_state="vendor_completed"))
                                     emit(row)
+                                    emitted = True
                                     if row["vendor_status"] == "ERROR" and args.fail_fast:
                                         raise SystemExit("vendor execution failed (--fail-fast)")
-                                continue
                         except BackendCapabilityUnavailable as exc:
+                            emitted = False
                             row.update(status="SKIP", reason=str(exc))
                         except Exception as exc:
+                            emitted = False
                             row.update(status="ERROR", reason=f"{operator}/{alg}/{combo}/{op}/{op_b}: {exc}")
                             if row.get("vendor_status") == "PENDING":
                                 row.update(vendor_status="ERROR", vendor_reason=str(exc))
@@ -1251,9 +1256,400 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             if args.fail_fast:
                                 emit(row)
                                 raise
-                        emit(row)
+                        if not emitted:
+                            emit(row)
+                        if getattr(args, "profile", None) and row["status"] in ("PASS", "FAIL") and row.get("ms", 0) > 0:
+                            progress("profiler_outside_sampling", row)
+                            profile_kwargs = dict(out_dtype=output_dtype)
+                            if matrix:
+                                profile_kwargs["op_b"] = op_b
+                                if fmt in ("csr", "coo"):
+                                    profile_kwargs["dense_layout"] = layout
+                            profile_benchmark_case(operator, args, row, arrays, rhs, shape,
+                                                   config, run_kwargs=profile_kwargs)
+                            progress("profile_completed", row)
         progress("benchmark_completed", {})
     finally:
         if stream:
             stream.close()
     return True
+
+
+def add_profiler_arguments(parser):
+    """Optional diagnostics; never part of the benchmark's timed samples."""
+    parser.add_argument("--profile", choices=("nsys", "ncu", "both"), default=None)
+    parser.add_argument("--profile-iters", type=int, default=3)
+    parser.add_argument("--profile-timeout", type=float, default=300.0,
+                        help="timeout in seconds per profiler process; formal results are retained")
+
+
+def _profile_csv_path(args, operator):
+    return getattr(args, "csv_" + operator.rsplit("_", 1)[1], None) or getattr(args, "csv", None)
+
+
+def validate_profiler_arguments(operator, args, parser):
+    import math
+
+    if not getattr(args, "profile", None):
+        return
+    supported = ("spmv_csr", "spmv_coo", "spmv_csc", "spmm_csr", "spmm_coo", "spmm_csc")
+    if operator not in supported or (operator != "spmv_csr" and not getattr(args, "type_combos", None)):
+        parser.error("--profile requires --type-combos, except regular SpMV CSR")
+    alg = (getattr(args, "alg", None) or "").strip().lower()
+    if not alg or alg in ("auto", "all", "compare") or "," in alg:
+        parser.error("--profile requires one explicit algorithm, not auto/all/compare")
+    if not _profile_csv_path(args, operator):
+        parser.error("--profile requires a CSV output path")
+    if not 1 <= args.profile_iters <= 10 or not math.isfinite(args.profile_timeout) or args.profile_timeout <= 0:
+        parser.error("--profile-iters must be 1..10 and --profile-timeout finite and positive")
+    if (getattr(args, "vendor_diagnostic", None)
+            or "," in str(getattr(args, "vendor_alg", "default"))
+            or "," in str(getattr(args, "vendor_preprocess", ""))):
+        parser.error("--profile cannot be combined with vendor diagnostic/algorithm scanning")
+
+
+def _profiler_command(tool, executable, payload_path, output_prefix, sections=()):
+    bootstrap, _ = _profile_python_launch_state()
+    worker = [sys.executable, "-S", "-c", bootstrap, "tests.benchmark_utils", "--_profile-worker", str(payload_path)]
+    if tool == "nsys":
+        return [str(executable), "profile", "--trace=cuda,nvtx", "--sample=none", "--cpuctxsw=none",
+                "--capture-range=cudaProfilerApi", "--capture-range-end=stop", "--force-overwrite=true",
+                "--output", str(output_prefix), *worker]
+    if tool == "ncu":
+        command = [str(executable), "--target-processes", "all", "--replay-mode", "application",
+                   "--app-replay-mode", "strict", "--profile-from-start", "off",
+                   "--clock-control", "none", "--cache-control", "all", "--force-overwrite",
+                   "--export", str(output_prefix)]
+        for section in sections:
+            command += ["--section", section]
+        return command + worker
+    raise ValueError(f"unknown profiler {tool!r}")
+
+
+def _profiler_result_status(returncode, log_text, *, timed_out=False, report_exists=True):
+    if timed_out:
+        return "PROFILE_TIMEOUT", "profiler process exceeded its time limit"
+    if "ERR_NVGPUCTRPERM" in log_text or "does not have permission to access NVIDIA GPU Performance Counters" in log_text:
+        return "PROFILE_UNAVAILABLE", "GPU performance counter permission denied; see profiler log"
+    if returncode != 0:
+        return "PROFILE_ERROR", f"profiler/worker exited with code {returncode}; see profiler log"
+    if "no kernels were profiled" in log_text.lower():
+        return "PROFILE_SKIPPED", "no kernels were captured; no hardware measurements are available"
+    if not report_exists:
+        return "PROFILE_ERROR", "profiler exited without producing a report (possibly no captured kernels)"
+    return "PROFILE_OK", ""
+
+
+def _profile_python_launch_state():
+    """Keep the working container/venv prefix, including pre-site stdlib imports."""
+    import encodings
+    import os
+
+    paths = list(dict.fromkeys([str(_PROJECT_ROOT), str(Path(encodings.__file__).parent.parent),
+                              *(os.path.abspath(path) for path in sys.path if isinstance(path, str))]))
+    environment = os.environ.copy()
+    environment.pop("PYTHONHOME", None)
+    environment["PYTHONPATH"] = os.pathsep.join(paths)
+    bootstrap = (f"import sys; sys.path[:] = {paths!r}; "
+                 f"sys.prefix = {sys.prefix!r}; sys.exec_prefix = {sys.exec_prefix!r}; "
+                 f"sys.base_prefix = {sys.base_prefix!r}; sys.base_exec_prefix = {sys.base_exec_prefix!r}; "
+                 "sys.argv = sys.argv[1:]; import runpy; runpy.run_module(sys.argv[0], run_name='__main__')")
+    return bootstrap, environment
+
+
+def _profile_process(command, log_path, timeout):
+    """Own one process group and propagate cancellation; never kill by process name."""
+    import os
+    import signal
+    import subprocess
+    import threading
+
+    _, environment = _profile_python_launch_state()
+    with Path(log_path).open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(command, cwd=_PROJECT_ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=os.name == "posix", env=environment)
+        handlers = {}
+
+        def stop():
+            if process.poll() is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except ProcessLookupError:
+                    pass
+            process.wait()
+
+        def cancelled(signum, frame):
+            stop()
+            previous = handlers[signum]
+            if callable(previous):
+                previous(signum, frame)
+            elif previous != signal.SIG_IGN:
+                raise SystemExit(128 + signum)
+
+        try:
+            if os.name == "posix" and threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    handlers[signum] = signal.getsignal(signum)
+                    signal.signal(signum, cancelled)
+            try:
+                return process.wait(timeout=timeout), False
+            except subprocess.TimeoutExpired:
+                stop()
+                return process.returncode, True
+        except BaseException:
+            stop()
+            raise
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+
+
+def _profile_tensor_spec(tensor):
+    return dict(shape=list(tensor.shape), stride=list(tensor.stride()), storage_offset=tensor.storage_offset(),
+                dtype=str(tensor.dtype), conjugated=tensor.is_conj(), negative=tensor.is_neg())
+
+
+def _profile_snapshot(tensor):
+    """Logical values plus original view geometry; no GPU work in captured replay."""
+    import hashlib
+
+    if tensor.is_conj() or tensor.is_neg():
+        raise ValueError("profiler replay currently requires resolved input views; formal benchmark is unchanged")
+    data = tensor.detach().cpu().contiguous()
+    return dict(data=data, spec=_profile_tensor_spec(tensor),
+                sha256=hashlib.sha256(data.view(torch.uint8).numpy().tobytes()).hexdigest())
+
+
+def _profile_restore(snapshot, device):
+    spec = snapshot["spec"]
+    size, stride, offset = spec["shape"], spec["stride"], spec["storage_offset"]
+    if any(step < 0 for step in stride) or offset < 0:
+        raise ValueError("profiler replay requires nonnegative strides/storage offset")
+    storage_size = offset + (sum((n - 1) * step for n, step in zip(size, stride)) if all(size) else 0) + 1
+    base = torch.empty(storage_size, dtype=getattr(torch, spec["dtype"].removeprefix("torch.")), device=device)
+    view = base.as_strided(size, stride, offset)
+    if "data" in snapshot:
+        view.copy_(snapshot["data"])
+    return view
+
+
+def _profile_environment(device):
+    import importlib.metadata
+    import os
+    import platform
+    import socket
+    import subprocess
+    import triton
+
+    result = dict(hostname=socket.gethostname(), python_version=platform.python_version(),
+                  python_executable=sys.executable, torch_version=str(torch.__version__),
+                  triton_version=str(triton.__version__), cuda_version=torch.version.cuda,
+                  cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"), logical_device_index=device.index)
+    try:
+        result["flagtree_version"] = importlib.metadata.version("flagtree")
+    except importlib.metadata.PackageNotFoundError:
+        result["flagtree_version"] = None
+    properties = torch.cuda.get_device_properties(device)
+    result.update(device_name=properties.name, gpu_uuid=str(getattr(properties, "uuid", "")) or None)
+    if result["gpu_uuid"] is None:
+        result["gpu_uuid_reason"] = "torch CUDA device properties do not expose a UUID"
+    try:
+        driver = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                                capture_output=True, text=True, timeout=5)
+        versions = sorted(set(line.strip() for line in driver.stdout.splitlines() if line.strip()))
+        result["driver_version"] = versions[0] if driver.returncode == 0 and len(versions) == 1 else None
+        if result["driver_version"] is None:
+            result["driver_version_reason"] = driver.stderr.strip() or "no unique driver version reported"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        result.update(driver_version=None, driver_version_reason=str(exc))
+    for field, command in (("source_commit", ["git", "rev-parse", "HEAD"]),
+                           ("source_dirty", ["git", "status", "--porcelain", "--untracked-files=no"])):
+        try:
+            found = subprocess.run(command, cwd=_PROJECT_ROOT, capture_output=True, text=True, timeout=5)
+            result[field] = ((bool(found.stdout.strip()) if field == "source_dirty" else found.stdout.strip())
+                             if found.returncode == 0 else None)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            result[field] = None
+            result[field + "_reason"] = str(exc)
+    return result
+
+
+def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, run_kwargs=None, out=None):
+    """Call only after the formal row is flushed. All results are diagnostic sidecars."""
+    import hashlib
+    import json
+    import re
+    import shutil
+    import traceback
+    from datetime import datetime, timezone
+
+    if not getattr(args, "profile", None):
+        return None
+    csv_path = Path(_profile_csv_path(args, operator)).resolve()
+    root = csv_path.parent / (csv_path.stem + "_profiles")
+    identity = dict(operator=operator, csv_path=str(csv_path),
+                    case={key: row.get(key) for key in ("matrix", "dtype", "type_combo", "op", "op_a", "op_b",
+                          "layout", "dense_cols", "index_dtype", "indptr_dtype", "alg", "alg_resolved")},
+                    shape=list(shape), config=config, run_kwargs=run_kwargs or {}, out_reused=out is not None)
+    case_id = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:20]
+    captured_at = datetime.now(timezone.utc)
+    folder = root / (case_id + "_" + captured_at.strftime("%Y%m%dT%H%M%S%f"))
+    summary_path = folder / "summary.json"
+    summary = dict(case_id=case_id, summary_path=str(summary_path), identity=identity,
+                   updated_at=captured_at.isoformat(), tools={}, status="PROFILE_ERROR", reason="",
+                   formal_result={key: row.get(key) for key in ("status", "reason", "ms", "gpu_ms", "process_cpu_ms",
+                       "prepared_run_ms", "vendor_ms", "vendor_status", "speedup_vs_vendor")})
+    payload_path = folder / "input.pt"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if row.get("status") not in ("PASS", "FAIL") or row.get("ms") is None:
+            summary.update(status="PROFILE_SKIPPED", reason="case has no valid formal performance result")
+        elif (rhs.device.type != "cuda" or getattr(torch.version, "hip", None)
+              or row.get("backend") not in (None, "cuda")):
+            summary.update(status="PROFILE_UNAVAILABLE", reason="Nsight profiling requires native CUDA")
+        else:
+            requested = ("nsys", "ncu") if args.profile == "both" else (args.profile,)
+            executables = {tool: shutil.which(tool) for tool in requested}
+            if not any(executables.values()):
+                summary.update(status="PROFILE_UNAVAILABLE", reason="requested profiler executables are not on container PATH")
+                summary["tools"] = {tool: dict(status="PROFILE_UNAVAILABLE", reason="executable not found") for tool in requested}
+            else:
+                inputs = [_profile_snapshot(tensor) for tensor in (*arrays, rhs)]
+                summary["environment"] = _profile_environment(rhs.device)
+                summary["inputs"] = [{key: item[key] for key in ("spec", "sha256")} for item in inputs]
+                summary["out_spec"] = _profile_tensor_spec(out) if out is not None else None
+                meta = row.get("metadata") or row
+                if isinstance(meta, str):
+                    meta = json.loads(meta)
+                expected_meta = {key: meta[key] for key in ("alg_resolved", "compute_dtype", "output_dtype", "config")
+                                 if key in meta and meta[key] is not None}
+                summary["resolved_metadata"] = expected_meta
+                payload = dict(operator=operator, arrays=inputs[:-1], rhs=inputs[-1], shape=tuple(shape),
+                               op=row.get("op_a") or row.get("op", "non"), alg=row["alg"],
+                               config=config, run_kwargs=run_kwargs or {}, out_spec=summary["out_spec"],
+                               device_index=rhs.device.index if rhs.device.index is not None else torch.cuda.current_device(),
+                               warmup=max(1, args.warmup), iters=args.profile_iters, expected_meta=expected_meta)
+                torch.save(payload, payload_path)
+                _write_benchmark_state(folder / "manifest.json", summary)
+                for tool, executable in executables.items():
+                    info = dict(status="PROFILE_UNAVAILABLE", reason="executable not found")
+                    summary["tools"][tool] = info
+                    if executable is None:
+                        continue
+                    version_log = folder / (tool + "_version.log")
+                    version_code, version_timeout = _profile_process([executable, "--version"], version_log, 15)
+                    info.update(executable=executable, version_log=str(version_log),
+                                version=version_log.read_text(encoding="utf-8", errors="replace").strip(),
+                                version_exit_code=version_code, version_timed_out=version_timeout)
+                    sections = ()
+                    if tool == "ncu":
+                        section_log = folder / "ncu_sections.log"
+                        code, timed_out = _profile_process([executable, "--list-sections"], section_log, 15)
+                        listing = section_log.read_text(encoding="utf-8", errors="replace")
+                        sections = tuple(name for name in ("LaunchStats", "Occupancy", "MemoryWorkloadAnalysis", "SchedulerStats", "WarpStateStats")
+                                         if re.search(r"\b" + name + r"\b", listing))
+                        info.update(section_log=str(section_log), sections=sections, replay_mode="application",
+                                    app_replay_mode="strict", cache_control="all", clock_control="none")
+                        if code or timed_out or not sections:
+                            status, reason = _profiler_result_status(code, listing, timed_out=timed_out)
+                            info.update(status=status if status != "PROFILE_OK" else "PROFILE_UNAVAILABLE",
+                                        reason=reason or "no requested Nsight Compute sections available")
+                            continue
+                    prefix = folder / tool
+                    report = prefix.with_suffix(".nsys-rep" if tool == "nsys" else ".ncu-rep")
+                    log_path = folder / (tool + ".log")
+                    command = _profiler_command(tool, executable, payload_path, prefix, sections)
+                    info.update(command=command, log_path=str(log_path), report_path=str(report))
+                    # A repeated invocation must not mistake an old report for a new successful capture.
+                    report.unlink(missing_ok=True)
+                    print(f"[profile] {row.get('matrix')} {row.get('alg')}: {tool} started; "
+                          f"timeout={args.profile_timeout}s log={log_path}", flush=True)
+                    code, timed_out = _profile_process(command, log_path, args.profile_timeout)
+                    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+                    status, reason = _profiler_result_status(code, log_text, timed_out=timed_out, report_exists=report.exists())
+                    info.update(status=status, reason=reason, exit_code=code)
+                    if status == "PROFILE_OK":
+                        if tool == "ncu":
+                            export = [executable, "--import", str(report), "--page", "raw", "--csv"]
+                            export_log = folder / "ncu_metrics.csv"
+                        else:
+                            export = [executable, "stats", "--report", "cuda_gpu_kern_sum,cuda_api_sum", "--format", "csv",
+                                      "--output", str(folder / "nsys_stats"), str(report)]
+                            export_log = folder / "nsys_stats.log"
+                        export_code, export_timeout = _profile_process(export, export_log, args.profile_timeout)
+                        info.update(export_command=export, export_log=str(export_log),
+                                    export_exit_code=export_code, export_timed_out=export_timeout)
+                        if export_code or export_timeout:
+                            info.update(status="PROFILE_TIMEOUT" if export_timeout else "PROFILE_ERROR",
+                                        reason="capture succeeded but metric/statistics export failed; see export log")
+                        info["exports"] = ([str(export_log)] if tool == "ncu" else
+                                           [str(path) for path in folder.glob("nsys_stats_*.csv")])
+                statuses = [item["status"] for item in summary["tools"].values()]
+                summary["status"] = next((status for status in ("PROFILE_ERROR", "PROFILE_TIMEOUT", "PROFILE_UNAVAILABLE", "PROFILE_SKIPPED")
+                                          if status in statuses), "PROFILE_OK")
+                summary["reason"] = "; ".join(f"{tool}: {item['reason']}" for tool, item in summary["tools"].items() if item.get("reason"))
+    except Exception as exc:
+        summary.update(status="PROFILE_ERROR", reason=f"{type(exc).__name__}: {exc}")
+        summary["traceback"] = traceback.format_exc()
+        traceback.print_exc()
+    finally:
+        try:
+            payload_path.unlink(missing_ok=True)
+            _write_benchmark_state(summary_path, summary)
+            with (root / "index.jsonl").open("a", encoding="utf-8") as index:
+                index.write(json.dumps(summary, default=str, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            summary.update(status="PROFILE_ERROR", reason=f"cannot save profiler sidecars: {exc}")
+            print(summary["reason"], file=sys.stderr, flush=True)
+    print(f"[profile] {row.get('matrix')} {row.get('alg')}: {summary['status']} {summary_path}", flush=True)
+    if summary["reason"]:
+        print(summary["reason"], flush=True)
+    return summary
+
+
+def _profile_worker(payload_path):
+    """Internal diagnostic entry, replaying original inputs without benchmark/vendor paths."""
+    import importlib
+    import json
+
+    payload = torch.load(payload_path, map_location="cpu", weights_only=False)
+    if getattr(torch.version, "hip", None) or not torch.cuda.is_available():
+        raise RuntimeError("profiler worker requires native CUDA")
+    device = torch.device("cuda", payload["device_index"])
+    torch.cuda.set_device(device)
+    arrays = [_profile_restore(item, device) for item in payload["arrays"]]
+    rhs = _profile_restore(payload["rhs"], device)
+    out = _profile_restore(dict(spec=payload["out_spec"]), device) if payload["out_spec"] else None
+    module = importlib.import_module("flagsparse.sparse_operations." + payload["operator"])
+    prepare = getattr(module, "prepare_" + payload["operator"] + ("_route" if payload["operator"].startswith("spmm") else ""))
+    run = getattr(module, "flagsparse_" + payload["operator"] + "_run")
+    prepared = prepare(*arrays, payload["shape"], op=payload["op"], alg=payload["alg"], config=payload["config"])
+    kwargs = dict(payload["run_kwargs"], timing=False, return_time=False, return_meta=False)
+    if out is not None:
+        kwargs["out"] = out
+    checked = dict(kwargs, return_time=True, return_meta=True)
+    _, _, metadata = run(prepared, rhs, **checked)  # compile and verify, outside capture
+    for name, expected in payload["expected_meta"].items():
+        if name not in metadata or json.dumps(metadata[name], sort_keys=True, default=str) != json.dumps(expected, sort_keys=True, default=str):
+            raise RuntimeError(f"profiler route mismatch for {name}: {metadata.get(name)!r} != {expected!r}")
+    for _ in range(payload["warmup"]):
+        result = run(prepared, rhs, **kwargs)
+        del result
+    torch.cuda.synchronize(device)
+    torch.cuda.profiler.start()
+    try:
+        for _ in range(payload["iters"]):
+            result = run(prepared, rhs, **kwargs)
+            del result
+        torch.cuda.synchronize(device)
+    finally:
+        torch.cuda.profiler.stop()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--_profile-worker":
+        raise SystemExit("internal profiler entry: --_profile-worker PAYLOAD")
+    _profile_worker(Path(sys.argv[2]))

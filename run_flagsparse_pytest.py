@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,6 +81,7 @@ PYTEST_CASE_RE = re.compile(
 )
 SUMMARY_LOCK = threading.Lock()
 TIMEOUT_RETURN_CODE = -100
+_PROFILE_RUN_CANCELLATION = None
 DEFAULT_EXCLUDED_OPS = {
     "alpha_spmm_alg1",
     "spmv_coo_tocsr",
@@ -1815,6 +1817,79 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+class _ProfileRunCancellation:
+    """Track only this profiler-enabled invocation's isolated subprocesses."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.lock = threading.RLock()
+        self.processes = set()
+
+    def start(self, cmd, **kwargs):
+        # Registration and launch are one operation relative to cancellation:
+        # a child cannot start between the cancellation snapshot and its check.
+        with self.lock:
+            if self.cancelled.is_set():
+                raise KeyboardInterrupt("profiler-enabled run cancelled")
+            proc = subprocess.Popen(cmd, **kwargs)
+            self.processes.add(proc)
+            return proc
+
+    def discard(self, proc):
+        with self.lock:
+            self.processes.discard(proc)
+
+    def cancel(self):
+        self.cancelled.set()
+        with self.lock:
+            running = tuple(self.processes)
+        for proc in running:
+            # SIGTERM reaches benchmark_utils' profiler handler, which stops
+            # its own profiler process group before the benchmark exits.
+            _terminate_process_group(proc)
+
+
+def _profiling_requested(extra_args, op_args):
+    return any(arg.split("=", 1)[0] == "--profile"
+               for group in (extra_args, *op_args.values()) for arg in group)
+
+
+@contextmanager
+def _profile_run_scope(enabled):
+    """Install cancellation on the main thread, never in executor workers."""
+    global _PROFILE_RUN_CANCELLATION
+    if not enabled:
+        yield None
+        return
+    state = _ProfileRunCancellation()
+    previous_state = _PROFILE_RUN_CANCELLATION
+    handlers = {}
+
+    def cancelled(signum, frame):
+        previous = handlers[signum]
+        if previous == signal.SIG_IGN:
+            return
+        state.cancel()
+        if callable(previous):
+            previous(signum, frame)
+        else:
+            raise SystemExit(128 + signum)
+
+    try:
+        _PROFILE_RUN_CANCELLATION = state
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, cancelled)
+        yield state
+    except BaseException:
+        state.cancel()
+        raise
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        _PROFILE_RUN_CANCELLATION = previous_state
+
+
 def run_subprocess(
     cmd: list[str],
     *,
@@ -1823,7 +1898,9 @@ def run_subprocess(
     timeout: int,
 ) -> tuple[int, str, str, float, bool]:
     start = time.monotonic()
-    proc = subprocess.Popen(
+    cancellation = _PROFILE_RUN_CANCELLATION
+    launch = cancellation.start if cancellation is not None else subprocess.Popen
+    proc = launch(
         cmd,
         cwd=str(project_root),
         env=env,
@@ -1841,6 +1918,13 @@ def run_subprocess(
         _terminate_process_group(proc)
         stdout, stderr = proc.communicate()
         returncode = TIMEOUT_RETURN_CODE
+    except BaseException:
+        if cancellation is not None:
+            cancellation.cancel()
+        raise
+    finally:
+        if cancellation is not None:
+            cancellation.discard(proc)
     duration = time.monotonic() - start
     return returncode, stdout or "", stderr or "", duration, timed_out
 
@@ -3080,6 +3164,13 @@ def run_performance(
             result["data_file"] = str(result_path.relative_to(op_dir.parent))
         except Exception as exc:
             result["csv_parse_error"] = str(exc)
+    # Optional profiler sidecars describe a separate diagnostic process. They
+    # never replace measured CSV times or the benchmark/accuracy status.
+    profile_dir = csv_path.parent / (csv_path.stem + "_profiles")
+    if any(arg.split("=", 1)[0] == "--profile" for arg in extra_args) and profile_dir.exists():
+        result["profile_directory"] = str(profile_dir)
+        profile_index = profile_dir / "index.jsonl"
+        result["profile_index"] = str(profile_index) if profile_index.exists() else None
     return result
 
 
@@ -5004,33 +5095,45 @@ def main(
         tasks[gpus[index % len(gpus)]].append(op)
 
     results: list[dict[str, object]] = []
-    with ThreadPoolExecutor(max_workers=len(gpus)) as executor:
-        futures = [
-            executor.submit(
-                run_gpu_ops,
-                project_root=project_root,
-                gpu_id=gpu,
-                ops=gpu_ops,
-                phase_arg=phase_arg,
-                mode=mode,
-                results_dir=results_dir,
-                benchmark_input=benchmark_input,
-                benchmark_warmup=benchmark_warmup,
-                benchmark_iters=benchmark_iters,
-                timeout=args.timeout,
-                extra_pytest_args=extra_pytest_args,
-                extra_benchmark_args=extra_benchmark_args,
-                op_benchmark_args=op_benchmark_args,
-                env_info=env_info,
-                operator_metadata=operator_metadata,
-                results=results,
-                delivery_only=args.delivery_only,
-            )
-            for gpu, gpu_ops in tasks.items()
-            if gpu_ops
-        ]
-        for future in as_completed(futures):
-            future.result()
+    profiling = phase_arg in ("performance", "both") and _profiling_requested(
+        extra_benchmark_args, op_benchmark_args
+    )
+    with (
+        _profile_run_scope(profiling) as cancellation,
+        ThreadPoolExecutor(max_workers=len(gpus)) as executor,
+    ):
+        try:
+            futures = [
+                executor.submit(
+                    run_gpu_ops,
+                    project_root=project_root,
+                    gpu_id=gpu,
+                    ops=gpu_ops,
+                    phase_arg=phase_arg,
+                    mode=mode,
+                    results_dir=results_dir,
+                    benchmark_input=benchmark_input,
+                    benchmark_warmup=benchmark_warmup,
+                    benchmark_iters=benchmark_iters,
+                    timeout=args.timeout,
+                    extra_pytest_args=extra_pytest_args,
+                    extra_benchmark_args=extra_benchmark_args,
+                    op_benchmark_args=op_benchmark_args,
+                    env_info=env_info,
+                    operator_metadata=operator_metadata,
+                    results=results,
+                    delivery_only=args.delivery_only,
+                )
+                for gpu, gpu_ops in tasks.items()
+                if gpu_ops
+            ]
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            # Cancel before executor.__exit__ waits for other GPU workers.
+            if cancellation is not None:
+                cancellation.cancel()
+            raise
 
     write_summary(results, results_dir, env_info)
     if delivery_matrix_dir is not None:
