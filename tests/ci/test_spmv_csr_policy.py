@@ -957,6 +957,10 @@ def test_migrated_policies_validate_capabilities_and_workspace():
         wave, capacity = csr.workspace_geometry(33, 16, cfg)
         assert 3 * wave * capacity * 16 <= cfg["workspace_bytes"]
     for alg in column.COO_ALGORITHMS:
+        if alg in column.COO_OWNER_ALGORITHMS:
+            with unittest.TestCase().assertRaises(csr.BackendCapabilityUnavailable):
+                column.resolve_coo_config(alg, "float64", caps)
+            continue
         cfg, _ = column.resolve_coo_config(alg, "float16" if alg in column.COO_MIXED_ALGORITHMS else "float64", caps)
         assert cfg["num_warps"] in caps.legal_num_warps
     for alg, ops in column.CSC_ALGORITHMS.items():
@@ -2065,3 +2069,209 @@ def test_abc_layout_memory_operands_and_control_bound_are_explicit():
                    and ast.unparse(n.iter) == "tl.static_range(R)")
     assert "tl.load(P + control_row" in ast.unparse(control)
     assert "tl.maximum(max_length, control_stop - control_start)" in ast.unparse(control)
+
+
+def test_portfolio_coo_owner_configuration_and_precision_capabilities():
+    from dataclasses import replace
+    csr, column = _extension_policies()
+    caps = csr.BackendCaps("cuda", "cuda", "sm80", 32, 1024, (1, 2, 4, 8),
+                           True, True, True, True, True, True, True)
+    alg = "coo_owner_stream_atomic"
+    check = unittest.TestCase()
+    assert alg in column.COO_ALGORITHMS and alg in column.COO_OWNER_ALGORITHMS
+    defaults = dict(nnz_per_warp=256, num_warps=4, num_stages=1, flush_mode="change")
+    for dtype in column.DTYPES:
+        cfg, info = column.resolve_coo_config(alg, dtype, caps)
+        assert cfg == defaults and info["config_source"] == "conservative"
+        assert info["implementation_path"] == "tle_raw_cuda_owner_stream"
+        assert info["validation"] == "unverified"
+    for q in (128, 256, 512):
+        for flush in ("change", "chunk"):
+            supplied = {"nnz_per_warp": q, "flush_mode": flush}
+            cfg, info = column.resolve_coo_config(alg, "float16", caps, supplied)
+            assert cfg == dict(defaults, **supplied) and info["config_source"] == "explicit"
+            assert supplied == {"nnz_per_warp": q, "flush_mode": flush}
+    for width in (2, 4, 8):
+        cfg, _ = column.resolve_coo_config(alg, "bfloat16", caps, {"num_warps": width})
+        assert cfg["num_warps"] == width
+    for dtype in ("float16", "bfloat16", "float32", "complex64"):
+        # COO FP32 remains native FP32; only FP64/complex128 need double atomic.
+        column.resolve_coo_config(alg, dtype, replace(caps, fp64=None, fp64_atomic=None))
+        with check.assertRaises(csr.BackendCapabilityUnavailable):
+            column.resolve_coo_config(alg, dtype, replace(caps, fp32_atomic=None))
+    for dtype in ("float64", "complex128"):
+        for feature in ("fp64", "fp64_atomic"):
+            with check.assertRaises(csr.BackendCapabilityUnavailable):
+                column.resolve_coo_config(alg, dtype, replace(caps, **{feature: None}))
+    for feature in ("int64", "reduction", "scan"):
+        with check.assertRaises(csr.BackendCapabilityUnavailable):
+            column.resolve_coo_config(alg, "float16", replace(caps, **{feature: None}))
+    for unsupported in (replace(caps, backend="rocm", subgroup_width=64),
+                        replace(caps, subgroup_width=0), replace(caps, max_threads_per_block=0),
+                        replace(caps, legal_num_warps=())):
+        with check.assertRaises(csr.BackendCapabilityUnavailable):
+            column.resolve_coo_config(alg, "float16", unsupported)
+    for bad in ({"nnz_per_warp": True}, {"nnz_per_warp": 64}, {"num_warps": 1},
+                {"num_stages": 2}, {"flush_mode": "none"}, {"owner_reuse": True},
+                {"block_nnz": 128}, {"blocks_per_program": 2}):
+        with check.assertRaises(ValueError):
+            column.resolve_coo_config(alg, "float16", caps, bad)
+    with check.assertRaises(TypeError):
+        column.resolve_coo_config(alg, "float16", caps, [])
+    with check.assertRaises(TypeError):
+        column.resolve_coo_config(alg, "int8", caps)
+    with check.assertRaises(ValueError):
+        column.resolve_coo_config(alg, "float16", caps, n=2)
+    cfg, _ = column.resolve_coo_config(alg, "float16", replace(caps, legal_num_warps=(1, 2)))
+    assert cfg["num_warps"] == 2
+    cfg, _ = column.resolve_coo_config(alg, "float16", replace(caps, max_threads_per_block=64))
+    assert cfg["num_warps"] == 2
+    with check.assertRaises(ValueError):
+        column.resolve_coo_config(alg, "float16", replace(caps, max_threads_per_block=64), {"num_warps": 4})
+
+
+def test_portfolio_coo_owner_profile_rejection_preserves_explicit_configuration():
+    csr, column = _extension_policies()
+    caps = csr.BackendCaps("cuda", "cuda", "sm80", 32, 1024, (2, 4, 8),
+                           True, True, True, True, True, True, True)
+    alg = "coo_owner_stream_atomic"
+    with patch.dict(column.COO_BACKEND_PROFILES, {"cuda": {alg: {"nnz_per_warp": 128}}}), \
+         patch.dict(column.COO_ARCH_PROFILES, {("cuda", "sm80"): {alg: {"nnz_per_warp": 3}}}):
+        cfg, info = column.resolve_coo_config(alg, "float32", caps)
+        assert cfg["nnz_per_warp"] == 128 and info["config_source"] == "backend"
+        assert len(info["rejected_profiles"]) == 1
+        cfg, info = column.resolve_coo_config(alg, "float32", caps, {"nnz_per_warp": 512})
+        assert cfg["nnz_per_warp"] == 512 and info["config_source"] == "explicit"
+        with unittest.TestCase().assertRaises(ValueError):
+            column.resolve_coo_config(alg, "float32", caps, {"nnz_per_warp": 3})
+
+
+def test_portfolio_csr_dtype_ops_configuration_and_version_contracts():
+    from dataclasses import replace
+    from importlib.metadata import PackageNotFoundError
+    caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
+                              scan=True, fp32_atomic=True, fp64_atomic=True)
+    check = unittest.TestCase()
+    for alg in policy.PORTFOLIO_ALGORITHMS:
+        spec = policy.algorithm_spec(alg)
+        assert spec["ops"] == ("non", "trans", "conj")
+        assert spec["value_dtypes"] == policy.VALUE_DTYPES
+        assert spec["backends"] == ("cuda",) and spec["uses_tle"]
+        assert spec["half_output_dtypes"] == {name: (name, "float32") for name in ("float16", "bfloat16")}
+        assert spec["compute_dtype_by_input"]["float32"] == "float64"
+        assert spec["compute_dtype_by_input"]["complex64"] == "complex64"
+        defaults, _ = policy.resolve_config(alg, caps)
+        for key, choices in spec["config_candidates"].items():
+            for choice in choices:
+                supplied = {key: choice}
+                actual, origin = policy.resolve_config(alg, caps, supplied)
+                assert actual == dict(defaults, **supplied) and origin == "explicit"
+                assert supplied == {key: choice}
+        for dtype in policy.VALUE_DTYPES:
+            for op in spec["ops"]:
+                policy.validate_support(alg, op, dtype, "int64", "int32", caps)
+        for invalid in ({"num_stages": 2}, {"num_warps": 1}, {"grid_blocks": True},
+                        {"unrelated_field": 1}):
+            with check.assertRaises(ValueError):
+                policy.resolve_config(alg, caps, invalid)
+        with check.assertRaises(TypeError):
+            policy.resolve_config(alg, caps, [])
+        with check.assertRaises(policy.BackendCapabilityUnavailable):
+            policy.resolve_config(alg, replace(caps, backend="rocm", subgroup_width=64))
+        for field in ("fp64", "int64", "reduction"):
+            with check.assertRaises(policy.BackendCapabilityUnavailable):
+                policy.validate_support(alg, "non", "float32", "int32", "int32", replace(caps, **{field: False}))
+        assert policy.portfolio_tle_reason(alg, version="0.7.0") is None
+        assert policy.portfolio_tle_reason(alg, version="0.5.0")
+        assert policy.portfolio_tle_reason(alg, version="0.8.0")
+        reason = policy.portfolio_tle_reason(alg, version="0.6.0")
+        assert bool(reason) == (alg == "csr_storage_layout_reduce")
+    for alg in policy.PORTFOLIO_RAW_ALGORITHMS:
+        assert policy.portfolio_tle_reason(alg, version="0.6.0") is None
+        assert policy.portfolio_tle_reason(alg, version="0.7.1a1+cuda3.6") is None
+        with patch("importlib.metadata.version", side_effect=PackageNotFoundError("flagtree")):
+            assert "not installed" in policy.portfolio_tle_reason(alg)
+    for dtype, feature in (("float16", "fp32_atomic"), ("bfloat16", "fp32_atomic"),
+                           ("float32", "fp64_atomic"), ("complex128", "fp64_atomic")):
+        with check.assertRaises(policy.BackendCapabilityUnavailable):
+            policy.validate_support("csr_cursor_stream_atomic", "non", dtype, "int32", "int32",
+                                    replace(caps, **{feature: None}))
+    policy.validate_support("csr_warp_private_reduce", "non", "float64", "int32", "int32",
+                            replace(caps, fp32_atomic=None, fp64_atomic=None))
+    with check.assertRaises(ValueError):
+        policy.resolve_config("csr_cursor_stream_atomic", caps, {"workspace_limit_bytes": 0})
+    with check.assertRaises(ValueError):
+        policy.resolve_config("csr_warp_private_reduce", caps, {"owner_reuse": True})
+    with check.assertRaises(ValueError):
+        policy.resolve_config("csr_storage_layout_reduce", caps, {"nnz_per_warp": 128})
+
+
+def test_portfolio_prepared_raw_handle_and_native_coo_atomic_route_contract():
+    """Regression for dropped prepared fields and accidental sorted COO dispatch."""
+    tree = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    declared = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "SPMV_CSR_NEW_ALGORITHMS" for t in n.targets))
+    assert set(policy.PORTFOLIO_ALGORITHMS) <= set(ast.literal_eval(declared))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PreparedCsrSpmv")
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    for scope, receiver in ((init, "self"), (functions["_configure_spmv_route"], "prepared"),
+                            (functions["_spmv_prepared_with_int32_indices"], "result")):
+        fields = {n.attr for n in ast.walk(scope) if isinstance(n, ast.Attribute)
+                  and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name)
+                  and n.value.id == receiver}
+        assert {"raw_function", "compiler_environment", "thread_layout"} <= fields
+    assert "run_portfolio" in ast.unparse(functions["_execute_spmv_route"])
+    coo = ast.parse((SOURCE / "spmv_coo.py").read_text(encoding="utf-8"))
+    declarations = {n.targets[0].id: n.value for n in coo.body if isinstance(n, ast.Assign)
+                    and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
+    owner = "coo_owner_stream_atomic"
+    assert ast.literal_eval(declarations["_COO_OWNER_ALGORITHMS"]) == (owner,)
+    for collection in ("_COO_NEW_ALGORITHMS", "_COO_ATOMIC_ALGORITHMS", "SPMV_COO_ALGORITHMS"):
+        assert any(isinstance(n, ast.Name) and n.id == "_COO_OWNER_ALGORITHMS"
+                   for n in ast.walk(declarations[collection]))
+    coo_functions = {n.name: n for n in coo.body if isinstance(n, ast.FunctionDef)}
+    launch = coo_functions["_launch_coo_owner_stream"]
+    calls = [n for n in ast.walk(launch) if isinstance(n, ast.Call)]
+    raw = next(n for n in calls if isinstance(n.func, ast.Name) and n.func.id == "launch_w1_raw")
+    assert ast.literal_eval(next(k.value for k in raw.keywords if k.arg == "mode")) == "coo_stream"
+    assert not any("sort" in ast.unparse(n.func) for n in calls)
+    run = coo_functions["flagsparse_spmv_coo_run"]
+    guarded_sort = [n for n in ast.walk(run) if isinstance(n, ast.If)
+                    and ast.unparse(n.test) == "selected not in _COO_ATOMIC_ALGORITHMS"]
+    assert len(guarded_sort) == 1 and "_coo_sorted_runs" in ast.unparse(guarded_sort[0])
+
+
+def test_portfolio_raw_wrapper_launch_and_dialect_contract():
+    """Catch ABI argument drift without importing Triton or compiling CUDA."""
+    import re
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    kernel = functions["portfolio_raw_kernel"]
+    parameters = [arg.arg for arg in kernel.args.args]
+    launch = next(n for n in ast.walk(functions["launch_w1_raw"]) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Subscript)
+                  and isinstance(n.func.value, ast.Name) and n.func.value.id == kernel.name)
+    launch_options = {"num_warps", "num_stages", "enable_fp_fusion"}
+    explicit = {key.arg for key in launch.keywords} - launch_options
+    assert set(parameters[len(launch.args):]) == explicit
+    raw_args = next(n.value for n in kernel.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "args" for t in n.targets))
+    assert isinstance(raw_args, ast.List)
+    raw_source = (SOURCE / "_spmv_tle_cuda.cu").read_text(encoding="utf-8")
+    entry = re.search(r'extern "C" __device__ void flagsparse_w1_spmv\((.*?)\)\s*\{', raw_source, re.S)
+    assert entry is not None
+    assert len(raw_args.elts) == len(entry.group(1).split(","))
+    branch = next(n for n in kernel.body if isinstance(n, ast.If) and ast.unparse(n.test) == "FAMILY == 7")
+    calls_07 = [n for node in branch.body for n in ast.walk(node) if isinstance(n, ast.Call)
+                and ast.unparse(n.func) == "_portfolio_raw_language.call"]
+    call_06 = next(n for n in ast.walk(branch.orelse[0]) if isinstance(n, ast.Call))
+    assert len(calls_07) == 2
+    assert all({key.arg for key in call.keywords} == {"output_indices"} for call in calls_07)
+    assert {tuple(ast.literal_eval(call.keywords[0].value)) for call in calls_07} == {(4,), (4, 5)}
+    assert not call_06.keywords
+    prepare = functions["prepare_w1_raw"]
+    dialect_calls = [n for n in ast.walk(prepare) if isinstance(n, ast.Call)
+                     and ast.unparse(n.func) == "raw.dialect"]
+    assert len(dialect_calls) == 2
+    assert sorted("extern_func_name" in {k.arg for k in call.keywords} for call in dialect_calls) == [False, True]

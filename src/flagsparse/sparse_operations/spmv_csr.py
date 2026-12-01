@@ -62,6 +62,9 @@ SPMV_CSR_NEW_ALGORITHMS = (
     "csr_vector_layout_reduce",
     "csr_static_layout_reduce",
     "csr_merge_smem_atomic",
+    "csr_storage_layout_reduce",
+    "csr_warp_private_reduce",
+    "csr_cursor_stream_atomic",
 )
 SPMV_CSR_SUPPORTED_ALGORITHMS = _csr_config.ALGORITHMS
 SPMV_CSR_NEW_VALUE_DTYPES = (
@@ -160,6 +163,7 @@ class PreparedCsrSpmv:
         "config_rejections",
         "compiler_environment",
         "thread_layout",
+        "raw_function",
     ) + (("rocm_nnz_plan",) if _is_rocm_runtime() else ())
 
     def __init__(
@@ -216,6 +220,7 @@ class PreparedCsrSpmv:
         # Host-only launch metadata; never a matrix execution plan or GPU cache.
         self.compiler_environment = {}
         self.thread_layout = None
+        self.raw_function = None
         if _is_rocm_runtime():
             self.rocm_nnz_plan = None
 
@@ -1445,6 +1450,7 @@ def _spmv_prepared_with_int32_indices(prepared, reason):
     result.compiler_environment = dict(prepared.compiler_environment)
     # Layout descriptors are immutable and independent of the index width.
     result.thread_layout = prepared.thread_layout
+    result.raw_function = prepared.raw_function
     if prepared.transpose_plan is not None:
         from . import _spmv_csr_transpose
         result.transpose_plan = _spmv_csr_transpose.prepare(kernel_indices, kernel_indptr, prepared.shape)
@@ -1533,14 +1539,16 @@ def list_spmv_csr_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=Non
         except TypeError:
             return ()
     if backend is not None:
-        names = tuple(name for name in names if _csr_config.abc_tle_reason(name) is None)
+        names = tuple(name for name in names if _csr_config.abc_tle_reason(name) is None
+                      and _csr_config.portfolio_tle_reason(name) is None)
     return names
 
 
 def get_spmv_csr_algorithm_spec(alg):
     spec = _csr_config.algorithm_spec(alg)
     if spec.get("uses_tle"):
-        spec["unavailable_reason"] = _csr_config.abc_tle_reason(alg)
+        spec["unavailable_reason"] = (_csr_config.portfolio_tle_reason(alg)
+            if alg in _csr_config.PORTFOLIO_ALGORITHMS else _csr_config.abc_tle_reason(alg))
     return spec
 
 
@@ -1572,15 +1580,22 @@ def _configure_spmv_route(prepared, alg, config=None):
         resolved, caps, config, return_rejections=True,
         mean_row_nnz=prepared.data.numel() / max(prepared.n_cols if prepared.transpose else prepared.n_rows, 1)
     )
-    compiler_environment, thread_layout = {}, None
+    compiler_environment, thread_layout, raw_function = {}, None, None
     if resolved in _csr_config.ABC_ALGORITHMS:
         from ._spmv_csr_kernels import prepare_compiler_environment, prepare_thread_layout
         compiler_environment = prepare_compiler_environment(resolved)
         thread_layout = prepare_thread_layout(resolved, actual)
+    elif resolved in _csr_config.PORTFOLIO_ALGORITHMS:
+        from ._spmv_csr_kernels import prepare_portfolio_layout, prepare_w1_raw
+        if resolved == "csr_storage_layout_reduce":
+            compiler_environment, thread_layout = prepare_portfolio_layout(actual)
+        else:
+            raw_function, compiler_environment = prepare_w1_raw()
     # A copied prepared may be rebound to a different algorithm/configuration.
     # Rebuild or clear both fields instead of inheriting its previous layout.
     prepared.compiler_environment = compiler_environment
     prepared.thread_layout = thread_layout
+    prepared.raw_function = raw_function
     if (
         resolved == "row_tile"
         and caps.backend == "rocm"
@@ -1709,7 +1724,7 @@ def _spmv_check_output(out, prepared, x, output_dtype=None):
         or out.shape != (prepared.n_cols if prepared.transpose else prepared.n_rows,)
     ):
         raise ValueError("out shape/dtype/device must match the CSR SpMV result")
-    strided_algorithms = ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_nnz_local_reduce_atomic", "csr_longrow_grid_atomic", "csr_longrow_queue_atomic", "csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_transpose_sharded_atomic", *_csr_config.SHORT_ROW_ALGORITHMS, *_csr_config.ROWQUEUE_ALGORITHMS, *_csr_config.COOPERATIVE_ALGORITHMS, *_csr_config.THREE_TIER_ALGORITHMS, *_csr_config.EXPERIMENT_ALGORITHMS, *_csr_config.ABC_ALGORITHMS)
+    strided_algorithms = ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_nnz_local_reduce_atomic", "csr_longrow_grid_atomic", "csr_longrow_queue_atomic", "csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_transpose_sharded_atomic", *_csr_config.SHORT_ROW_ALGORITHMS, *_csr_config.ROWQUEUE_ALGORITHMS, *_csr_config.COOPERATIVE_ALGORITHMS, *_csr_config.THREE_TIER_ALGORITHMS, *_csr_config.EXPERIMENT_ALGORITHMS, *_csr_config.ABC_ALGORITHMS, *_csr_config.PORTFOLIO_ALGORITHMS)
     if not out.is_contiguous() and prepared.alg not in strided_algorithms:
         raise ValueError("out must be contiguous")
     if prepared.alg in strided_algorithms and out.numel() > 1 and out.stride(0) <= 0:
@@ -1882,6 +1897,16 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
     else:
         execution, plan, buckets = prepared, None, None
         process_ms = 0.0 if timing else None
+
+    if alg in _csr_config.PORTFOLIO_ALGORITHMS:
+        from ._spmv_csr_kernels import run_portfolio
+        y, stats = run_portfolio(execution, x, out, timing, _spmv_phase)
+        # The invocation-local CSR(A.T/H) has op=non; report the user's
+        # original lifecycle rather than the already-transposed execution view.
+        stats["transpose_strategy"] = "per_run_csr_rebuild" if prepared.transpose else "none"
+        if timing:
+            stats["process_gpu_ms"] += process_ms or 0.0
+        return y, stats
 
     if alg in _csr_config.ABC_ALGORITHMS:
         from ._spmv_csr_kernels import run_abc
@@ -2166,7 +2191,7 @@ def flagsparse_spmv_csr_run(
             meta.update(grid_capacity=phases["grid_capacity"], task_acquisition=phases["task_acquisition"])
             if timing:
                 meta.update({key: phases[key] for key in ("init_ms", "producer_ms", "consumer_ms", "finish_ms")})
-        if actual.alg in _csr_config.ABC_ALGORITHMS:
+        if actual.alg in _csr_config.ABC_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS:
             meta.update(execution_path="native_" + actual.alg)
             meta.update(phases)
         if actual.alg in _csr_config.EXPERIMENT_ALGORITHMS:

@@ -784,7 +784,7 @@ def test_vendor_scan_reuses_native_measurements_outside_timing():
 def _profiler_policy_args(tmp_path, **changes):
     from types import SimpleNamespace
 
-    options = dict(profile="nsys", profile_iters=3, profile_timeout=300.0,
+    options = dict(profile="nsys", profile_iters=3, profile_timeout=300.0, profile_sync="batched", profile_artifacts=False,
                    alg="row_vector", csv=str(tmp_path / "results.csv"),
                    type_combos=None, vendor_diagnostic=None, vendor_alg="default",
                    vendor_preprocess=None)
@@ -802,9 +802,12 @@ def test_profiler_cli_is_opt_in():
     assert defaults.profile is None
     assert defaults.profile_iters == 3
     assert defaults.profile_timeout == 300
+    assert defaults.profile_sync == "batched" and defaults.profile_artifacts is False
     requested = parser.parse_args(["--profile", "both", "--profile-iters", "2",
                                    "--profile-timeout", "60"])
     assert (requested.profile, requested.profile_iters, requested.profile_timeout) == ("both", 2, 60)
+    separate = parser.parse_args(["--profile", "nsys", "--profile-sync", "per_run", "--profile-artifacts"])
+    assert separate.profile_sync == "per_run" and separate.profile_artifacts is True
 
 
 @pytest.mark.parametrize("algorithm", [None, "", "auto", "all", "compare", " compare ", "row_tile,row_vector"])
@@ -834,12 +837,13 @@ def test_profiler_accepts_regular_csr_and_preserves_disabled_defaults(tmp_path):
     from tests.benchmark_utils import validate_profiler_arguments
 
     validate_profiler_arguments("spmv_csr", _profiler_policy_args(tmp_path), argparse.ArgumentParser())
+    validate_profiler_arguments("spmv_coo", _profiler_policy_args(tmp_path, alg="coo_owner_stream_atomic"), argparse.ArgumentParser())
     args = _profiler_policy_args(tmp_path, profile=None, alg="auto", csv=None)
     validate_profiler_arguments("spmm_csc", args, argparse.ArgumentParser())
 
 
 @pytest.mark.parametrize("operator,combos", [
-    ("spmm_csr", None), ("spmv_coo", None), ("spmm_csc", None),
+    ("spmm_csr", None), ("spmv_csc", None), ("spmm_csc", None),
     ("spmv_bsr", "float16:float16:float32"),
 ])
 def test_profiler_rejects_unwired_legacy_routes(tmp_path, operator, combos):
@@ -871,6 +875,7 @@ def test_profiler_rejects_ambiguous_or_unbounded_requests(tmp_path, changes):
 @pytest.mark.parametrize("filename,function_name", [
     ("benchmark_utils.py", "run_type_combo_benchmark"),
     ("test_spmv_csr.py", "main"),
+    ("test_spmv_coo.py", "_run_registered_scan"),
 ])
 def test_profiler_hooks_follow_persisted_results_and_not_samples(filename, function_name):
     import ast
@@ -999,6 +1004,70 @@ def test_profiler_failures_are_separate_from_accuracy(returncode, log, timed_out
         assert reason
 
 
+@pytest.mark.parametrize("statuses,expected", [
+    (["PROFILE_OK"], "PROFILE_OK"),
+    (["PROFILE_OK", "PROFILE_OK"], "PROFILE_OK"),
+    (["PROFILE_OK", "PROFILE_UNAVAILABLE"], "PROFILE_PARTIAL"),
+    (["PROFILE_OK", "PROFILE_SKIPPED"], "PROFILE_PARTIAL"),
+    (["PROFILE_OK", "PROFILE_ERROR"], "PROFILE_ERROR"),
+    (["PROFILE_OK", "PROFILE_TIMEOUT"], "PROFILE_TIMEOUT"),
+    (["PROFILE_ERROR", "PROFILE_TIMEOUT"], "PROFILE_ERROR"),
+    (["PROFILE_UNAVAILABLE", "PROFILE_SKIPPED"], "PROFILE_UNAVAILABLE"),
+    (["PROFILE_SKIPPED"], "PROFILE_SKIPPED"),
+    ([], "PROFILE_UNAVAILABLE"),
+])
+def test_profiler_summary_distinguishes_partial_capture(statuses, expected):
+    from tests.benchmark_utils import _profiler_summary_status
+
+    assert _profiler_summary_status(iter(statuses)) == expected
+
+
+def test_nsys_diagnostics_preserve_exported_warnings(tmp_path):
+    import sqlite3
+    from tests.benchmark_utils import _nsys_diagnostic_messages
+
+    path = tmp_path / "nsys.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE DIAGNOSTIC_EVENT (severity INTEGER, text TEXT)")
+        database.executemany("INSERT INTO DIAGNOSTIC_EVENT VALUES (?, ?)", [
+            (1, "Profiling started"),
+            (2, "Driver version requires compatibility tracing"),
+            (2, "Driver version requires compatibility tracing"),
+            (2, "Not all CUDA events might have been collected"),
+            (3, "Preserve tool-reported severity without interpreting it"),
+        ])
+    result = _nsys_diagnostic_messages(path)
+    assert result["diagnostics_status"] == "WARNINGS"
+    assert not result["diagnostics_reason"]
+    assert len(result["warnings"]) == 3
+    assert "Profiling started" not in result["warnings"]
+    assert result["warnings"].count("Driver version requires compatibility tracing") == 1
+    assert result["diagnostic_records"][0]["severity"] == 3
+
+
+@pytest.mark.parametrize("contents,expected", [("absent", "MISSING"), ("no_table", "UNAVAILABLE"),
+                                              ("empty_table", "CLEAR"), ("corrupt", "ERROR")])
+def test_nsys_missing_diagnostics_are_not_silently_clear(tmp_path, contents, expected):
+    import sqlite3
+    from tests.benchmark_utils import _nsys_diagnostic_messages
+
+    path = tmp_path / "nsys.sqlite"
+    if contents in ("no_table", "empty_table"):
+        with sqlite3.connect(path) as database:
+            if contents == "empty_table":
+                database.execute("CREATE TABLE DIAGNOSTIC_EVENT (severity INTEGER, text TEXT)")
+            else:
+                database.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
+    elif contents == "corrupt":
+        path.write_bytes(b"not a SQLite database")
+    before = path.read_bytes() if path.exists() else None
+    result = _nsys_diagnostic_messages(path)
+    assert result["diagnostics_status"] == expected
+    assert not result["warnings"]
+    assert bool(result["diagnostics_reason"]) is (expected != "CLEAR")
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
 def test_disabled_profiler_never_changes_performance_or_launches(tmp_path, monkeypatch):
     import copy
     import subprocess
@@ -1061,3 +1130,109 @@ def test_profiler_replay_preserves_strided_tensor_geometry():
     assert torch.equal(restored, original)
     assert torch.equal(before, original)
     assert restored.untyped_storage().data_ptr() != original.untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize("algorithm", ["coo_rowrun", "coo_atomic"])
+def test_regular_coo_profile_does_not_replay_a_different_legacy_binding(tmp_path, algorithm):
+    import argparse
+    from tests.benchmark_utils import validate_profiler_arguments
+
+    with pytest.raises(SystemExit):
+        validate_profiler_arguments("spmv_coo", _profiler_policy_args(tmp_path, alg=algorithm), argparse.ArgumentParser())
+
+
+def test_structure_group_iteration_model_accounts_for_empty_and_tail_slots():
+    from tests.benchmark_utils import row_group_iteration_structure
+
+    result = row_group_iteration_structure([0, 1, 1, 9, 13], rows_per_group=2, lanes_per_row=4)
+    assert result["useful_row_rounds"] == 4
+    assert result["scheduled_row_rounds"] == 6
+    assert result["group_efficiency"] == pytest.approx(4 / 6)
+    empty = row_group_iteration_structure([0, 0, 0], rows_per_group=4)
+    assert empty["group_efficiency"] is None
+    sampled = row_group_iteration_structure(list(range(101)), rows_per_group=4, max_groups=3)
+    assert sampled["sampled_groups"] == 3 and sampled["total_groups"] == 25
+    assert sampled["coverage"] == "deterministic_even_groups_not_unbiased"
+
+
+def test_owner_stream_model_preserves_nonadjacent_coo_runs_and_carry():
+    from tests.benchmark_utils import owner_stream_structure
+
+    owners = [0, 1, 0, 1, 0, 1, 0, 1]
+    change = owner_stream_structure(owners=owners, nnz_per_warp=8, warp_width=4)
+    chunk = owner_stream_structure(owners=owners, nnz_per_warp=8, warp_width=4, flush_mode="chunk")
+    assert (change["warp_chunks"], change["state_flushes"], change["emitted_runs"]) == (2, 1, 4)
+    assert (chunk["state_flushes"], chunk["emitted_runs"]) == (2, 8)
+    assert change["owner_changes"] == 0 and change["predicted_owner_searches"] is None
+    tail = owner_stream_structure(owners=[2] * 6, nnz_per_warp=16, warp_width=4)
+    assert tail["sampled_nnz"] == 6 and tail["state_flushes"] == 2 and tail["emitted_runs"] == 2
+
+
+def test_owner_stream_csr_reuse_counts_upper_bound_searches_and_bounds_sampling():
+    from tests.benchmark_utils import owner_stream_structure
+
+    ptr = [0, 0, 8, 8]
+    reused = owner_stream_structure(indptr=ptr, nnz_per_warp=8, warp_width=4)
+    fresh = owner_stream_structure(indptr=ptr, nnz_per_warp=8, warp_width=4, owner_reuse=False)
+    assert reused["predicted_owner_searches"] == 4
+    assert fresh["predicted_owner_searches"] == 8
+    assert reused["emitted_runs"] == fresh["emitted_runs"] == 1
+    large = owner_stream_structure(indptr=[0, 10_000_000], nnz_per_warp=512)
+    assert large["sampled_nnz"] <= large["sample_position_limit"]
+    assert large["coverage"] != "exact"
+
+
+def test_spmm_structure_uses_effective_op_b_stride_and_does_not_invent_csc_peers():
+    from tests.benchmark_utils import sparse_execution_structure
+
+    result = sparse_execution_structure("spmm_csc", [1, 0, 1], [0, 2, 2, 3], (2, 3),
+        op="non", op_b="trans", alg="csc_col_tile_panel_atomic", config={"block_n": 16},
+        rhs_shape=(17, 3), rhs_stride=(1, 17), element_bytes=2, a_bytes=2)
+    panel = result["panel_reuse"]
+    assert panel["dense_cols"] == 17 and panel["panel_count"] == 2
+    assert panel["rhs_stride"] == (17, 1)
+    assert panel["saved_sparse_request_bytes"] == 18
+    assert panel["rhs_request_bytes"] == 102
+    assert result["peer_mapping"]["status"] == "not_modeled"
+    csr_trans = sparse_execution_structure("spmv_csr", [0], [0, 1], (1, 1), op="trans")
+    assert csr_trans["mapping_status"] == "not_modeled" and "owner_stream" not in csr_trans
+
+
+def test_compiled_artifact_collection_reports_available_and_missing_fields(tmp_path):
+    from types import SimpleNamespace
+    from tests.benchmark_utils import _compiled_kernel_artifacts
+
+    kernel = SimpleNamespace(n_regs=24, metadata={"shared": 64, "num_warps": 4, "target": "cuda"},
+                             name="example", asm={"ptx": "// compilation fixture\n"})
+    result = _compiled_kernel_artifacts(kernel, "test/launch", tmp_path)
+    assert result["resources"]["n_regs"] == 24 and result["resources"]["shared"] == 64
+    assert "n_spills" not in result["resources"] and result["unavailable"]["n_spills"]
+    assert result["artifacts"]["ptx"]["status"] == "available"
+    missing = _compiled_kernel_artifacts(SimpleNamespace(), "missing", tmp_path)
+    assert missing["status"] == "unavailable" and not missing["resources"]
+
+
+def test_profile_sync_and_stage_hooks_stay_in_independent_worker():
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "benchmark_utils.py").read_text(encoding="utf-8"))
+    worker = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_profile_worker")
+    strings = {n.value for n in ast.walk(worker) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    assert {"batched", "per_run", "flagsparse.run.", "flagsparse.warmup.", "flagsparse.stage."} <= strings
+    assert any(isinstance(n, ast.With) and any(isinstance(i.context_expr, ast.Call)
+               and isinstance(i.context_expr.func, ast.Name) and i.context_expr.func.id == "_portfolio_diagnostics"
+               for i in n.items) for n in ast.walk(worker))
+    assert any(isinstance(n, ast.Try) and n.finalbody for n in ast.walk(worker))
+    # Allocation remains local to kernels; the profiler must not monkeypatch global torch functions.
+    assert not any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "empty"
+                   for t in n.targets) for n in ast.walk(worker))
+    start = next(n.lineno for n in ast.walk(worker) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "start")
+    counter_contexts = [n for n in ast.walk(worker) if isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Name) and n.func.id == "_portfolio_diagnostics"
+                        and any(k.arg == "counter_hook" for k in n.keywords)]
+    assert counter_contexts and all(n.lineno < start for n in counter_contexts)
+    counter_hook = next(n for n in ast.walk(worker) if isinstance(n, ast.FunctionDef) and n.name == "counter_hook")
+    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in ("cpu", "item", "synchronize") for n in ast.walk(counter_hook))

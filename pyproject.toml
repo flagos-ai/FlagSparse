@@ -53,3 +53,6 @@ Repository = "https://github.com/yourusername/flagsparse"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"flagsparse.sparse_operations" = ["_spmv_tle_cuda.cu"]

@@ -23,7 +23,160 @@ import torch
 CSR_LOCALITY_FIELDS = ["locality_diagnostic_status", "locality_diagnostic_reason", "locality_diagnostic_path",
                        "locality_summary", "structure_fingerprint", "matrix_fingerprint", "rhs_fingerprint"]
 CSR_EXPERIMENT_FIELDS = ["compiler_tier", "flagtree_api", "flagtree_version", "tle_module_path", "shared_product_bytes_per_cta", "event_count", "events_per_program", "atomic_scope", "local_ordering_scope",
-                         "row_order", "compute_timing_scope"]
+                         "row_order", "compute_timing_scope", "raw_compiler", "raw_compiler_flags",
+                         "raw_source_name", "raw_source_path", "raw_source_sha256", "raw_abi", "raw_arch_flags",
+                         "toolchain_validation", "fp_contract", "layout_mode", "elements_per_lane",
+                         "nnz_per_warp", "owner_reuse", "flush_mode"]
+
+
+def row_group_iteration_structure(indptr, *, rows_per_group=8, lanes_per_row=8,
+                                  elements_per_lane=1, max_groups=4096, long_threshold=None):
+    """Bounded deterministic sample of logical uniform-loop slots, not occupancy."""
+    import numpy as np
+
+    p = np.asarray(indptr, dtype=np.int64)
+    if p.ndim != 1 or not p.size or p[0] != 0 or np.any(p[1:] < p[:-1]):
+        raise ValueError("invalid compressed pointers for group iteration model")
+    if any(type(v) is not int or v <= 0 for v in
+           (rows_per_group, lanes_per_row, elements_per_lane, max_groups)):
+        raise ValueError("group model dimensions must be positive integers")
+    lengths = np.diff(p)
+    groups = (len(lengths) + rows_per_group - 1) // rows_per_group
+    selected = np.unique(np.linspace(0, groups - 1, min(groups, max_groups), dtype=np.int64)) if groups else []
+    useful, scheduled, sampled_nnz = 0, 0, 0
+    width = lanes_per_row * elements_per_lane
+    for group in selected:
+        values = lengths[int(group) * rows_per_group:(int(group) + 1) * rows_per_group]
+        work = [int(n) if long_threshold is None or n <= long_threshold else 0 for n in values]
+        rounds = [(n + width - 1) // width for n in work]
+        useful += sum(rounds)
+        scheduled += rows_per_group * max(rounds, default=0)
+        sampled_nnz += sum(work)
+    return dict(model="uniform_row_group_iterations_v1", rows_per_group=rows_per_group,
+                lanes_per_row=lanes_per_row, elements_per_lane=elements_per_lane,
+                long_threshold=long_threshold, total_groups=groups, sampled_groups=len(selected),
+                coverage="exact" if len(selected) == groups else "deterministic_even_groups_not_unbiased",
+                useful_row_rounds=useful, scheduled_row_rounds=scheduled,
+                group_efficiency=useful / scheduled if scheduled else None,
+                sampled_nnz=sampled_nnz, interpretation="logical_loop_slots_not_hardware_occupancy")
+
+
+def owner_stream_structure(*, owners=None, indptr=None, nnz_per_warp=256, warp_width=32,
+                           max_warps=4096, flush_mode="change", owner_reuse=True):
+    """Model lane state and adjacent-run flushes without sorting or GPU counters."""
+    import numpy as np
+
+    if (owners is None) == (indptr is None):
+        raise ValueError("provide either COO owners or compressed pointers")
+    if (type(nnz_per_warp) is not int or type(warp_width) is not int or type(max_warps) is not int
+            or min(nnz_per_warp, warp_width, max_warps) <= 0 or nnz_per_warp % warp_width
+            or flush_mode not in ("change", "chunk") or type(owner_reuse) is not bool):
+        raise ValueError("invalid owner-stream model configuration")
+    if indptr is not None:
+        ptr = np.asarray(indptr, dtype=np.int64)
+        if ptr.ndim != 1 or not ptr.size or ptr[0] != 0 or np.any(ptr[1:] < ptr[:-1]):
+            raise ValueError("invalid compressed pointers")
+        nnz = int(ptr[-1])
+    else:
+        owner_array = np.asarray(owners, dtype=np.int64)
+        if owner_array.ndim != 1 or np.any(owner_array < 0):
+            raise ValueError("owners must be a nonnegative vector")
+        nnz = len(owner_array)
+    if nnz_per_warp > 1048576:
+        raise ValueError("owner-stream model supports at most 1048576 positions per warp sample")
+    total = (nnz + nnz_per_warp - 1) // nnz_per_warp
+    sample_limit = min(max_warps, max(1, 1048576 // nnz_per_warp))
+    selected = np.unique(np.linspace(0, total - 1, min(total, sample_limit), dtype=np.int64)) if total else np.empty(0, dtype=np.int64)
+    result = dict(model="lane_owner_stream_v1", source="cpu_structure_not_gpu_counters",
+                  nnz_per_warp=nnz_per_warp, warp_width=warp_width, flush_mode=flush_mode,
+                  owner_reuse=owner_reuse if indptr is not None else None,
+                  total_warps=total, sampled_warps=len(selected), total_nnz=nnz, sample_position_limit=1048576,
+                  coverage="exact" if len(selected) == total else "deterministic_even_warps_not_unbiased")
+    if not total:
+        return dict(result, sampled_nnz=0, warp_chunks=0, owner_changes=0,
+                    predicted_owner_searches=0 if indptr is not None else None,
+                    comparable_lane_transitions=0, stable_lane_transitions=0, stable_lane_fraction=None,
+                    state_flushes=0, emitted_runs=0, flush_per_chunk=None)
+    position = selected[:, None, None] * nnz_per_warp + np.arange(nnz_per_warp, dtype=np.int64).reshape(1, -1, warp_width)
+    valid = position < nnz
+    if indptr is not None:
+        current = np.searchsorted(ptr, position, side="right") - 1
+    else:
+        current = owner_array[np.minimum(position, nnz - 1)]
+    current = np.where(valid, current, -1)
+    previous = np.concatenate((np.full_like(current[:, :1], -1), current[:, :-1]), axis=1)
+    previous_valid = np.concatenate((np.zeros_like(valid[:, :1]), valid[:, :-1]), axis=1)
+    changed = (valid != previous_valid) | (valid & previous_valid & (current != previous))
+    flush = np.any(previous_valid, axis=2) & (np.any(changed, axis=2) if flush_mode == "change" else True)
+    heads = valid.copy()
+    heads[:, :, 1:] &= ~valid[:, :, :-1] | (current[:, :, 1:] != current[:, :, :-1])
+    runs = heads.sum(axis=2)
+    old_runs = np.concatenate((np.zeros_like(runs[:, :1]), runs[:, :-1]), axis=1)
+    final_flush = np.any(valid[:, -1], axis=1)
+    chunks = int(np.count_nonzero(np.any(valid, axis=2)))
+    flushes = int(np.count_nonzero(flush) + np.count_nonzero(final_flush))
+    comparable = int(np.count_nonzero(valid & previous_valid))
+    stable = int(np.count_nonzero(valid & previous_valid & (current == previous)))
+    return dict(result, sampled_nnz=int(np.count_nonzero(valid)), warp_chunks=chunks,
+                owner_changes=int(np.count_nonzero(valid & previous_valid & (current != previous))),
+                comparable_lane_transitions=comparable, stable_lane_transitions=stable,
+                stable_lane_fraction=stable / comparable if comparable else None,
+                predicted_owner_searches=(int(np.count_nonzero(valid & (~previous_valid | (current != previous))))
+                                         if owner_reuse else int(np.count_nonzero(valid))) if indptr is not None else None,
+                state_flushes=flushes, emitted_runs=int(old_runs[flush].sum() + runs[:, -1][final_flush].sum()),
+                flush_per_chunk=flushes / chunks if chunks else None,
+                interpretation="adjacent_runs_only_nonadjacent_equal_owners_are_separate_atomics")
+
+
+def sparse_execution_structure(operator, first, second, shape, *, op="non", op_b="non", alg="",
+                               config=None, rhs_shape=(), rhs_stride=(), element_bytes=4, a_bytes=4, index_bytes=4):
+    """Bounded extra models shared by the existing six benchmark entry points."""
+    import numpy as np
+
+    cfg = config or {}
+    if isinstance(cfg.get(alg), dict):
+        cfg = cfg[alg]
+    fmt = operator.rsplit("_", 1)[1]
+    result = dict(model="sparse_execution_structure_v1", operator=operator, op=op,
+                  alg=alg, metric_scope="software_work_models_not_hardware_counters")
+    if fmt == "coo":
+        owners = first if op == "non" else second
+        result["owner_stream"] = owner_stream_structure(owners=owners,
+            nnz_per_warp=cfg.get("nnz_per_warp", 256), flush_mode=cfg.get("flush_mode", "change"))
+        result["mapping_status"] = "algorithm_lane_mapping" if alg == "coo_owner_stream_atomic" else "comparison_mapping_not_algorithm_schedule"
+    elif fmt == "csr":
+        if op != "non":
+            result.update(mapping_status="not_modeled", reason="transpose execution pointers are not supplied to this original-input diagnostic")
+        else:
+            result["row_group"] = row_group_iteration_structure(second,
+                rows_per_group=cfg.get("rows_per_group", cfg.get("rows_per_program", 8)),
+                lanes_per_row=cfg.get("lanes_per_row", 8), elements_per_lane=cfg.get("elements_per_lane", 1),
+                long_threshold=cfg.get("long_row_threshold"))
+            result["owner_stream"] = owner_stream_structure(indptr=second,
+                nnz_per_warp=cfg.get("nnz_per_warp", 256), flush_mode=cfg.get("flush_mode", "change"),
+                owner_reuse=cfg.get("owner_reuse", True))
+            result["mapping_status"] = "stream_algorithm_and_comparison_group" if alg == "csr_cursor_stream_atomic" else "explicit_comparison_models_not_hardware_schedule"
+    elif fmt == "csc":
+        result["column_group"] = row_group_iteration_structure(second,
+            rows_per_group=cfg.get("columns_per_program", 4), lanes_per_row=cfg.get("lanes_per_column", 8))
+        result["peer_mapping"] = dict(status="not_modeled",
+            reason="no verified physical warp/CTA contribution mapping for this algorithm; global hotspots are not local peer counts")
+        result["mapping_status"] = "comparison_column_mapping_not_algorithm_schedule"
+    else:
+        raise ValueError("unsupported native sparse format")
+    if operator.startswith("spmm"):
+        logical_shape = tuple(rhs_shape if op_b == "non" else reversed(rhs_shape))
+        logical_stride = tuple(rhs_stride if op_b == "non" else reversed(rhs_stride))
+        n = int(logical_shape[1])
+        width = int(cfg.get("block_n", cfg.get("tile_n", 32)))
+        panels = (n + width - 1) // width
+        nnz = len(np.asarray(first))
+        result["panel_reuse"] = dict(model="ideal_sparse_panel_reuse_upper_bound", dense_cols=n,
+            panel_width=width, panel_count=panels, rhs_shape=logical_shape, rhs_stride=logical_stride,
+            saved_sparse_request_bytes=max(0, panels - 1) * nnz * (a_bytes + index_bytes),
+            rhs_request_bytes=nnz * n * element_bytes,
+            interpretation="logical_request_bound_before_caches_not_measured_DRAM_or_actual_shared_reuse")
+    return result
 
 
 def csr_locality_structure(indptr, indices, shape, *, op="non", element_bytes=4, rhs_stride=1,
@@ -121,12 +274,19 @@ def write_csr_locality_diagnostics(csv_path, row, arrays, rhs, shape, op, config
             fingerprint = hashlib.sha256(vector.view(torch.uint8).numpy().tobytes()).hexdigest()
             cache[source_key] = (indices.numpy(), indptr.numpy(), digest.hexdigest(), structure, fingerprint)
         indices, indptr, matrix_hash, structure_hash, rhs_hash = cache[source_key]
-        key = (source_key, op, rhs.element_size(), rhs.stride(0), w, r, v)
+        config_key = json.dumps(cfg, sort_keys=True, default=str)
+        key = (source_key, op, rhs.element_size(), rhs.stride(0), w, r, v, row.get("alg"), config_key)
         if key not in cache:
             payload = csr_locality_structure(indptr, indices, shape, op=op, element_bytes=rhs.element_size(),
                                              rhs_stride=rhs.stride(0), window_rows=w, rows_per_group=r, lanes_per_row=v)
+            payload["execution_models"] = sparse_execution_structure(
+                "spmv_csr", indices, indptr, shape, op=op, alg=row.get("alg", ""), config=cfg,
+                rhs_shape=tuple(rhs.shape), rhs_stride=tuple(rhs.stride()),
+                element_bytes=rhs.element_size(), a_bytes=arrays[0].element_size(), index_bytes=arrays[1].element_size())
+            payload["summary"]["execution_models"] = payload["execution_models"]
             identity = dict(matrix=row["matrix"], structure=structure_hash, op=op,
-                            element_bytes=rhs.element_size(), stride=rhs.stride(0), w=w, r=r, v=v)
+                            element_bytes=rhs.element_size(), stride=rhs.stride(0), w=w, r=r, v=v,
+                            alg=row.get("alg"), config=cfg)
             token = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
             folder = Path(str(csv_path) + ".locality")
             folder.mkdir(parents=True, exist_ok=True)
@@ -138,6 +298,54 @@ def write_csr_locality_diagnostics(csv_path, row, arrays, rhs, shape, op, config
         return dict(cache[key], structure_fingerprint=structure_hash,
                     matrix_fingerprint=row.get("matrix_fingerprint") or matrix_hash,
                     rhs_fingerprint=row.get("rhs_fingerprint") or rhs_hash)
+    except Exception as exc:
+        print(f"[locality diagnostic ERROR] {row.get('matrix')} {row.get('alg')}: {exc}", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        return dict(locality_diagnostic_status="ERROR", locality_diagnostic_reason=f"{type(exc).__name__}: {exc}")
+
+
+def write_sparse_locality_diagnostics(operator, csv_path, row, arrays, rhs, shape, op, config, cache):
+    """Persist extra structure models outside sampling; never alter formal results."""
+    import gzip
+    import hashlib
+    import json
+    import traceback
+
+    try:
+        source_key = ("sparse_diagnostic_source", operator, row["matrix"], tuple(shape),
+                      tuple((str(t.dtype), t.data_ptr(), tuple(t.stride())) for t in (*arrays, rhs)))
+        if source_key not in cache:
+            data, first, second = (t.detach().cpu().contiguous() for t in arrays)
+            structure = hashlib.sha256(str(tuple(shape)).encode() + first.to(torch.int64).numpy().tobytes()
+                                       + second.to(torch.int64).numpy().tobytes()).hexdigest()
+            values = hashlib.sha256(structure.encode() + str(data.dtype).encode()
+                                    + data.view(torch.uint8).numpy().tobytes()).hexdigest()
+            vector = rhs.detach().cpu().contiguous()
+            vector_hash = hashlib.sha256(vector.view(torch.uint8).numpy().tobytes()).hexdigest()
+            cache[source_key] = first.numpy(), second.numpy(), structure, values, vector_hash
+        first, second, structure, values, vector_hash = cache[source_key]
+        identity = dict(operator=operator, matrix=row["matrix"], structure=structure, op=op,
+                        op_b=row.get("op_b", "non"), alg=row.get("alg"), config=config,
+                        rhs_shape=tuple(rhs.shape), rhs_stride=tuple(rhs.stride()),
+                        a_bytes=arrays[0].element_size(), index_bytes=arrays[1].element_size(),
+                        element_bytes=rhs.element_size())
+        token = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:24]
+        key = ("sparse_execution_model", token)
+        if key not in cache:
+            payload = sparse_execution_structure(operator, first, second, shape, op=op,
+                op_b=row.get("op_b", "non"), alg=row.get("alg", ""), config=config,
+                rhs_shape=tuple(rhs.shape), rhs_stride=tuple(rhs.stride()),
+                element_bytes=rhs.element_size(), a_bytes=arrays[0].element_size(), index_bytes=arrays[1].element_size())
+            folder = Path(str(csv_path) + ".locality")
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / (token + ".json.gz")
+            with gzip.open(target, "wt", encoding="utf-8") as handle:
+                json.dump(dict(identity=identity, models=payload), handle, default=str, ensure_ascii=False)
+            cache[key] = dict(locality_diagnostic_status="collected", locality_diagnostic_reason="",
+                              locality_diagnostic_path=str(target), locality_summary=payload)
+        return dict(cache[key], structure_fingerprint=structure,
+                    matrix_fingerprint=row.get("matrix_fingerprint") or values,
+                    rhs_fingerprint=row.get("rhs_fingerprint") or vector_hash)
     except Exception as exc:
         print(f"[locality diagnostic ERROR] {row.get('matrix')} {row.get('alg')}: {exc}", file=sys.stderr, flush=True)
         traceback.print_exc()
@@ -695,8 +903,8 @@ def add_type_combo_arguments(parser, *, spmm=False):
         ("--reference-bandwidth-source", dict(default=None)),
         ("--reference-peak-gflops", dict(type=float, default=None)),
         ("--reference-peak-source", dict(default=None)),
-        ("--perf-metrics", dict(action="store_true", help="Useful real-value throughput and modeled logical bandwidth (type combos or regular SpMV CSR; not hardware counters)")),
-        ("--locality-diagnostics", dict(action="store_true", help="CSR SpMV only: CPU locality proxies outside sampling; requires --perf-metrics and CSV")),
+        ("--perf-metrics", dict(action="store_true", help="Useful real-value throughput and modeled logical bandwidth (type combos or regular SpMV CSR/COO; not hardware counters)")),
+        ("--locality-diagnostics", dict(action="store_true", help="Bounded CPU structure/mapping models outside sampling; requires --perf-metrics and CSV")),
         ("--task-diagnostics", dict(action="store_true", help="CSR SpMV only: separate queue/worker diagnostics, outside performance samples")),
         ("--task-diagnostic-repeats", dict(type=int, default=1, help="Separate diagnostic runs per three-tier case (1..16)")),
     ):
@@ -774,8 +982,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
 
     tokens = list(sys.argv[1:] if argv is None else argv)
     validate_profiler_arguments(operator, args, parser)
-    if getattr(args, "locality_diagnostics", False) and (operator != "spmv_csr" or not args.perf_metrics):
-        parser.error("--locality-diagnostics requires SpMV CSR and --perf-metrics")
+    if getattr(args, "locality_diagnostics", False) and not args.perf_metrics:
+        parser.error("--locality-diagnostics requires --perf-metrics")
     if getattr(args, "task_diagnostics", False) and (operator != "spmv_csr" or not args.perf_metrics or not 1 <= args.task_diagnostic_repeats <= 16):
         parser.error("--task-diagnostics requires SpMV CSR, --perf-metrics, and diagnostic repeats in 1..16")
     try:
@@ -788,8 +996,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     if any(value is not None for value in reference_options.values()) and not args.perf_metrics:
         parser.error("reference bandwidth/peak options require --perf-metrics")
     if not args.type_combos:
-        if getattr(args, "perf_metrics", False) and operator != "spmv_csr":
-            parser.error("--perf-metrics currently requires --type-combos")
+        if getattr(args, "perf_metrics", False) and operator not in ("spmv_csr", "spmv_coo"):
+            parser.error("--perf-metrics requires --type-combos except regular SpMV CSR/COO")
+        if operator == "spmv_coo" and getattr(args, "perf_metrics", False) and not getattr(args, "alg", None):
+            parser.error("regular COO --perf-metrics requires --alg (registered benchmark path)")
         if getattr(args, "op_b", "non") != "non":
             parser.error("--op-b currently requires --type-combos")
         if isinstance(getattr(args, "dense_cols", None), str):
@@ -902,8 +1112,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                    "row_grid_blocks", "partial_slot_capacity", "medium_queue_capacity", "long_queue_capacity", "medium_grid_blocks", "medium_grid_limit", "medium_rounds_capacity", "long_row_grid_blocks", "long_consumer_grid_blocks", "long_schedule", "ticket_batch", "long_worker_programs", "long_worker_limit", "task_capacity", "ticket_counter_dtype", "ticket_counter_max_bound"]
     if operator == "spmv_csr":
         fields += CSR_EXPERIMENT_FIELDS
-        if args.locality_diagnostics:
-            fields += CSR_LOCALITY_FIELDS
+    if args.locality_diagnostics:
+        fields += CSR_LOCALITY_FIELDS
     if metrics_enabled:
         fields += ["metrics_model", "metrics_time_basis", "useful_flops", "sparse_input_bytes",
                    "rhs_gather_bytes", "output_write_bytes", "logical_bytes", "arithmetic_intensity",
@@ -1198,9 +1408,13 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                              "row_grid_blocks", "partial_slot_capacity", "medium_queue_capacity", "long_queue_capacity", "medium_grid_blocks", "medium_grid_limit", "medium_rounds_capacity", "long_row_grid_blocks", "long_consumer_grid_blocks", "long_schedule", "ticket_batch", "long_worker_programs", "long_worker_limit", "task_capacity", "ticket_counter_dtype", "ticket_counter_max_bound")})
                             if operator == "spmv_csr":
                                 row.update({key: meta.get(key) for key in CSR_EXPERIMENT_FIELDS})
-                                if args.locality_diagnostics:
-                                    progress("locality_diagnostics_outside_sampling", row)
+                            if args.locality_diagnostics:
+                                progress("locality_diagnostics_outside_sampling", row)
+                                if operator == "spmv_csr":
                                     row.update(write_csr_locality_diagnostics(csv_path, row, arrays, rhs, shape, op, prepared.config, structure_cache))
+                                else:
+                                    row.update(write_sparse_locality_diagnostics(operator, csv_path, row, arrays, rhs, shape, op,
+                                                meta.get("config", config), structure_cache))
                             row["alg_resolved"] = meta.get("alg_resolved", meta.get("alg", alg))
                             row["vendor_status"] = "SKIP"
                             row["vendor_reason"] = "disabled"
@@ -1279,6 +1493,10 @@ def add_profiler_arguments(parser):
     """Optional diagnostics; never part of the benchmark's timed samples."""
     parser.add_argument("--profile", choices=("nsys", "ncu", "both"), default=None)
     parser.add_argument("--profile-iters", type=int, default=3)
+    parser.add_argument("--profile-sync", choices=("batched", "per_run"), default="batched",
+                        help="independent capture only: synchronize after the batch or after every run")
+    parser.add_argument("--profile-artifacts", action="store_true",
+                        help="save exposed resources/IR and opt-in stream work counters from separate diagnostic launches")
     parser.add_argument("--profile-timeout", type=float, default=300.0,
                         help="timeout in seconds per profiler process; formal results are retained")
 
@@ -1293,11 +1511,14 @@ def validate_profiler_arguments(operator, args, parser):
     if not getattr(args, "profile", None):
         return
     supported = ("spmv_csr", "spmv_coo", "spmv_csc", "spmm_csr", "spmm_coo", "spmm_csc")
-    if operator not in supported or (operator != "spmv_csr" and not getattr(args, "type_combos", None)):
-        parser.error("--profile requires --type-combos, except regular SpMV CSR")
+    if operator not in supported or (operator not in ("spmv_csr", "spmv_coo") and not getattr(args, "type_combos", None)):
+        parser.error("--profile requires --type-combos, except regular SpMV CSR/COO")
     alg = (getattr(args, "alg", None) or "").strip().lower()
     if not alg or alg in ("auto", "all", "compare") or "," in alg:
         parser.error("--profile requires one explicit algorithm, not auto/all/compare")
+    if (operator == "spmv_coo" and not getattr(args, "type_combos", None)
+            and alg in ("coo_rowrun", "coo_atomic")):
+        parser.error("regular COO profiling requires a registered native algorithm; legacy direct bindings have a different lifecycle")
     if not _profile_csv_path(args, operator):
         parser.error("--profile requires a CSV output path")
     if not 1 <= args.profile_iters <= 10 or not math.isfinite(args.profile_timeout) or args.profile_timeout <= 0:
@@ -1338,6 +1559,50 @@ def _profiler_result_status(returncode, log_text, *, timed_out=False, report_exi
     if not report_exists:
         return "PROFILE_ERROR", "profiler exited without producing a report (possibly no captured kernels)"
     return "PROFILE_OK", ""
+
+
+def _profiler_summary_status(statuses):
+    """Preserve capture failures while distinguishing usable partial results."""
+    statuses = set(statuses)
+    for failure in ("PROFILE_ERROR", "PROFILE_TIMEOUT"):
+        if failure in statuses:
+            return failure
+    if statuses == {"PROFILE_OK"}:
+        return "PROFILE_OK"
+    if "PROFILE_OK" in statuses and statuses <= {"PROFILE_OK", "PROFILE_UNAVAILABLE", "PROFILE_SKIPPED"}:
+        return "PROFILE_PARTIAL"
+    for incomplete in ("PROFILE_UNAVAILABLE", "PROFILE_SKIPPED"):
+        if incomplete in statuses:
+            return incomplete
+    return "PROFILE_ERROR" if statuses else "PROFILE_UNAVAILABLE"
+
+
+def _nsys_diagnostic_messages(database_path):
+    """Read existing exported warnings; never create or regenerate a database."""
+    import sqlite3
+    from contextlib import closing
+
+    path = Path(database_path)
+    result = dict(diagnostic_database=str(path), diagnostics_status="MISSING",
+                  diagnostics_reason="exported Nsight Systems SQLite database is unavailable",
+                  warnings=[], diagnostic_records=[])
+    if not path.is_file():
+        return result
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as database:
+            columns = {item[1] for item in database.execute("PRAGMA table_info(DIAGNOSTIC_EVENT)")}
+            if not {"severity", "text"} <= columns:
+                result.update(diagnostics_status="UNAVAILABLE",
+                              diagnostics_reason="DIAGNOSTIC_EVENT severity/text fields are unavailable")
+                return result
+            records = [dict(severity=severity, text=message) for severity, message in database.execute(
+                "SELECT DISTINCT severity, text FROM DIAGNOSTIC_EVENT WHERE severity >= 2 ORDER BY severity DESC, text")]
+        messages = list(dict.fromkeys(item["text"] for item in records))
+        result.update(diagnostics_status="WARNINGS" if records else "CLEAR", diagnostics_reason="",
+                      warnings=messages, diagnostic_records=records)
+    except (OSError, sqlite3.Error) as exc:
+        result.update(diagnostics_status="ERROR", diagnostics_reason=f"cannot read Nsight Systems diagnostics: {exc}")
+    return result
 
 
 def _profile_python_launch_state():
@@ -1493,7 +1758,9 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
     identity = dict(operator=operator, csv_path=str(csv_path),
                     case={key: row.get(key) for key in ("matrix", "dtype", "type_combo", "op", "op_a", "op_b",
                           "layout", "dense_cols", "index_dtype", "indptr_dtype", "alg", "alg_resolved")},
-                    shape=list(shape), config=config, run_kwargs=run_kwargs or {}, out_reused=out is not None)
+                    shape=list(shape), config=config, run_kwargs=run_kwargs or {}, out_reused=out is not None,
+                    profile_sync=getattr(args, "profile_sync", "batched"),
+                    profile_artifacts=bool(getattr(args, "profile_artifacts", False)))
     case_id = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:20]
     captured_at = datetime.now(timezone.utc)
     folder = root / (case_id + "_" + captured_at.strftime("%Y%m%dT%H%M%S%f"))
@@ -1531,8 +1798,8 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                                op=row.get("op_a") or row.get("op", "non"), alg=row["alg"],
                                config=config, run_kwargs=run_kwargs or {}, out_spec=summary["out_spec"],
                                device_index=rhs.device.index if rhs.device.index is not None else torch.cuda.current_device(),
-                               warmup=max(1, args.warmup), iters=args.profile_iters, expected_meta=expected_meta)
-                torch.save(payload, payload_path)
+                               warmup=max(1, args.warmup), iters=args.profile_iters, expected_meta=expected_meta,
+                               profile_sync=identity["profile_sync"], profile_artifacts=identity["profile_artifacts"])
                 _write_benchmark_state(folder / "manifest.json", summary)
                 for tool, executable in executables.items():
                     info = dict(status="PROFILE_UNAVAILABLE", reason="executable not found")
@@ -1559,6 +1826,9 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                                         reason=reason or "no requested Nsight Compute sections available")
                             continue
                     prefix = folder / tool
+                    worker_diagnostics = folder / (tool + "_worker.json")
+                    payload.update(diagnostics_path=str(worker_diagnostics), artifacts_dir=str(folder / (tool + "_artifacts")))
+                    torch.save(payload, payload_path)
                     report = prefix.with_suffix(".nsys-rep" if tool == "nsys" else ".ncu-rep")
                     log_path = folder / (tool + ".log")
                     command = _profiler_command(tool, executable, payload_path, prefix, sections)
@@ -1571,6 +1841,9 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                     log_text = log_path.read_text(encoding="utf-8", errors="replace")
                     status, reason = _profiler_result_status(code, log_text, timed_out=timed_out, report_exists=report.exists())
                     info.update(status=status, reason=reason, exit_code=code)
+                    info["worker_diagnostics_path"] = str(worker_diagnostics)
+                    if worker_diagnostics.exists():
+                        info["worker_diagnostics"] = json.loads(worker_diagnostics.read_text(encoding="utf-8"))
                     if status == "PROFILE_OK":
                         if tool == "ncu":
                             export = [executable, "--import", str(report), "--page", "raw", "--csv"]
@@ -1587,9 +1860,9 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                                         reason="capture succeeded but metric/statistics export failed; see export log")
                         info["exports"] = ([str(export_log)] if tool == "ncu" else
                                            [str(path) for path in folder.glob("nsys_stats_*.csv")])
-                statuses = [item["status"] for item in summary["tools"].values()]
-                summary["status"] = next((status for status in ("PROFILE_ERROR", "PROFILE_TIMEOUT", "PROFILE_UNAVAILABLE", "PROFILE_SKIPPED")
-                                          if status in statuses), "PROFILE_OK")
+                        if tool == "nsys":
+                            info.update(_nsys_diagnostic_messages(prefix.with_suffix(".sqlite")))
+                summary["status"] = _profiler_summary_status(item["status"] for item in summary["tools"].values())
                 summary["reason"] = "; ".join(f"{tool}: {item['reason']}" for tool, item in summary["tools"].items() if item.get("reason"))
     except Exception as exc:
         summary.update(status="PROFILE_ERROR", reason=f"{type(exc).__name__}: {exc}")
@@ -1604,16 +1877,90 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
         except OSError as exc:
             summary.update(status="PROFILE_ERROR", reason=f"cannot save profiler sidecars: {exc}")
             print(summary["reason"], file=sys.stderr, flush=True)
-    print(f"[profile] {row.get('matrix')} {row.get('alg')}: {summary['status']} {summary_path}", flush=True)
+    tool_statuses = ", ".join(f"{tool}={item['status']}" for tool, item in summary["tools"].items())
+    print(f"[profile] {row.get('matrix')} {row.get('alg')}: {summary['status']} "
+          f"({tool_statuses or 'no tool capture'}) {summary_path}", flush=True)
     if summary["reason"]:
         print(summary["reason"], flush=True)
+    for tool, info in summary["tools"].items():
+        for warning in info.get("warnings", ()):
+            print(f"[profile] {tool} warning: {warning}", flush=True)
+        if info.get("diagnostics_reason"):
+            print(f"[profile] {tool} diagnostics {info['diagnostics_status']}: {info['diagnostics_reason']}", flush=True)
     return summary
+
+
+def _compiled_kernel_artifacts(kernel, label, directory):
+    """Read only exposed launch artifacts; unavailable fields are explicit, never zero."""
+    import hashlib
+    import re
+
+    fields, unavailable = {}, {}
+    metadata = getattr(kernel, "metadata", None)
+    for name in ("n_regs", "n_spills", "shared", "num_warps", "num_stages", "maxnreg"):
+        try:
+            value = getattr(kernel, name, None)
+            if value is None and metadata is not None:
+                value = metadata.get(name) if isinstance(metadata, dict) else getattr(metadata, name, None)
+            if value is None:
+                unavailable[name] = "not exposed by this CompiledKernel/compiler"
+            elif isinstance(value, (str, int, float, bool)):
+                fields[name] = value
+            else:
+                unavailable[name] = "non-scalar compiler field"
+        except (AttributeError, RuntimeError) as exc:
+            unavailable[name] = str(exc)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    artifacts = {}
+    assembly = getattr(kernel, "asm", None)
+    if assembly is not None:
+        safe_label = re.sub(r"[^A-Za-z0-9_.-]", "_", str(label))[:96]
+        for kind in ("ttir", "ttgir", "llir", "ptx", "amdgcn"):
+            try:
+                content = assembly.get(kind)
+                if content is None:
+                    unavailable[kind] = "compiler did not expose this representation"
+                    continue
+                if not isinstance(content, str):
+                    unavailable[kind] = "not a textual compiler artifact"
+                    continue
+                encoded = content.encode("utf-8")
+                digest = hashlib.sha256(encoded).hexdigest()
+                # Keep collection bounded; no compilation/disassembly is launched here.
+                if len(encoded) > 16 * 1024 * 1024:
+                    artifacts[kind] = dict(status="not_saved", reason="artifact exceeds 16 MiB", bytes=len(encoded), sha256=digest)
+                    continue
+                target = directory / f"{safe_label}_{digest[:16]}.{kind}"
+                target.write_bytes(encoded)
+                artifacts[kind] = dict(status="available", path=str(target), bytes=len(encoded), sha256=digest)
+            except (AttributeError, KeyError, RuntimeError) as exc:
+                unavailable[kind] = str(exc)
+    else:
+        unavailable["asm"] = "CompiledKernel has no exposed assembly mapping"
+    specialization = {}
+    for name in ("name", "hash", "signature", "constants", "target"):
+        value = getattr(kernel, name, None)
+        if value is None and name in ("signature", "constants"):
+            value = getattr(getattr(kernel, "src", None), name, None)
+        if value is None and metadata is not None:
+            value = metadata.get(name) if isinstance(metadata, dict) else getattr(metadata, name, None)
+        if value is None:
+            unavailable[name] = "compiler did not expose this specialization field"
+        else:
+            specialization[name] = str(value)
+    return dict(label=str(label), status="available" if fields or artifacts else "unavailable",
+                resources=fields, artifacts=artifacts, unavailable=unavailable,
+                specialization=specialization,
+                interpretation="Compiler metadata, not measured occupancy, bandwidth, or hardware counters")
 
 
 def _profile_worker(payload_path):
     """Internal diagnostic entry, replaying original inputs without benchmark/vendor paths."""
     import importlib
     import json
+    from contextlib import contextmanager
+    from flagsparse.sparse_operations._spmv_csr_kernels import _portfolio_diagnostics
 
     payload = torch.load(payload_path, map_location="cpu", weights_only=False)
     if getattr(torch.version, "hip", None) or not torch.cuda.is_available():
@@ -1630,23 +1977,83 @@ def _profile_worker(payload_path):
     kwargs = dict(payload["run_kwargs"], timing=False, return_time=False, return_meta=False)
     if out is not None:
         kwargs["out"] = out
+    compiled, seen_kernels, stages, counters = [], set(), set(), []
+
+    def compiled_hook(kernel, label):
+        key = (id(kernel), str(label))
+        if key not in seen_kernels:
+            seen_kernels.add(key)
+            compiled.append(_compiled_kernel_artifacts(kernel, label, payload["artifacts_dir"]))
+
+    def counter_hook(tensor, label):
+        # Keep ownership alive. Do not read device values or synchronize here.
+        counters.append((str(label), tensor))
+
+    @contextmanager
+    def stage_hook(name):
+        stages.add(str(name))
+        with torch.cuda.nvtx.range("flagsparse.stage." + str(name)):
+            yield
+
     checked = dict(kwargs, return_time=True, return_meta=True)
-    _, _, metadata = run(prepared, rhs, **checked)  # compile and verify, outside capture
+    with _portfolio_diagnostics(compiled_hook=compiled_hook if payload.get("profile_artifacts") else None):
+        with torch.cuda.nvtx.range("flagsparse.compile_and_check"):
+            _, _, metadata = run(prepared, rhs, **checked)  # compile and verify, outside capture
     for name, expected in payload["expected_meta"].items():
         if name not in metadata or json.dumps(metadata[name], sort_keys=True, default=str) != json.dumps(expected, sort_keys=True, default=str):
             raise RuntimeError(f"profiler route mismatch for {name}: {metadata.get(name)!r} != {expected!r}")
-    for _ in range(payload["warmup"]):
-        result = run(prepared, rhs, **kwargs)
-        del result
+    if payload.get("profile_artifacts"):
+        # Resource artifacts above belong to the ordinary kernel. Counter-enabled
+        # code is a different diagnostic specialization, never the captured run.
+        with _portfolio_diagnostics(counter_hook=counter_hook):
+            with torch.cuda.nvtx.range("flagsparse.work_counter_diagnostic"):
+                counter_result = run(prepared, rhs, **kwargs)
+                del counter_result
+    for iteration in range(payload["warmup"]):
+        with torch.cuda.nvtx.range(f"flagsparse.warmup.{iteration}"):
+            result = run(prepared, rhs, **kwargs)
     torch.cuda.synchronize(device)
+    sync_mode = payload.get("profile_sync", "batched")
+    if sync_mode not in ("batched", "per_run"):
+        raise ValueError(f"invalid profiler synchronization mode: {sync_mode}")
+    has_artifacts = any(item["status"] == "available" for item in compiled)
+    diagnostics = dict(profile_sync=sync_mode, capture_iters=payload["iters"], formal_measurement_unchanged=True,
+                       stage_status="unavailable", stage_reason="runtime does not expose internal stage hooks",
+                       stage_interpretation="NVTX host submission intervals, not GPU kernel durations",
+                       output_lifetime="previous result retained until next run returns, matching formal event sampling",
+                       compiled_artifacts=compiled,
+                       work_counter_status="pending" if counters else "unavailable",
+                       work_counter_reason="" if counters else "runtime has no opt-in work-counter hook or --profile-artifacts is disabled",
+                       artifact_status=("collected" if has_artifacts else "unavailable") if payload.get("profile_artifacts") else "disabled",
+                       artifact_reason="" if has_artifacts else "no exposed compiler resources/artifacts from runtime hooks; see per-kernel missing fields")
     torch.cuda.profiler.start()
     try:
-        for _ in range(payload["iters"]):
-            result = run(prepared, rhs, **kwargs)
-            del result
-        torch.cuda.synchronize(device)
+        with _portfolio_diagnostics(stage_hook=stage_hook):
+            for iteration in range(payload["iters"]):
+                with torch.cuda.nvtx.range(f"flagsparse.run.{iteration}"):
+                    result = run(prepared, rhs, **kwargs)
+                    if sync_mode == "per_run":
+                        torch.cuda.synchronize(device)
+            if sync_mode == "batched":
+                torch.cuda.synchronize(device)
     finally:
         torch.cuda.profiler.stop()
+        if stages:
+            diagnostics.update(stage_status="collected", stage_reason="", stages=sorted(stages))
+        if counters:
+            names = ("searches", "valid_warp_chunks", "nonempty_flushes", "emitted_runs", "atomic_components", "owner_reuses")
+            work = []
+            for label, tensor in counters:
+                values = tensor.detach().cpu()
+                if values.numel() % len(names):
+                    raise RuntimeError(f"unexpected {label} work-counter schema: {tuple(values.shape)}")
+                totals = values.reshape(-1, len(names)).sum(dim=0).tolist()
+                work.append(dict(label=label, tensor_shape=list(values.shape), counters=dict(zip(names, totals))))
+            diagnostics.update(work_counter_status="collected", work_counter_reason="", work_counters=work,
+                               work_counter_scope="diagnostic-specialization-not-performance; one separate full run",
+                               work_counter_interpretation="instrumented algorithm work, not hardware performance counters")
+        _write_benchmark_state(payload["diagnostics_path"], diagnostics)
+    del result
 
 
 if __name__ == "__main__":

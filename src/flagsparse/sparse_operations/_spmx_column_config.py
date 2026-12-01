@@ -20,13 +20,74 @@ DTYPES = _csr_policy.DTYPES
 # COO shares backend capability contracts; kernels remain in the COO modules.
 COO_MIXED_ALGORITHMS = ("coo_stream_prefetch_mixed", "coo_stream_panel_prefetch_mixed")
 COO_RUNCLASS_ALGORITHMS = ("coo_runclass_atomic", "coo_runclass_panel_atomic")
+COO_OWNER_ALGORITHMS = ("coo_owner_stream_atomic",)
 COO_ALGORITHMS = ("coo_segmented_atomic", "coo_rowrun_subgroup",
                   "coo_segmented_panel_atomic", "coo_rowrun_panel",
                   "coo_segmented_stream_atomic", "coo_segmented_stream_panel_atomic", *COO_MIXED_ALGORITHMS,
-                  *COO_RUNCLASS_ALGORITHMS)
+                  *COO_RUNCLASS_ALGORITHMS, *COO_OWNER_ALGORITHMS)
 COO_ARCH_PROFILES = {}
 COO_BACKEND_PROFILES = {name: {} for name in _csr_policy.BACKENDS}
 
+
+def _resolve_coo_owner_config(alg, dtype, caps, overrides):
+    """Raw owner-stream policy; no tensor imports or device initialization."""
+    if dtype not in DTYPES:
+        raise TypeError(f"{alg} does not support {dtype}")
+    if (caps.backend != "cuda" or caps.subgroup_width != 32 or
+            not caps.max_threads_per_block or not caps.legal_num_warps):
+        raise _csr_policy.BackendCapabilityUnavailable(
+            "COO owner-stream requires known CUDA warp/launch capabilities")
+    required = ["int64", "reduction", "scan",
+                "fp64_atomic" if dtype in ("float64", "complex128") else "fp32_atomic"]
+    if dtype in ("float64", "complex128"):
+        required.append("fp64")
+    for feature in required:
+        if getattr(caps, feature) is not True:
+            raise _csr_policy.BackendCapabilityUnavailable(
+                f"COO owner-stream {feature} capability unavailable or unknown")
+    cfg = dict(nnz_per_warp=256, num_warps=4, num_stages=1, flush_mode="change")
+    legal = tuple(w for w in (2, 4, 8) if w in caps.legal_num_warps
+                  and w * 32 <= caps.max_threads_per_block)
+    if not legal:
+        raise _csr_policy.BackendCapabilityUnavailable("no legal CUDA owner-stream launch")
+    if cfg["num_warps"] not in legal:
+        cfg["num_warps"] = max((w for w in legal if w <= 4), default=min(legal))
+
+    def validate(candidate):
+        if set(candidate) != set(cfg):
+            raise ValueError("unsupported COO owner-stream configuration fields")
+        for key in ("nnz_per_warp", "num_warps", "num_stages"):
+            if type(candidate[key]) is not int:
+                raise ValueError(f"{key} must be an integer")
+        if candidate["nnz_per_warp"] not in (128, 256, 512):
+            raise ValueError("nnz_per_warp must be 128, 256 or 512")
+        if candidate["num_warps"] not in legal or candidate["num_stages"] != 1:
+            raise ValueError("illegal COO owner-stream launch")
+        if candidate["flush_mode"] not in ("change", "chunk"):
+            raise ValueError("flush_mode must be change or chunk")
+
+    source, rejected = "conservative", []
+    for origin, profile in (
+        ("backend", COO_BACKEND_PROFILES.get(caps.backend, {}).get(alg, {})),
+        ("architecture", COO_ARCH_PROFILES.get((caps.backend, caps.arch), {}).get(alg, {})),
+    ):
+        candidate = dict(cfg, **profile)
+        try:
+            validate(candidate)
+        except ValueError as exc:
+            rejected.append(f"{origin}: {exc}")
+        else:
+            cfg = candidate
+            if profile:
+                source = origin
+    if overrides is not None:
+        supplied = dict(cfg, **overrides)
+        validate(supplied)
+        cfg, source = supplied, "explicit" if overrides else source
+    return cfg, dict(backend=caps.backend, target=caps.target, arch=caps.arch,
+                     config_source=source, config=cfg, rejected_profiles=rejected,
+                     validation="unverified", implementation_version=1,
+                     implementation_path="tle_raw_cuda_owner_stream", timing_contract_version=2)
 
 
 def _validate_mixed_coo_config(cfg, caps, fields):
@@ -55,6 +116,10 @@ def resolve_coo_config(alg, dtype, caps, config=None, n=1):
         raise ValueError(f"unknown COO extension {alg!r}")
     if config is not None and not isinstance(config, dict):
         raise TypeError("config must be a dictionary")
+    if alg in COO_OWNER_ALGORITHMS:
+        if n != 1:
+            raise ValueError("COO owner-stream is a SpMV algorithm and requires one RHS column")
+        return _resolve_coo_owner_config(alg, dtype, caps, config)
     if alg in COO_RUNCLASS_ALGORITHMS and dtype not in DTYPES:
         raise TypeError(f"{alg} does not support {dtype}")
     if caps.backend not in _csr_policy.BACKENDS or not caps.legal_num_warps or not caps.subgroup_width or caps.int64 is not True:

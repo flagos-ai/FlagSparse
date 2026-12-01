@@ -366,7 +366,11 @@ def registry(modules: dict[str, SourceModule]) -> tuple[ApiSpec, ...]:
                 index_const="SUPPORTED_INDEX_DTYPES",
                 ops=(("non",) if algorithm in ("csr_row_scalar_strip", "csr_row_static_tile", "csr_row_scalar_bound", "csr_row_scalar_tail_reduce", "csr_longrow_queue_atomic", "csr_longrow_grid_atomic", "csr_short_rowqueue_vector", "csr_short_rowqueue_strided_vector", "csr_longrow_cooperative_reduce", "csr_three_tier_queue_reduce", "csr_three_tier_bounded_reduce", "csr_three_tier_ticket_reduce", "csr_three_tier_fused_static_reduce") else
                      ("trans", "conj") if algorithm == "csr_transpose_sharded_atomic" else spmv_ops),
-                notes=("CUDA/ROCm; pure Triton ABC-A aligned vector / classified event merge; six dtypes/four half combinations; hardware unverified"
+                notes=("CUDA only; FlagTree 0.7 explicit storage layout; six dtypes/four half combinations; hardware unverified"
+                       if algorithm == "csr_storage_layout_reduce" else
+                       "CUDA only; FlagTree 0.6/0.7 Raw CUDA and matching compiler required; independent warp/private or owner-cursor stream; six dtypes/four half combinations; hardware unverified"
+                       if algorithm in ("csr_warp_private_reduce", "csr_cursor_stream_atomic") else
+                       "CUDA/ROCm; pure Triton ABC-A aligned vector / classified event merge; six dtypes/four half combinations; hardware unverified"
                        if algorithm in ("csr_aligned_vector_reduce", "csr_merge_classified_atomic") else
                        "CUDA only; ABC-B FlagTree 0.5 common alloc/local_ptr, also reviewed on 0.7; native CSR synchronous shared products; hardware unverified"
                        if algorithm in ("csr_rowwindow_smem_reduce", "csr_flat_smem_atomic") else
@@ -572,6 +576,10 @@ def registry(modules: dict[str, SourceModule]) -> tuple[ApiSpec, ...]:
                 ("spmm", "spmm_coo", "coo_runclass_panel_atomic", "FP32/complex64 use FP64 components"),
             )
         ),
+        ApiSpec("spmv", "flagsparse_spmv_coo", "spmv_coo", "COO", "coo_owner_stream_atomic",
+                values=("float16", "bfloat16", "float32", "float64", "complex64", "complex128"),
+                indices=("int32", "int64"), ops=("non", "trans", "conj"),
+                notes="CUDA only; FlagTree 0.6/0.7 Raw CUDA and matching compiler required; native component precision, half FP32 compute; no sorting; hardware unverified"),
         ApiSpec(
             "spgemm",
             "flagsparse_spgemm_csr",

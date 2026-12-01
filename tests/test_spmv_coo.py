@@ -296,7 +296,7 @@ def _spd(num, den):
 COO_SEG_BLOCK_INNER = 128
 
 
-def _cuda_event_benchmark(op, warmup, iters):
+def _cuda_event_benchmark(op, warmup, iters, sample_sink=None):
     out = None
     count = max(1, int(iters))
     for _ in range(max(0, int(warmup))):
@@ -311,6 +311,8 @@ def _cuda_event_benchmark(op, warmup, iters):
         e1.record()
         ACCEL.synchronize()
         samples.append(e0.elapsed_time(e1))
+    if sample_sink is not None:
+        sample_sink.extend(samples)
     return out, filtered_avg_ms(samples)
 
 
@@ -1147,6 +1149,10 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
     import hashlib
     import json
     import traceback
+    from benchmark_utils import (CSR_LOCALITY_FIELDS, coo_run_structure,
+                                 profile_benchmark_case, write_sparse_locality_diagnostics)
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    from tests.utils import benchmark_sample_summary, sparse_reference_metrics, sparse_work_metrics
 
     config = json.loads(args.config) if args.config else None
     if config is not None and (not isinstance(config, dict) or args.alg in ("all", "compare", "auto") or "," in args.alg):
@@ -1163,11 +1169,40 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
     fields = ["matrix", "value_dtype", "index_dtype", "op", "alg", "ms", "gpu_ms",
               "process_cpu_ms", "process_gpu_ms", "compute_ms", "cusparse_ms",
               "speedup_vs_vendor", "status", "err", "reason", "metadata"]
+    fields += ["dtype", "a_dtype", "rhs_dtype", "output_dtype", "compute_dtype", "alg_resolved", "backend",
+               "m", "n", "nnz", "dense_cols", "layout", "vendor_ms", "vendor_status", "vendor_reason",
+               "output_reused", "output_allocation_policy", "event_time_boundary", "sampling_policy"]
+    metrics_enabled = bool(args.perf_metrics)
+    reference_options = dict(reference_gbs=args.reference_bandwidth_gbs,
+                             bandwidth_source=args.reference_bandwidth_source,
+                             peak_gflops=args.reference_peak_gflops, peak_source=args.reference_peak_source)
+    sparse_reference_metrics({}, **reference_options)
+    if metrics_enabled:
+        fields += ["metrics_model", "metrics_time_basis", "useful_flops", "sparse_input_bytes", "rhs_gather_bytes",
+                   "output_write_bytes", "logical_bytes", "arithmetic_intensity", "useful_gflops", "logical_gbs",
+                   "gnnz_s", "gpu_useful_gflops", "gpu_logical_gbs", "metrics_reason", "sample_count", "sample_kept",
+                   "sample_min_ms", "sample_median_ms", "sample_max_ms", "sample_cv", "prepared_run_ms",
+                   "prepared_run_time_basis", "prepared_useful_gflops", "prepared_logical_gbs", "cpu_gpu_overlap_risk",
+                   "reference_bandwidth_gbs", "reference_bandwidth_source", "reference_peak_gflops", "reference_peak_source",
+                   "logical_bw_ratio", "gpu_logical_bw_ratio", "logical_roofline_gflops", "gpu_logical_roofline_ratio",
+                   "coo_structure", "input_seed"]
+    if args.locality_diagnostics:
+        fields += CSR_LOCALITY_FIELDS
+    structure_cache = {}
     print("Explicit native COO scan; full-run GPU event samples; diagnostics do not replace samples. Row-run sorting is included; static input validation is setup.")
-    print(f"{'Matrix':28} {'dtype':10} {'idx':6} {'op':5} {'Algorithm':34} {'ms':>10} {'CPU':>9} {'ProcGPU':>9} {'Compute':>9} {'Vendor':>9} {'V/Alg':>8} Status")
+    print(f"{'Matrix':28} {'dtype':10} {'idx':6} {'op':5} {'Algorithm':34} {'ms':>10} {'CPU':>9} {'ProcGPU':>9} {'Compute':>9} {'Vendor':>9} {'V/Alg':>8}"
+          + (" Wall GPU-GF/s GPU-LGB/s" if metrics_enabled else "") + " Status")
+    if metrics_enabled:
+        print("Wall=synchronized prepared run; GPU rates use full-run event time; logical bytes are not measured DRAM traffic.")
     with output.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
+
+        def emit(row):
+            writer.writerow({key: json.dumps(value, default=str) if isinstance(value, (dict, list, tuple)) else value
+                             for key, value in row.items()})
+            handle.flush()
+
         for dtype in value_dtypes:
             for path in paths:
                 seed = int.from_bytes(hashlib.sha256(f"{path}:{dtype}".encode()).digest()[:4], "little")
@@ -1188,20 +1223,30 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
                         reference = _correctness_reference(data, ii, jj, x, shape, dtype, op=op)
                         atol, rtol = _tol_for_dtype(dtype)
                         vendor_ms, vendor_reason = None, "disabled"
+                        vendor_status = "SKIP"
                         if not args.no_cusparse:
                             try:
                                 ref = fs_common._benchmark_spmv_coo_sparse_ref(data, ii, jj, x, shape, warmup=args.warmup, iters=args.iters, op=op)
                                 vendor_ms, vendor_reason = ref.get("ms"), ref.get("reason", "")
+                                vendor_status = "MEASURED" if vendor_ms is not None else "SKIP"
                             except Exception as exc:
                                 vendor_reason = str(exc)
+                                vendor_status = "ERROR"
                                 traceback.print_exc()
-                        names = (fs.list_spmv_coo_algorithms(op=op, dtype=dtype)
+                        names = (fs.list_spmv_coo_algorithms(op=op, dtype=dtype, backend=fs_common._backend_name())
                                  if args.alg in ("all", "compare") else args.alg.split(","))
                         print(f"Algorithms {dtype}/{index_dtype}/{op}: {', '.join(names)}")
                         for alg in names:
                             row = dict(matrix=os.path.basename(path) if path else "synthetic", value_dtype=_dtype_name(dtype),
                                        index_dtype=_dtype_name(index_dtype), op=op, alg=alg,
-                                       cusparse_ms=vendor_ms, reason=vendor_reason, process_cpu_ms=0.0)
+                                       dtype=_dtype_name(dtype), a_dtype=_dtype_name(dtype), rhs_dtype=_dtype_name(dtype),
+                                       output_dtype=_dtype_name(dtype), m=shape[0], n=shape[1], nnz=data.numel(),
+                                       dense_cols=1, layout="row", backend=fs_common._backend_name(),
+                                       cusparse_ms=vendor_ms, vendor_ms=vendor_ms, vendor_status=vendor_status,
+                                       vendor_reason=vendor_reason, reason="", process_cpu_ms=0.0,
+                                       sampling_policy="median_pm10pct_then_mean")
+                            prepared = None
+                            samples = []
                             try:
                                 if dtype != torch.float16 and alg in ("auto", "coo_rowrun", "coo_atomic"):
                                     fn = _time_flagsparse_coo_atomic if alg == "coo_atomic" else _time_flagsparse_coo_row_run
@@ -1209,31 +1254,70 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
                                     y, gpu_ms = meta["out"], meta["gpu_ms"]
                                 else:
                                     prepared = fs.prepare_spmv_coo(data, ii, jj, shape, op=op, alg=alg, config=config)
-                                    y, gpu_ms = _cuda_event_benchmark(lambda: fs.flagsparse_spmv_coo_run(prepared, x), args.warmup, args.iters)
+                                    y, gpu_ms = _cuda_event_benchmark(lambda: fs.flagsparse_spmv_coo_run(prepared, x), args.warmup, args.iters,
+                                                                     sample_sink=samples if metrics_enabled else None)
                                     _, meta = fs.flagsparse_spmv_coo_run(prepared, x, return_meta=True, timing=args.timing)
+                                    row.update(output_reused=False, output_allocation_policy="allocated_inside_each_run",
+                                               event_time_boundary="outer_event_public_prepared_run")
                                 err = _allclose_error_ratio(y, reference, atol, rtol)
                                 row.update(ms=gpu_ms, gpu_ms=gpu_ms, err=err,
                                     status="PASS" if math.isfinite(err) and err <= 1 else "FAIL",
                                     speedup_vs_vendor=vendor_ms / gpu_ms if vendor_ms is not None and gpu_ms > 0 else None,
                                     process_gpu_ms=meta.get("process_gpu_ms"), compute_ms=meta.get("compute_ms"),
                                     metadata=json.dumps({k: v for k, v in meta.items() if k != "out"}, default=str))
-                            except NotImplementedError as exc:
+                                row.update(alg_resolved=meta.get("alg_resolved", alg), compute_dtype=meta.get("compute_dtype"))
+                                if row["status"] == "FAIL":
+                                    row["reason"] = "correctness check failed"
+                                if metrics_enabled:
+                                    row.update(benchmark_sample_summary(samples), input_seed=seed, cpu_gpu_overlap_risk=False)
+                                    if not dtype.is_complex:
+                                        row.update(sparse_work_metrics(operator="spmv_coo", shape=tuple(shape), nnz=data.numel(), dense_cols=1,
+                                            a_dtype=dtype, rhs_dtype=x.dtype, output_dtype=y.dtype, index_dtype=index_dtype,
+                                            indptr_dtype=index_dtype, op=op, ms=gpu_ms, gpu_ms=gpu_ms))
+                                    else:
+                                        row.update(metrics_reason="logical-access model v1 excludes complex FLOP accounting")
+                                    if prepared is not None:
+                                        wall_samples = []
+                                        for _ in range(max(1, args.iters)):
+                                            ACCEL.synchronize()
+                                            started = time.perf_counter()
+                                            wall_result = fs.flagsparse_spmv_coo_run(prepared, x)
+                                            ACCEL.synchronize()
+                                            wall_samples.append((time.perf_counter() - started) * 1000.0)
+                                            del wall_result
+                                        wall_ms = filtered_avg_ms(wall_samples)
+                                        row.update(prepared_run_ms=wall_ms,
+                                                   prepared_run_time_basis="synchronized_wall_run_without_internal_timing",
+                                                   prepared_useful_gflops=row.get("useful_flops", 0) / (wall_ms * 1e6) if wall_ms > 0 and not dtype.is_complex else None,
+                                                   prepared_logical_gbs=row.get("logical_bytes", 0) / (wall_ms * 1e6) if wall_ms > 0 and not dtype.is_complex else None)
+                                    else:
+                                        row["prepared_run_time_basis"] = "unavailable_legacy_direct_binding"
+                                    row.update(sparse_reference_metrics(row, **reference_options))
+                                    key = (path, op, "coo_runs")
+                                    if key not in structure_cache:
+                                        structure_cache[key] = coo_run_structure((ii if op == "non" else jj).detach().cpu().numpy())
+                                    row["coo_structure"] = structure_cache[key]
+                                if args.locality_diagnostics:
+                                    row.update(write_sparse_locality_diagnostics("spmv_coo", output, row, (data, ii, jj), x, shape, op,
+                                                                                meta.get("config", config), structure_cache))
+                            except BackendCapabilityUnavailable as exc:
                                 row.update(status="SKIP", reason=str(exc))
                             except Exception as exc:
                                 row.update(status="ERROR", reason=str(exc))
                                 traceback.print_exc()
-                                writer.writerow(row)
-                                handle.flush()
+                                emit(row)
                                 if getattr(args, "fail_fast", False):
                                     raise
                                 continue
-                            writer.writerow(row)
-                            handle.flush()
+                            emit(row)
                             fmt_ms = lambda value: "N/A" if value is None else f"{value:.4f}"
                             print(f"{row['matrix'][:28]:28} {row['value_dtype']:10} {row['index_dtype']:6} {op:5} {alg:34} "
                                   f"{fmt_ms(row.get('ms')):>10} {fmt_ms(row.get('process_cpu_ms')):>9} "
                                   f"{fmt_ms(row.get('process_gpu_ms')):>9} {fmt_ms(row.get('compute_ms')):>9} "
-                                  f"{fmt_ms(vendor_ms):>9} {fmt_ms(row.get('speedup_vs_vendor')):>8} {row['status']}")
+                                  f"{fmt_ms(vendor_ms):>9} {fmt_ms(row.get('speedup_vs_vendor')):>8}"
+                                  + (f" {fmt_ms(row.get('prepared_run_ms'))} {fmt_ms(row.get('gpu_useful_gflops'))} {fmt_ms(row.get('gpu_logical_gbs'))}" if metrics_enabled else "")
+                                  + f" {row['status']}")
+                            profile_benchmark_case("spmv_coo", args, row, (data, ii, jj), x, shape, config)
 
 
 def main():

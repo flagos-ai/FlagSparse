@@ -15,8 +15,15 @@
 """CPU-only smoke tests for CI packaging and public exports."""
 
 import re
+from importlib.resources import files
 
 import flagsparse
+
+
+def test_tle_raw_cuda_source_is_packaged():
+    source = files("flagsparse").joinpath("sparse_operations", "_spmv_tle_cuda.cu")
+    assert source.is_file()
+    assert 'extern "C" __device__ void flagsparse_w1_spmv' in source.read_text(encoding="utf-8")
 
 
 def test_package_version_is_exposed():

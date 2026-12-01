@@ -100,6 +100,8 @@ ops:
       Explicit csr_longrow_cooperative_reduce: six dtypes and four half/bfloat16 combinations, non only; vector ordinary rows, GPU row-id queue, fixed P-way whole-row cooperation and exclusive partial reduction, no floating atomic; L=1024/P=8 starting profile with bounded workspace; hardware unverified.
       Explicit csr_row_scalar_strip and csr_row_static_tile: six floating/complex dtypes, non only; independent short-row candidates, no runtime plan; half/bfloat16 support same-type or FP32 output; hardware unverified.
       Explicit csr_transpose_sharded_atomic: six floating/complex dtypes, trans/conj only; native CSR output shards with compute-precision atomics; hardware unverified.
+      Explicit csr_storage_layout_reduce: CUDA, FlagTree 0.7 layout API; adjacent storage elements per lane, six dtypes/four half combinations, all ops; hardware unverified.
+      Explicit csr_warp_private_reduce / csr_cursor_stream_atomic: CUDA, FlagTree 0.6/0.7 Raw CUDA API and its compiler required; independent warp rows / warp-local owner reuse and compute-precision atomics; six dtypes/four half combinations, all ops; hardware unverified.
     for:
       - flagsparse_spmv_csr
       - flagsparse_spmv_csr_run
@@ -122,6 +124,7 @@ ops:
       Computes sparse matrix-vector multiplication for a COO matrix.
       Explicit coo_stream_prefetch_mixed: FP16/BF16 inputs, FP32 compute, same-type/FP32 output; hardware unverified.
       Explicit coo_runclass_atomic: per-NNZ-tile single-owner/no-adjacent/segmented selection; six numeric types, non/trans/conj; hardware unverified.
+      Explicit coo_owner_stream_atomic: CUDA, FlagTree 0.6/0.7 Raw CUDA API and its compiler required; per-lane owner persistence, warp-wide flush on owner/valid changes, no sorting; six dtypes/four half combinations, non/trans/conj; hardware unverified.
     for:
       - flagsparse_spmv_coo
       - prepare_spmv_coo

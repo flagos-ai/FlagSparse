@@ -336,7 +336,12 @@ def _native_case(lengths, dtype, col_dtype, ptr_dtype, n=4099):
 
 
 def _new_prepared(data, col, ptr, shape, alg, **kwargs):
-    return spmv_mod.prepare_spmv_csr(data, col, ptr, shape, alg=alg, **kwargs)
+    try:
+        return spmv_mod.prepare_spmv_csr(data, col, ptr, shape, alg=alg, **kwargs)
+    except spmv_mod._csr_config.BackendCapabilityUnavailable as exc:
+        # Missing hardware/compiler capabilities are distinct from compilation
+        # and runtime faults, which must propagate as failures.
+        pytest.skip(str(exc))
 
 
 def _record_short_row_numerics(data, col, ptr, x, actual, expected, rtol, atol, record_property):
@@ -549,7 +554,7 @@ def test_spmv_csr_new_fallback_preserves_selection(alg, dtype, op, monkeypatch):
     data, col, ptr, x, shape = _native_case([0, 3, 65], dtype, torch.int64, torch.int64)
     if op != "non":
         x = _make_x(shape[0], dtype, data.device)
-    config = (None if alg in spmv_mod._csr_config.ABC_ALGORITHMS else {"window_rows": 32} if alg == "csr_window_grouped_reduce"
+    config = (None if alg in spmv_mod._csr_config.ABC_ALGORITHMS + spmv_mod._csr_config.PORTFOLIO_ALGORITHMS else {"window_rows": 32} if alg == "csr_window_grouped_reduce"
               else {"strips_per_program": 32} if alg == "csr_merge_event_atomic"
               else {"window_rows": 128} if alg == "csr_row_refill_reduce"
               else {"block_nnz": 64} if alg == "csr_rowgroup_stream_reduce"
@@ -562,8 +567,8 @@ def test_spmv_csr_new_fallback_preserves_selection(alg, dtype, op, monkeypatch):
               else {"block_nnz": 16} if alg == "csr_row_static_tile"
               else {"row_vector": {"block_nnz": 64}})
     prepared = _new_prepared(data, col, ptr, shape, alg, config=config, op=op)
-    if alg in spmv_mod._csr_config.LONGROW_ALGORITHMS + spmv_mod._csr_config.ROWQUEUE_ALGORITHMS + spmv_mod._csr_config.COOPERATIVE_ALGORITHMS + spmv_mod._csr_config.THREE_TIER_ALGORITHMS + ("csr_nnz_local_reduce_atomic",) + spmv_mod._csr_config.EXPERIMENT_ALGORITHMS + spmv_mod._csr_config.ABC_ALGORITHMS:
-        name = "run_abc" if alg in spmv_mod._csr_config.ABC_ALGORITHMS else {"csr_window_grouped_reduce": "run_window_or_merge", "csr_merge_event_atomic": "run_window_or_merge",
+    if alg in spmv_mod._csr_config.LONGROW_ALGORITHMS + spmv_mod._csr_config.ROWQUEUE_ALGORITHMS + spmv_mod._csr_config.COOPERATIVE_ALGORITHMS + spmv_mod._csr_config.THREE_TIER_ALGORITHMS + ("csr_nnz_local_reduce_atomic",) + spmv_mod._csr_config.EXPERIMENT_ALGORITHMS + spmv_mod._csr_config.ABC_ALGORITHMS + spmv_mod._csr_config.PORTFOLIO_ALGORITHMS:
+        name = "run_portfolio" if alg in spmv_mod._csr_config.PORTFOLIO_ALGORITHMS else "run_abc" if alg in spmv_mod._csr_config.ABC_ALGORITHMS else {"csr_window_grouped_reduce": "run_window_or_merge", "csr_merge_event_atomic": "run_window_or_merge",
                 "csr_longrow_queue_atomic": "run_longrow_queue", "csr_longrow_grid_atomic": "run_longrow_grid",
                 "csr_nnz_local_reduce_atomic": "run_nnz_local_reduce", "csr_short_rowqueue_vector": "run_short_rowqueue",
                 "csr_short_rowqueue_strided_vector": "run_short_rowqueue_strided",
@@ -2970,3 +2975,191 @@ def test_spmv_csr_abc_b_shared_exchange(dtype):
     exchange[(1,)](result, dtype == torch.float64, num_warps=4, num_stages=1)
     expected = torch.cat([((torch.arange(256) * 17 + 53) % 256) + k * 1024 for k in range(3)]).to(dtype)
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+_PORTFOLIO_CSR_ALGORITHMS = (
+    "csr_storage_layout_reduce", "csr_warp_private_reduce", "csr_cursor_stream_atomic",
+)
+_PORTFOLIO_CSR_TYPES = [
+    pytest.param(torch.float16, torch.float16, id="mixed-f16-f16"),
+    pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
+    pytest.param(torch.bfloat16, torch.bfloat16, id="mixed-bf16-bf16"),
+    pytest.param(torch.bfloat16, torch.float32, id="mixed-bf16-f32"),
+    pytest.param(torch.float32, torch.float32, id="regular-f32"),
+    pytest.param(torch.float64, torch.float64, id="regular-f64"),
+    pytest.param(torch.complex64, torch.complex64, id="regular-c64"),
+    pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
+]
+
+
+def _portfolio_csr_prepare(a, col, ptr, shape, alg, **kwargs):
+    policy = spmv_mod._csr_config
+    reason = policy.portfolio_tle_reason(alg)
+    if reason:
+        pytest.skip(reason)
+    if spmv_mod._backend_name() not in policy.algorithm_spec(alg)["backends"]:
+        pytest.skip("native CUDA portfolio profile unavailable")
+    return _new_prepared(a, col, ptr, shape, alg, **kwargs)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", _PORTFOLIO_CSR_ALGORITHMS)
+@pytest.mark.parametrize("dtype,output_dtype", _PORTFOLIO_CSR_TYPES)
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_csr_portfolio_native(alg, dtype, output_dtype, op, monkeypatch, record_property):
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+    from tests.pytest.param_shapes import QUICK_MODE
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("independent portfolio route entered an old kernel/plan")
+
+    for name in ("run_abc", "build_plan", "run_nnz_local_reduce", "run_window_or_merge"):
+        monkeypatch.setattr(kernels, name, forbidden)
+    pairs = [(torch.int64, torch.int32)] if QUICK_MODE else list(itertools.product(
+        (torch.int32, torch.int64), repeat=2))
+    lengths = [0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1025, 0]
+    if not QUICK_MODE:
+        lengths += [0] * 257 + [8193, 1, 0, 2]
+    for col_dtype, ptr_dtype in pairs:
+        a, col, ptr, _, shape = _native_case(lengths, dtype, col_dtype, ptr_dtype, n=19)
+        # Dyadic values isolate indexing/collective defects from oracle rounding.
+        ar = (torch.arange(a.numel(), device=a.device) % 7 - 3).float() / 16
+        a.copy_((torch.complex(ar, ar.flip(0) / 2) if dtype.is_complex else ar).to(dtype))
+        inner, outer = (shape[1], shape[0]) if op == "non" else (shape[0], shape[1])
+        storage = torch.empty(inner * 3, dtype=dtype, device=a.device)
+        x = storage[::3]
+        xr = (torch.arange(inner, device=a.device) % 5 - 2).float() / 8
+        x.copy_((torch.complex(xr, xr.flip(0) / 2 + .25) if dtype.is_complex else xr).to(dtype))
+        originals = [t.clone() for t in (a, col, ptr, x)]
+        backing = torch.full((outer * 3,), float("nan"), dtype=output_dtype, device=a.device)
+        out = backing[::3]
+        prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, op=op)
+        rtol, atol = close_tolerances(output_dtype)
+        reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
+        expected = golden_csr(a.to(reference_dtype), col, ptr, x.to(reference_dtype), shape, op).to(output_dtype)
+        for timing in (False, True):
+            out.fill_(float("nan"))
+            actual, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, timing=timing, return_meta=True)
+            torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+            assert actual is out and meta["alg_resolved"] == alg
+            assert meta["ms"] == meta["gpu_ms"] + meta["process_cpu_ms"]
+            assert meta["process_cpu_ms"] == 0 and meta["descriptor_peak_bytes"] == 0
+            assert meta["y_stride"] == (3,)
+            assert meta["plan_strategy"] == "no_runtime_plan"
+            assert meta["transpose_strategy"] == ("none" if op == "non" else "per_run_csr_rebuild")
+        high = spmv_mod.flagsparse_spmv_csr(a, col, ptr, x, shape, alg=alg, op=op, out_dtype=output_dtype)
+        torch.testing.assert_close(high, out, rtol=rtol, atol=atol)
+        with pytest.raises(ValueError, match="op"):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, op="trans" if op == "non" else "non")
+        with pytest.raises(ValueError):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, alg="row_vector")
+        with pytest.raises(ValueError, match="overlap"):
+            spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=a[:outer])
+        assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
+        for value, before in zip((a, col, ptr, x), originals):
+            torch.testing.assert_close(value, before, rtol=0, atol=0)
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           compute_dtype=spmv_mod._csr_config.compute_dtype(alg, dtype),
+                           output_dtype=str(output_dtype), opA=op, opB="non").items():
+        record_property(key, value)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", _PORTFOLIO_CSR_ALGORITHMS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["mixed-f16", "mixed-bf16"])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_csr_portfolio_wide_fallback(alg, dtype, op, monkeypatch, record_property):
+    from copy import copy
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+
+    a, col, ptr, _, shape = _native_case([2], dtype, torch.int64, torch.int64, n=1)
+    col.zero_()
+    a.copy_(torch.tensor([1, 2 ** (-12 if dtype == torch.float16 else -8)], dtype=dtype, device=a.device))
+    x = torch.ones(1, dtype=dtype, device=a.device)
+    out = torch.full((3,), float("nan"), dtype=torch.float32, device=a.device)[::3]
+    prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, op=op)
+    original = kernels.run_portfolio
+
+    def require_i32(route, vector, output, timing, phase):
+        assert route.alg == alg and route.config == prepared.config
+        assert route.raw_function is prepared.raw_function
+        assert route.thread_layout is prepared.thread_layout
+        assert route.compiler_environment == prepared.compiler_environment
+        assert output is out
+        if route.kernel_indices.dtype == torch.int64:
+            raise RuntimeError("unsupported int64 kernel indices")
+        return original(route, vector, output, timing, phase)
+
+    monkeypatch.setattr(kernels, "run_portfolio", require_i32)
+    result, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, return_meta=True)
+    expected = a.float().sum().reshape(1)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert result is out and meta["index_fallback_applied"]
+    assert not torch.equal(result, expected.to(dtype).float())
+    prepared.index_fallback_policy = "strict"
+    with pytest.raises(RuntimeError, match="unsupported int64"):
+        spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
+    old = spmv_mod._configure_spmv_route(copy(prepared), "row_vector")
+    assert old.raw_function is None and old.thread_layout is None and old.compiler_environment == {}
+    assert prepared.alg == alg
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype), compute_dtype="float32",
+                           output_dtype="torch.float32", opA=op, opB="non").items():
+        record_property(key, value)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg,config", [
+    ("csr_storage_layout_reduce", {"layout_mode": "compiler", "elements_per_lane": 1}),
+    ("csr_storage_layout_reduce", {"layout_mode": "explicit", "elements_per_lane": 4}),
+    ("csr_warp_private_reduce", {"num_warps": 2, "grid_blocks": 64}),
+    ("csr_warp_private_reduce", {"num_warps": 8, "grid_blocks": 256}),
+    ("csr_cursor_stream_atomic", {"nnz_per_warp": 128, "owner_reuse": False}),
+    ("csr_cursor_stream_atomic", {"nnz_per_warp": 512, "flush_mode": "chunk"}),
+])
+@pytest.mark.parametrize("dtype,output_dtype", [
+    pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
+    pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
+])
+def test_spmv_csr_portfolio_config_and_empty(alg, config, dtype, output_dtype, record_property):
+    for lengths, n in (([], 7), ([0] * 9, 0), ([0] * 9, 7), ([0, 1, 33, 512, 0, 513], 7)):
+        a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32, torch.int64, n=n)
+        # Integer-valued products are exact even when half-output cancellation occurs.
+        a.fill_(1)
+        x.fill_(1)
+        prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, config=config)
+        result, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out_dtype=output_dtype, return_meta=True)
+        expected = torch.tensor(lengths, dtype=output_dtype, device=result.device)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert all(prepared.config[key] == value for key, value in config.items())
+        assert meta["alg_resolved"] == alg
+    record_property("algorithm", alg)
+    record_property("config", config)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("dtype,output_dtype", [
+    pytest.param(torch.bfloat16, torch.float32, id="mixed-bf16-f32"),
+    pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
+])
+@pytest.mark.parametrize("flush_mode,expected_flushes", [("change", 1), ("chunk", 8)])
+def test_spmv_csr_portfolio_diagnostic_counter_isolation(dtype, output_dtype, flush_mode, expected_flushes):
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+    a, col, ptr, x, shape = _native_case([256], dtype, torch.int32, torch.int32, n=1)
+    a.fill_(1)
+    x.fill_(1)
+    plan = _portfolio_csr_prepare(a, col, ptr, shape, "csr_cursor_stream_atomic",
+                                  config={"nnz_per_warp": 256, "flush_mode": flush_mode})
+    collected = []
+    with kernels._portfolio_diagnostics(counter_hook=lambda tensor, label: collected.append((tensor, label))):
+        diagnostic = spmv_mod.flagsparse_spmv_csr_run(plan, x, out_dtype=output_dtype)
+    plain = spmv_mod.flagsparse_spmv_csr_run(plan, x, out_dtype=output_dtype)
+    torch.testing.assert_close(plain, diagnostic, rtol=0, atol=0)
+    assert len(collected) == 1 and collected[0][1] == "csr_stream"
+    components = 2 if dtype.is_complex else 1
+    assert collected[0][0].cpu().tolist() == [32, 8, expected_flushes, expected_flushes,
+                                             expected_flushes * components, 224]
+    assert kernels._portfolio_counter_hook is None
+    with pytest.raises(RuntimeError, match="diagnostic sentinel"):
+        with kernels._portfolio_diagnostics(counter_hook=lambda *args: None):
+            raise RuntimeError("diagnostic sentinel")
+    assert kernels._portfolio_counter_hook is None

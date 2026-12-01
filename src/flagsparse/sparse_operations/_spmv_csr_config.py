@@ -25,6 +25,9 @@ ABC_ALGORITHMS = ABC_A_ALGORITHMS + ABC_B_ALGORITHMS + ABC_C_ALGORITHMS
 TLE_ALGORITHMS = ABC_B_ALGORITHMS + ABC_C_ALGORITHMS
 ABC_ATOMIC_ALGORITHMS = ("csr_merge_classified_atomic", "csr_flat_smem_atomic", "csr_merge_smem_atomic")
 NEW_ALGORITHMS += ABC_ALGORITHMS
+PORTFOLIO_ALGORITHMS = ("csr_storage_layout_reduce", "csr_warp_private_reduce", "csr_cursor_stream_atomic")
+PORTFOLIO_RAW_ALGORITHMS = ("csr_warp_private_reduce", "csr_cursor_stream_atomic", "coo_owner_stream_atomic")
+NEW_ALGORITHMS += PORTFOLIO_ALGORITHMS
 LEGACY_ALGORITHMS = ("legacy_rowpar", "legacy_segbin", "legacy_bucket_vector")
 ALGORITHMS = LEGACY_ALGORITHMS + NEW_ALGORITHMS
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -33,6 +36,71 @@ VALUE_DTYPES = ("float16", "bfloat16", "float32", "float64", "complex64", "compl
 
 class BackendCapabilityUnavailable(NotImplementedError):
     """Known missing/unknown device capability, distinct from an implementation fault."""
+
+
+def portfolio_tle_reason(alg, *, version=None):
+    """CPU-only distribution gate shared by the native CSR/COO portfolio."""
+    if alg not in PORTFOLIO_ALGORITHMS + PORTFOLIO_RAW_ALGORITHMS:
+        return None
+    if version is None:
+        from importlib.metadata import PackageNotFoundError, version as installed_version
+        try:
+            version = installed_version("flagtree")
+        except PackageNotFoundError:
+            return "FlagTree is not installed; this algorithm requires TLE"
+    family = ".".join(str(version).split(".")[:2])
+    allowed = ("0.7",) if alg == "csr_storage_layout_reduce" else ("0.6", "0.7")
+    if family not in allowed:
+        return f"{alg} requires FlagTree family {allowed}; installed {version}"
+    return None
+
+
+def portfolio_config_candidates(alg):
+    if alg == "csr_storage_layout_reduce":
+        return dict(rows_per_group=(4, 8, 16), lanes_per_row=(4, 8, 16, 32),
+                    elements_per_lane=(1, 2, 4), layout_mode=("compiler", "explicit"))
+    if alg == "csr_warp_private_reduce":
+        return dict(num_warps=(2, 4, 8), grid_blocks=(64, 128, 256), elements_per_lane=(1,))
+    return dict(nnz_per_warp=(128, 256, 512), num_warps=(2, 4, 8),
+                owner_reuse=(False, True), flush_mode=("change", "chunk"))
+
+
+def resolve_portfolio_config(alg, caps, config=None):
+    if (caps.backend != "cuda" or caps.subgroup_width != 32
+            or not caps.int64 or not caps.reduction or caps.max_threads_per_block <= 0):
+        raise BackendCapabilityUnavailable(f"{alg}: requires native CUDA warp32 and known reduction/index capabilities")
+    if alg == "csr_storage_layout_reduce":
+        cfg = dict(rows_per_group=8, lanes_per_row=8, elements_per_lane=2,
+                   layout_mode="explicit", num_warps=2, num_stages=1)
+    elif alg == "csr_warp_private_reduce":
+        cfg = dict(num_warps=4, grid_blocks=128, elements_per_lane=1, num_stages=1)
+    else:
+        cfg = dict(nnz_per_warp=256, num_warps=4, num_stages=1,
+                   owner_reuse=True, flush_mode="change", workspace_limit_bytes=268435456)
+    legal_warps = [w for w in (2, 4, 8) if w * 32 <= caps.max_threads_per_block]
+    if not legal_warps:
+        raise BackendCapabilityUnavailable(f"{alg}: no legal launch")
+    cfg["num_warps"] = max((w for w in legal_warps if w <= cfg["num_warps"]), default=min(legal_warps))
+    supplied = {} if config is None else config
+    if not isinstance(supplied, dict):
+        raise TypeError("portfolio config must be a dictionary")
+    if set(supplied) - set(cfg):
+        raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
+    cfg.update(supplied)
+    for key, value in cfg.items():
+        if key == "owner_reuse":
+            if type(value) is not bool:
+                raise ValueError("owner_reuse must be boolean")
+        elif key not in ("layout_mode", "flush_mode") and type(value) is not int:
+            raise ValueError(f"{key} must be an integer")
+    for key, candidates in portfolio_config_candidates(alg).items():
+        if cfg[key] not in candidates:
+            raise ValueError(f"invalid {alg} {key}: {cfg[key]}")
+    if cfg["num_warps"] not in legal_warps or cfg["num_stages"] != 1:
+        raise ValueError("invalid portfolio launch")
+    if cfg.get("workspace_limit_bytes", 1) <= 0:
+        raise ValueError("workspace_limit_bytes must be positive")
+    return cfg, "explicit" if supplied else "portfolio-conservative-v1"
 
 
 def abc_tle_reason(alg, *, version=None):
@@ -176,6 +244,25 @@ def algorithm_spec(alg):
     if name == "auto":
         raise ValueError("auto is a selection policy, not a concrete algorithm")
     new = name in NEW_ALGORITHMS
+    if name in PORTFOLIO_ALGORITHMS:
+        return dict(
+            name=name, implementation_version=1, ops=("non", "trans", "conj"),
+            value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"),
+            indptr_dtypes=("int32", "int64"), backends=("cuda",),
+            runtime_process=True, runtime_process_ops=("trans", "conj"),
+            transpose_strategy="per_run_csr_rebuild", cross_call_plan_cache=False,
+            capability_requirements=("int64", "reduction") + (("atomic_by_compute_dtype",)
+                if name == "csr_cursor_stream_atomic" else ()),
+            compute_dtype="input_dependent",
+            compute_dtype_by_input={dt: compute_dtype(name, dt) for dt in VALUE_DTYPES},
+            half_output_dtypes={dt: (dt, "float32") for dt in ("float16", "bfloat16")},
+            config_candidates=portfolio_config_candidates(name), uses_tle=True,
+            execution_kernel="portfolio_storage_layout_kernel" if name == "csr_storage_layout_reduce" else "portfolio_raw_kernel",
+            raw_entry=None if name == "csr_storage_layout_reduce" else "flagsparse_w1_spmv",
+            raw_mode=None if name == "csr_storage_layout_reduce" else "csr_warp" if name == "csr_warp_private_reduce" else "csr_stream",
+            compiler_tier="storage-layout" if name == "csr_storage_layout_reduce" else "raw-warp",
+            flagtree_api="0.7-layout" if name == "csr_storage_layout_reduce" else "0.6/0.7-raw-cuda",
+            validation="hardware_unverified")
     if name in ABC_ALGORITHMS:
         atomic = name in ABC_ATOMIC_ALGORITHMS
         return dict(
@@ -282,7 +369,7 @@ def validate_support(alg, op, dtype, indices_dtype, indptr_dtype, caps):
     spec = algorithm_spec(alg)
     if alg in ("csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_merge_classified_atomic") and not caps.scan:
         raise BackendCapabilityUnavailable("rowgroup reduction requires scan capability")
-    if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic") + LONGROW_ALGORITHMS + ABC_ATOMIC_ALGORITHMS:
+    if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_cursor_stream_atomic") + LONGROW_ALGORITHMS + ABC_ATOMIC_ALGORITHMS:
         feature = "fp64_atomic" if compute_dtype(alg, dtype) in ("float64", "complex128") else "fp32_atomic"
         if getattr(caps, feature) is not True:
             raise BackendCapabilityUnavailable(f"{alg} requires known {feature} capability")
@@ -533,6 +620,9 @@ def fused_static_queue_capacity(rows, nnz, config, dtype):
 
 
 def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_nnz=0):
+    if alg in PORTFOLIO_ALGORITHMS:
+        actual, source = resolve_portfolio_config(alg, caps, config)
+        return (actual, source, []) if return_rejections else (actual, source)
     if config is not None and not isinstance(config, dict):
         raise TypeError("CSR SpMV config must be a dictionary")
     if alg in ABC_ALGORITHMS:

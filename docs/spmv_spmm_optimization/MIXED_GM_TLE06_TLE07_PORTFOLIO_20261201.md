@@ -2,9 +2,11 @@
 
 日期：2026-12-01。目标：`FlagSparse-main/zyq_sparse`；本次核查 HEAD 为 `3df0c16b3a3fe034812bacc02a6675eebd5ac4ba`。
 
-**状态：研究与候选规划完成；自动 profiler 接口已接入源码，尚未在计算节点验收。下列十个候选仍未实现。没有运行算子、pytest、功能导入或离线编译，没有暂存或提交。** 本次 profiler 增量没有修改算子实现、默认路由、精度策略或正式计时。
+后续执行按[分批实施计划](MIXED_PORTFOLIO_EXECUTION_PLAN_20261201.md)推进：W0诊断/契约，W1四个直接与长尾独立候选，W2跨格式/协作，W3流水/hash等机制门槛。本文继续维护十方向总台账，实施文档不替代或删去任何方向。
 
-这里的 0.6/0.7 专指官方 `0.6.0+triton3.6` / `0.7.0+triton3.6` 发布源码；不能把同一 FlagTree 大版本的其他 Triton 分支、滚动 Wiki、CUDA 和 HCU 能力混为一谈。下文算法名称均为拟议名称，不是当前可用 CLI。
+**实施更新：W0诊断与W1的D1、D2直接版、E1、E2已源码接入；其余方向仍按第13节推进。实施基线HEAD为`7c56f4ff52ffe489171066b4c04aaeb8727fab4c`，旧工作区修改已保留。四个新候选尚未硬件编译、准确性或性能验收，不能与已有五个TLE候选的实测结果混称。12.01主批180份代表条件nsys已分析，均保留驱动兼容/完整性警告，ncu因权限不可用。当前仅做源码、AST和diff检查，未运行算子、pytest、功能导入或离线编译，未暂存提交。** 原kernel、默认路由、数值策略及正式计时保留。
+
+这里的0.6/0.7专指已审阅的官方发布源码；0.7 Raw另按实际wheel对应commit核对，见执行计划第9节。不能把同一FlagTree大版本的其他Triton分支、滚动Wiki、CUDA和HCU能力混为一谈。D1/D2直接版/E1/E2已进入原CLI；其余拟议名称尚未注册。
 
 ## 1. 目标、已有证据与评价单位
 
@@ -40,7 +42,9 @@ t_{new,i}=\min(t_{old,i},\min_{a\in\mathcal A_{candidate}}t_{i,a})
 
 **研发目标是多个瓶颈子集的稳定收益，不是增加注册名称，也不是一个算法包打所有矩阵。** 候选开发与 profiler 并行；缺乏关键机器码证据的方向先过小实验关卡。
 
-## 2. 优先矩阵与应当解决的工作
+## 2. 结构类型的现有样本与应当解决的工作
+
+本节的矩阵名仅用于回查证据，不是算法分支或固定调优目标。单样本不能证明同类泛化；已有30矩阵均参与过开发，不能重新命名为盲测集。后续按第11节执行结构分组、参数冻结及新增家族验证。
 
 | 子集 | 实测结构或现状 | 要减少的成本 | 不应继续采用的推断 |
 |---|---|---|---|
@@ -86,7 +90,7 @@ t_{new,i}=\min(t_{old,i},\min_{a\in\mathcal A_{candidate}}t_{i,a})
 
 ### 3.3 CUDA 与 HCU 分开
 
-0.7 NVIDIA 支持表列出 Raw、layout、pipe 等；对应 HCU 表只列 `cumsum/gpu.alloc/copy/local_ptr`。不能凭 NVIDIA 功能表为 DCU 启用 Raw CUDA、layout 或 pipe。HCU 可先保留普通 Triton、明确支持的 shared primitives；后续以实际 wheel 的能力表和编译测试单独开放。
+必须区分通用release源码与HCU专用发布包。原文将HCU概括为只有`cumsum/gpu.alloc/copy/local_ptr`过于笼统：本地[11.27发布核查记录](../../../docs/tle/tle_review_sources_20261126.json)中的`0.7.1a1+hcu3.6`精确发布包还声明`gpu.set_layout/extract_tile/raw.call/raw.call_smem`，未声明pipe、warp_specialize和该组显式barrier。该记录只证明当时源码声明，不证明用户HCU安装或硬件已通过；本轮固定commit联网重取未成功，不冒充新实机/源码复验。后续按实际wheel和对应backend工具链分别验收，既不能将NVIDIA能力直接套给DCU，也不能笼统排除HCU全部Raw/layout能力。
 
 官方当前 NVIDIA 推荐安装 0.7.0，HCU 为 0.7.1a1+hcu3.6，容器指南是滚动页面，不是旧 0.6 镜像支持证明。现有用户 0.7 环境不需要为了方案新建 `venv07`；缺哪项工具就报告哪项，不要求无依据换容器。[NVIDIA 清单](https://github.com/flagos-ai/FlagTree/blob/0.7.0+triton3.6/third_party/nvidia/backend/tle_supported.py)、[HCU 清单](https://github.com/flagos-ai/FlagTree/blob/0.7.0+triton3.6/third_party/hcu/backend/tle_supported.py)、[NVIDIA 安装](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-nvidia)、[HCU 安装](https://github.com/flagos-ai/FlagTree/wiki/User-manual-for-hcu)。
 
@@ -279,7 +283,9 @@ Nsight Compute可能重放并改变cache；其时间不进入GM。队列、ticke
 
 Proton可作为后续局部周期工具，不是第一轮硬依赖。上游当前文档说明普通Triton DSL的intra-kernel插桩默认受限，因为编译调度、流水和复制可能移动插桩；不能假定FlagTree0.7 wheel即兼容最新Proton。[Proton文档](https://github.com/triton-lang/triton/blob/main/third_party/proton/docs/intra-kernel.md)。
 
-工具缺失/计数器权限不足记录 `PROFILE_UNAVAILABLE`；执行或导出错误记录 `PROFILE_ERROR`；超时为 `PROFILE_TIMEOUT`；没有捕获 kernel 为 `PROFILE_SKIPPED`。均保留已落盘正式结果，不把没有报告称为采集成功。容器内工具和GPU计数器权限需要集群提供，代码不能绕过管理员限制。[NVIDIA权限说明](https://developer.nvidia.com/nvidia-development-tools-solutions-err-nvgpuctrperm-nsightcompute)。HCU后续使用实际安装的DTK/ROCm工具单独适配，不把CUDA计数器名复制过去。
+工具缺失/计数器权限不足记录 `PROFILE_UNAVAILABLE`；执行或导出错误记录 `PROFILE_ERROR`；超时为 `PROFILE_TIMEOUT`；没有捕获 kernel 为 `PROFILE_SKIPPED`。一项工具成功、另一项不可用/跳过时，整体显示 `PROFILE_PARTIAL` 并列出各工具状态；真实ERROR/TIMEOUT仍优先，不被部分成功掩盖。nsys导出后只读既有SQLite的`DIAGNOSTIC_EVENT`，将兼容性及完整性警告写入tool的`warnings`并打印；缺文件/字段或读取失败明确记录，不能称为无警告。
+
+均保留已落盘正式结果，不把没有报告称为采集成功。容器内工具和GPU计数器权限需要集群提供，代码不能绕过管理员限制。[NVIDIA权限说明](https://developer.nvidia.com/nvidia-development-tools-solutions-err-nvgpuctrperm-nsightcompute)。HCU后续使用实际安装的DTK/ROCm工具单独适配，不把CUDA计数器名复制过去。
 
 原 `tests/ci/test_runtime_policies.py` 增加CLI约束、采样隔离、工具错误分类、FAIL耗时保留、Python启动路径及strided输入重建测试；`tests/ci/test_runner_result_format.py` 补充启用profile时的进程登记/取消与signal恢复检查。前者继续遵循原 `FLAGSPARSE_TRITON_SMOKE=1` CI约定；这两份文件均不属于 runner 默认 CSR accuracy 文件集合。当前仅通过源码/AST/diff检查，未执行这些测试或采集工具。
 
@@ -287,7 +293,15 @@ Proton可作为后续局部周期工具，不是第一轮硬依赖。上游当�
 
 先取 neos3、wheel_601、Stanford、mip1、TSOPF、pkustk13，每个当前最佳和一个机制不同的候选，两种宽输出，共24条件做轻量时间线；选8–12个做ncu。E1再增加wiki-Talk，E4另选经局部key诊断确认碰撞的矩阵。无需重跑所有30矩阵×36算法的硬件计数器。
 
-## 8. 实施波次和明确门槛
+### 7.5 12.01首个smoke反馈
+
+用户返回`profile_104144`：FP16/FP16→FP32的3×4、3 NNZ synthetic中，FlagSparse与cuSPARSE均PASS、最大误差0。nsys捕获1次`row_vector_kernel`（3.104 µs），捕获/导出exit0；ncu exit1，明确`ERR_NVGPUCTRPERM`。该数据验证一条实际采集链，不能代替六算子或真实矩阵的验收。
+
+nsys 2025.3.1数据库另有驱动CUDA API 13.1不受该构建直接支持、使用12.9库采集，以及CUDA/NVTX事件可能不完整的警告。先使用nsys已有可用数据分析调用阶段，同时让管理员处理ncu权限、提供适配当前驱动的nsys；不将缺少硬件计数器解释成已知访存瓶颈。详细数据与原因见[12.01 smoke核验](../../../test_mixed_data/12.01data/PROFILE_SMOKE_REVIEW.md)。
+
+## 8. 初版实施波次和明确门槛
+
+下表保留初版谱系；12.01 profile后的当前任务分工以第13节为准。某方向需额外证据不代表从候选池移除，不能用第10节局部优先级替换十方向台账。
 
 | 波次 | 交付 | 是否新增算法 | 门槛 |
 |---|---|---|---|
@@ -314,3 +328,189 @@ Proton可作为后续局部周期工具，不是第一轮硬依赖。上游当�
 8. 继续投入参考为目标子集可重复约10%以上收益或整体最佳GM可重复约1%以上提升；这是研发门槛而非承诺。观察波动与收益同量级时继续重复，不据此切默认。
 
 最终需要分开回答三件事：**数学上正确；机器码/硬件成本按设计改变；完整run使mixed整体最佳GM真正提高。** 三者不能互相代替。
+
+## 10. 12.01代表矩阵profile后的优先级调整
+
+本节基于`test_mixed_data/12.01data/nsys_representative_132421`，不以此前synthetic smoke替代真实矩阵证据。主批为8个代表矩阵、30个矩阵×配置对照、regular/mixed共180行；180份nsys均有kernel和三轮一致序列，也均有驱动/CUPTI兼容告警。不是全30矩阵性能验收，不把缺少ncu作为当前推进前提。
+
+### 10.1 证据与决策
+
+| 证据 | 调整后的决策 |
+|---|---|
+| 四种mixed在已测候选中加入aligned/classified/TLE没有改变最佳包络；FP64只因TSOPF改善 | 优先解决实际主力的瓶颈，不以新增名字数量衡量进展 |
+| mip1的513–1024行承担58.735% NNZ，>1024仅2.118%；cooperative producer占kernel活动80.9% | D2收敛为独立warp-private producer＋原长行协作，先已有R/V消融，停止只围绕long consumer扫P |
+| wiki fused kernel合计约198µs，NNZ-local约262µs，但完整run约576/313µs | 先定位融合运行时的提交/分配空档；不改分母、不隐藏必要工作 |
+| wiki fused init→producer的大部分间隙发生在下一launch尚未进入时 | 补逐run及CPU子阶段标记，不能把全部空档解释成GPU依赖等待 |
+| neos3 explicit layout kernel约77µs，compiler约365µs，但完整调用仍输bounded | D1保留布局方向，先把本体收益兑现到完整run，再扩大候选 |
+| classified fastpath-on在mixed mip1/wiki计算体及完整时间都更慢；flat wiki本体约4.30ms | 当前fastpath/flat结构不继续扩张；E1必须消除逐空行推进并复用owner状态 |
+
+上述kernel数字来自独立profile，不与正式ms相减得到“精确CPU时间”。regular正式复用out并外层event包public run；mixed每次分配并在公共校验后的内部event计时，profile分别匹配其输出约定。不同类型的时间差不能全归因于dtype。
+
+### 10.2 D2的具体收敛
+
+拟议独立名称`csr_warp_private_cooperative_reduce`，尚未注册实现。保留L1024、原long consumer/finish；仅改变producer：每warp独占一行、执行warp私有while，以warp-grid-stride换行。普通行直接写输出，长行lane0一次整数atomic入队，后续同流kernel处理。无中行队列、排序或槽位scan，区别于three-tier、window、refill和仅改layout。
+
+不等长warp循环内禁止CTA barrier，shuffle参与mask一致；Raw调用全CTA合法进入/退出，使用原始指针/scalar ABI覆盖整个producer。新方式比旧每行组聚合入队可能多整数atomic，必须记录；不是免费控制。0.7 layout已通过不能证明Raw工具链可用，0.6和HCU各自按能力验证，不静默回退。
+
+先用已有cooperative做R/V=`4/16、4/32、8/16、8/32`的2×2对照，固定L1024/P8/G128/K128和warp数；再单独测L512/L256。L512会将约60.85% NNZ送入队列，不能把producer变短误称完整收益。Raw候选另与旧R4/V32/producer warps4同配置对照。
+
+### 10.3 E1保持独立NNZ流，与D2并行
+
+保留`csr_cursor_stream_atomic`规划：warp持有连续NNZ区间，每lane保存owner/end/valid/partial；位置仍在原行则不搜索，owner/valid变化时先flush旧状态、再更新并消费新值。跨空行使用upper-bound或指数探测后二分，不线性逐行推进。尾lane失活也必须flush旧partial。
+
+初始Q128/256/512，按相同Q隔离owner复用、按变化flush两项收益；独立计数版观察搜索/flush/atomic次数，不进入正式计时。输出使用既定计算精度atomic，半精度最终转换；不把已有NNZ-local换名。
+
+### 10.4 诊断先增量，正式接口与统计保持
+
+当前可用warmup变化、shell重复、regular compare共用同一次baseline、单算法nsys。当前没有`--out-reuse`、`--repeat`或`--profile-target vendor`；SpMV也不支持现有CSC SpMM专用vendor-diagnostic，不能写成现成命令。
+
+计划补充默认关闭的逐run/CPU阶段NVTX、profile同步节奏、输出策略消融及vendor sidecar审计。regular CuPy与直接Generic作为不同身份对照，native诊断不替换原vendor_ms。需要分配优化时，先量出分配成本；仅交换empty与zero的顺序没有消除工作，不计为优化。可评估本次调用内打包workspace，但不引入跨调用缓存/全局池。
+
+详细证据、区间NNZ比例、正确性约束和分阶段实验表记录在该日期`analysis/NEXT_STEP_PLAN.md`及其CSV。完整计算节点命令仍在聊天交付，不写入本设计文档。本轮仅追加分析和方案，未改算子/测试源码、未运行GPU或pytest、未暂存提交。
+
+## 11. 泛化协议：优化结构类型，矩阵名只作证据索引
+
+### 11.1 对前一轮推进方式的修正
+
+12.01代表样本用于发现机制：例如同组最长行控制循环、NNZ tile跨空行扫描、kernel之间主机尚未提交launch。它们不能证明某个设计对其他矩阵有效。此前推进说明过度围绕mip1/wiki/neos展开，并未持续展示其他方向，容易把局部诊断误当研发目标；本节与第13节明确纠正这一点。
+
+**算法不能读取矩阵名称、文件路径或指纹来选择实现/参数；不写针对已知矩阵精确shape/NNZ的特判。** 普通维度、dtype、stride、后端资源参数和通用结构指标可以用于配置，但新增结构统计若成为真实执行所需工作，必须计入该算子约定的prepare/run，不能借测试脚本免费提供。当前不新增自动路由或调优器。
+
+一项有价值的优化应满足“具有某结构特征时改善、特征消失时收益减弱或反转”的可检验解释。无需每个算法覆盖全部矩阵，但算法族应覆盖互补结构类型；目标是未参与调参的新输入也能受益。
+
+| 结构维度 | 需要记录的量 | 预测机制与候选 | 不足以支持的推断 |
+|---|---|---|---|
+| 普遍短行/列 | 长度分位数、各区间NNZ比例、少量尾部工作量 | D1映射；原scalar/static/S128作强对照 | 平均长度短不代表尾部可忽略 |
+| 中长主体与局部不均 | 长度分布、实际R行组的最长迭代量、组内空转模型 | D2独立warp；D3加载调度 | 全局方差相同不代表相邻行组等待相同 |
+| 极长尾/大量空行 | 长行NNZ占比、空行率、NNZ块跨越行数、owner稳定轮数 | E1固定NNZ分工；E3足够长循环 | 只看最大行，或只看空行率 |
+| COO输入顺序 | 真实输出owner的run长度、warp触发flush频率 | E2跨轮状态复用 | 全局同行数量多不代表局部连续 |
+| scatter冲突 | 实际warp/CTA映射内不同key数、跨warp重复、全局热点 | E4 peer；E5 bounded hash | 全局热点等价于局部可合并 |
+| RHS局部性 | 索引跨度/重复引用、工作集、真实stride | D1/D3/E3成本辨析；D4面板访问 | 软件逻辑带宽等于实际HBM带宽 |
+| SpMM列间复用 | N、面板数量、相同A/index重复读取、B/opB布局 | D4 shared row panel | SpMV也有相同的列间复用 |
+| 调用规模 | NNZ/输出长度、内核数量、完整run、提交时序 | 贯穿各方向的运行时降本 | 将不同实验时间相减作为精确CPU成本 |
+
+同一矩阵可同时具有多个特征，不按一个平均行长硬分成唯一类别。CSC归约按实际列长度，转置/scatter按实际输出key，不能把CSR non的行指标机械复用。
+
+对R行同组循环，可记录纯软件估计
+
+\[
+\eta_{group}=\frac{\sum_r q_r}{\sum_g R\max_{r\in g}q_r},\qquad q_r=\lceil\ell_r/V\rceil.
+\]
+
+其中只取该计算路径负责的行，尾组无效槽位取零；分母为零时记N/A。它近似衡量循环槽位的有效比例，**不是硬件occupancy或实际指令利用率**。D2的假设应在低/高eta两侧分别测试，不只挑已知不均矩阵。
+
+### 11.2 三层测试集，防止把反复调参当泛化
+
+| 集合 | 用途 | 规则 |
+|---|---|---|
+| 现有30个真实矩阵 | 开发、消融、历史回归 | 已多次用于设计和调参，全部视为已见数据；事后family分组不能重新获得盲测身份 |
+| 机制控制集 | 验证因果方向、正确性、适用边界 | 在原accuracy/synthetic范式内构造多种子样本，固定主要量逐项改变结构；不并入真实矩阵GM |
+| 新真实问题家族 | 冻结配置后的泛化评估 | 首轮目标12–18个未用于设计/调参的矩阵，覆盖短行、中长行、长尾、高空行、局部性、热点/面板复用等条件；规模不够时明确记录覆盖缺口 |
+
+新增真实集先按来源/问题家族登记manifest及结构统计，再冻结候选、有限配置和评价规则，最后测性能。同源尺寸变体、重排版放同一组，不能分到调参与盲测两侧。看完结果再修改算法后，该批转为开发证据，下一次泛化结论需新的留出家族。现在还没有这些新家族的测试结果，不声称已经泛化。
+
+机制控制至少包含：
+
+- 固定总NNZ和长度直方图，改变长行在行组中的集中/分散位置，检验D2，而不是只换平均长度。
+- 固定非空行及NNZ，增加空行间隔/总输出长度，分别观察定位和必要清零；E1不能消除输出初始化的O(M)成本。
+- 固定行长度，改变列索引局部性/重复引用；不把结构均衡自动解释为cache改善。
+- COO固定坐标多重集，改变输入顺序和owner run；E2始终处理原生输入，无序也必须正确。
+- scatter固定贡献数，独立改变warp内、跨warp、全局key重复率；E4与E5各自对照。
+- SpMM固定稀疏结构，改变N和实际B stride，区分复用增加与访问恶化。
+- 每项含适用域两侧、不同规模与多个随机种子；合成数值有限且不放宽共享容差，真实矩阵输入溢出另行标注。
+
+构造行/列置换时保证数学对应关系，并作为**另一个明确标识的输入**交给全部算法；不能在计时外偷偷为候选重排输入。一次只改变欲验证的因素，记录伴随变化。测试生成成本与部署中为加速所需预处理成本不能混同。
+
+### 11.3 整体最佳提升不是充分的泛化证据
+
+第1节的同条件新算法集包含旧算法，所以离线最佳GM增益按定义不小于1；“新增后不下降”本身不证明优化有效。参数先在开发集冻结，每配置先汇总交错重复的稳定统计，再选算法，不能取所有运行中的最小一次值。
+
+每批固定类型四元组/op/layout/N/索引/平台/计时范围，必须同时报告：
+
+1. 开发集、未见家族集各自的旧最佳与新最佳GM/AM；按矩阵等权，补充按结构/问题家族等权，不能混成一个数。
+2. 每个独立候选相对旧最佳的GM、胜出率、慢于旧最佳5%/20%的比例及最坏回退；不能只显示被选中的赢家。
+3. 从完整候选集中移除某候选后的GM损失，识别真正互补的贡献；贡献相互重叠时不相加。
+4. 冻结配置结果与开发集调优结果分开；若未来增加结构选择器，另报其实际选择与离线逐矩阵最优的差距。本轮没有选择器，不把离线最优称为默认API性能。
+5. 精度FAIL仍保留有效性能和独立标签；编译/执行错误列为覆盖失败，保留旧算法可用记录，不通过删除困难矩阵提高GM。没有可比有效时间时记缺失及原因，不编造零耗时。
+
+泛化结论先于推荐参数。小于轮间噪声的提升不宣布有效；收益只在一个结构家族出现时明确范围，不能改写成整个mixed库已经改善。
+
+## 12. TLE复盘：能力更强不等于当前实现必然更快
+
+### 12.1 已测效果与尚未测的机制分开
+
+官方将TLE定义为补充表达、布局/内存和硬件控制能力，而不是对任意旧算法的自动加速承诺。[官方架构](https://github.com/flagos-ai/FlagTree/wiki/TLE)和[Raw说明](https://github.com/flagos-ai/FlagTree/wiki/TLE-Raw)本轮重新核查；滚动Wiki不替代0.6/0.7固定源码与实际编译验收。
+
+本库当前五个TLE实现只试了shared暂存/同步和layout。没有在这些算法中实现Raw warp私有循环、pipe流水、warp specialization或加载reorder。因此**尚未充分验证TLE能力**；同时，已经测出的负结果必须接受，不能用“潜力尚未发挥”代替验收。
+
+| 现有实现 | 实际改变 | 已有结果/限制 | 决策 |
+|---|---|---|---|
+| rowwindow shared | 乘积先写shared再按行读取，两次barrier | 11.30 mixed最终最佳0/120；SpMV缺少SpMM式列间复用 | 作为同步/重组织成本对照，不继续无条件扩大tile |
+| flat shared | NNZ分块、shared及按首尾行跨度推进 | 0/120；12.01 wiki FP16宽输出kernel约4.307ms | 空行跨度是算法工作量问题；E1更换定位机制，而不是再加shared |
+| vector layout | 保留一program一行，指定布局 | 0/120；没有改变独立warp控制粒度 | 不将失败当D2已验证，保留旧row_vector对照 |
+| static layout | 多行布局，但循环仍取组内最长行 | mixed最佳2/120；自身explicit/compiler的30矩阵GM约1.32–1.36 | 布局能有效改变成本；该算法族目前尚未普遍超越纯Triton主力 |
+| merge shared | merge事件、shared和atomic | 0/120；wiki有计算体小幅改善但完整调用更慢的case | 拆解新增重组织/同步/调用成本，不只引用kernel改善 |
+
+这五项对应`_spmv_csr_kernels.py`的`abc_rowwindow_smem_kernel`、`abc_flat_smem_kernel`、`abc_vector_layout_kernel`、`abc_static_layout_kernel`、`abc_merge_smem_kernel`；报告别名不能视为新增算法。统计源：[11.30完整报告](../../../test_mixed_data/11.30-newdata/ANALYSIS_REPORT.md)、[12.01成本审查](../../../test_mixed_data/12.01data/analysis/source_cost_review.md)。
+
+neos3 FP16宽输出是机制证据：同R/V/warp下explicit计算体76.960µs，compiler为365.140µs；正式调用252.907µs对453.799µs。但已有bounded完整调用125.205µs，仍约快2.02倍。前两者说明布局生效，后者说明没有打赢已有整体算法。不能从独立profile与正式时间相减精确归因CPU；当前nsys兼容告警也必须保留。
+
+该static计算体为兼容0.7传播问题还多读取2R行指针折叠循环上界，compiler/explicit内部消融共同承担它；与旧static比较时并非只有layout不同。下一轮必须同时给“相同计算体的机制对照”和“纯Triton旧最佳的完整对照”。
+
+### 12.2 下一轮TLE应证明的四个机制
+
+| 机制 | 对应方向 | 成立需要的证据 | 明确可能的代价 |
+|---|---|---|---|
+| 存储/线程布局更合适 | D1 | 固定数学分工下代码映射变化、kernel及完整run改善 | layout转换、寄存器、尾部/非对齐额外操作 |
+| 真正独立warp控制 | D2/D5 | 组内不均实验的改善、无需CTA统一最长循环；正确warp mask/无错误barrier | 每行32lane、循环与shuffle、CTA资源仍共享 |
+| 有复用的shared | D4/E5 | 多消费者复用或命中确实覆盖搬运/同步成本 | shared初始化、probe、barrier、驻留资源 |
+| 数据搬运/计算重叠 | D3/E3 | 调度/生成指令与同步协议核对，长短循环对照和完整收益 | live range、填充/排空、额外缓冲和同步 |
+
+四种mixed组合中，A/RHS存储为2字节并不意味着所有成本减半：列索引仍4/8字节，累加/atomic/部分和仍FP32，宽输出也为FP32。D1/D4应利用输入存储与临时量生命周期，不能只照搬FP32算法后期待2倍收益；D2/E1等负载均衡机制则可跨dtype受益，但不改变既定计算精度。
+
+当前旧B路径的本库gate允许FlagTree0.5/0.7，旧C仅0.7（`_spmv_csr_config.py::abc_tle_reason`）。第3节官方0.6源码能力不代表本库旧候选已经对0.6开放。每个新方向分别登记0.6/0.7/CUDA/HCU的API审查、工具链、编译和实机状态；0.7 layout通过不能推导Raw可用，CUDA Raw不能冒充HCU实现。
+
+nsys足以继续核查阶段、提交和完整成本。编译产物可补指令与静态资源，独立软件计数版可补search/flush/probe；当前没有硬件计数器时，不声称已确认HBM/L2、warp stall、occupancy或atomic序列化原因，也不因此停止所有研发。
+
+## 13. 十方向持续台账与实际推进规则
+
+### 13.1 十项不能被当轮的两个候选替代
+
+十方向全部保留。2026-12-01实施更新：D1、D2直接版、E1、E2已用表内名称源码接入，尚未编译或实机验证；其余为规划/诊断。D1–D5为有效机制深化，E1–E5为不同成本结构探索；编号保持稳定，不作为公共API名。旧五个TLE算法不是新候选已经验收的证据。
+
+| ID / 原拟议名称 | 泛化目标与主要成本 | 12.01状态与证据 | 下一件可交付工作 | 继续/停止依据 |
+|---|---|---|---|---|
+| D1 `csr_storage_layout_reduce` | 短/中行mixed的half存储映射与宽临时量 | 独立相邻e=1/2/4版本已源码接入，硬件未验证 | 0.7编译/smoke；固定R/V/e比较compiler/explicit，再改变e | 冻结参数后跨同类矩阵完整收益；若只有额外layout成本则保留负结果 |
+| D2 `csr_warp_private_reduce` | 中长主体、局部行组不均，消除共同最长循环 | Raw独立warp直接版源码接入，0.6/0.7 ABI分别适配，硬件未验证 | 编译/smoke及组内不均对照；W2独立长行协作变体 | 高/低组内效率两侧对照；atomic/队列收益须单独计算 |
+| D3 `csr_reordered_vector_reduce` | 多轮间接加载依赖，编译调度 | 只有源码能力线索，尚无生成代码/性能证据 | 先配置/编译机制实验，固定K/warp比较reorder与展开 | 无代码变化或完整收益则不注册同义算法；只有形成独立受控实现才接入 |
+| D4 `csr_shared_row_panel` | SpMM多个面板重复取A/index | 12.01没有对应SpMM profile，不能沿用CSR SpMV结论 | 补N/stride代表trace和复用成本模型→独立多面板kernel | shared搬运/同步低于节省成本；N小及B访问主导为反例 |
+| D5 `csc_warp_private_reduce` | 原生CSC trans/conj中长列及局部不均 | 缺本轮CSC机制数据；不会转CSR补支持 | 列分布/基线trace与D2控制原型并行；独立CSC实现 | 列家族验证；不能由CSR胜出直接宣布CSC有效 |
+| E1 `csr_cursor_stream_atomic` | 高不均NNZ流、空行跨度、重复owner搜索 | owner/valid/partial独立状态机源码接入；完整upper-bound与owner复用控制；硬件未验证 | search/flush/atomic独立计数、Q及owner_reuse消融；不按矩阵名路由 | owner稳定与不稳定两侧；atomic/清零计入完整run |
+| E2 `coo_owner_stream_atomic` | COO连续owner跨轮稳定，减少固定scan | 原生COO状态机、顺序保持、工作计数与regular profiler已接入；硬件未验证 | 无序/尾部smoke；Q与change/chunk对照；核对预测和实测flush | 任一lane变化可能触发整warp flush，稳定率不足则不推荐 |
+| E3 `csr_longrow_pipeline_reduce` | 足够长循环中可隐藏的连续加载等待 | nsys不能确认load stall，未实现async | 同步双缓冲成本控制→版本合法async原型→长行/短行两侧 | 生成代码、正确等待/释放、完整run同时成立；不强加给短循环 |
+| E4 `csr_transpose_peer_atomic` | CSR trans/conj及CSC non的warp内重复key | 目前只有旧scatter成绩，没有本地peer证据 | 实际映射重复率诊断→唯一leader的任意peer归约原型 | 减少atomic覆盖vote/shuffle成本；全局热点但局部无重复是反例 |
+| E5 `csr_transpose_localhash_atomic` | 跨warp复用、CTA内热点聚合 | 高风险，未证实跨warp收益 | 有界表/probe模型、初始化/flush正确性→满足门槛后独立原型 | 命中率、probe/fallback与资源成本；无共享复用则明确暂缓而不消失 |
+
+D2的`csr_warp_private_cooperative_reduce`是D2协作变体，不是第11个方向：直接版没有长行队列，协作版保留原consumer/finish并新增每长行一次整数atomic。直接版先证明独立warp控制，协作版再证明长尾处理的净收益；不在分析中把两个成本模型混成一个实现。
+
+### 13.2 分工推进，避免十项串行等待或无差别注册
+
+| 工作组 | 首轮实际工作 | 同步产出 | 后续接入 |
+|---|---|---|---|
+| 已有效方向深化 | D1布局独立实现、D2控制原型；D3低成本编译调度试验 | kernel/完整run、同类有利/不利样本、Raw版本能力 | D5原生列迁移；D4先补SpMM证据再实现 |
+| 不均衡与散射探索 | E1/E2共用数学状态契约但分别原生实现；E4局部重复诊断 | owner/flush或peer成本，空行/无序/热点边界 | E3同步/异步控制、E5在跨warp复用成立后推进 |
+| 共同验证与调用成本 | 新家族manifest、冻结配置、运行子阶段标记、vendor重复审计 | 同条件完整GM、编译资源、反馈台账 | 诊断证明后减少本次调用分配/提交成本，不增加缓存或偷移测时 |
+
+这不是要求先做完D1/D2才能开始其他项：环境/机制原型、结构诊断和理论成本可以并行。每项先完成最小可证伪实验，再决定是否值得正式注册；停止有记录的无收益原型也是交付，不能为凑十个名字批量加入未经验证算法。
+
+本次W0/W1已同时包含**直接计算候选、长尾不同分工候选、跨格式诊断**。新增四算法、profile-sync/profile-artifacts及扩展locality；其余六方向没有静默删除。实施细节及工具链限制见[执行计划第9节](MIXED_PORTFOLIO_EXECUTION_PLAN_20261201.md#9-本轮源码交付记录与剩余门槛)。
+
+### 13.3 每批数据必须更新的记录
+
+每个ID固定维护以下字段：`假设 / 结构适用域 / 原算法对照 / 配置与源码版本 / 0.6和0.7及后端状态 / 正确性状态 / 实测路径 / 证实或否定的部分 / 新旧最佳贡献 / 泛化状态 / 下一实验 / 停止或重启条件`。
+
+状态只能明确写为：规划、机制原型、源码接入、硬件正确性通过、开发集收益、盲测收益、无收益保留、因具体能力缺失暂缓。阶段分开记录，例如源码接入但编译失败不能写成“已支持”。暂缓项写明解除条件；重新启动必须引用原负结果并说明改变了哪个机制，避免再包装为新方向。
+
+后续每批分析在对应日期目录落盘，并回写**本表十行的状态/下一步**；没有新数据也写“未推进及原因”，不能只更新当轮赢家。每个方向进入实现前关联原benchmark、六算子适用accuracy marker、配置/路由策略与runner透传；不建立第二套测试入口。最终仍保留旧算法、默认路由、同格式cuSPARSE/hipSPARSE、原数值规则、FAIL有效性能、完整run与分段诊断分离。
+
+本轮记录更新：十方向均保留；D1/D2直接版/E1/E2源码接入，编译、正确性与性能均待计算节点。D3仍缺生成代码证据；D4已有面板逻辑模型但缺SpMM trace；D5已有自然列组模型但未迁移kernel；E3未实现异步；E4的真实physical peer映射未完成；E5仍缺跨warp命中证据。后续并行推进D2协作/D5及D4/E4诊断，未推进项保留具体原因，不宣称泛化收益。

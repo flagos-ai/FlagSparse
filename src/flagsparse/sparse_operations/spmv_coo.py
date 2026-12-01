@@ -620,8 +620,12 @@ def prepare_spmv_coo(
         if row.device != data.device or col.device != data.device:
             raise ValueError("COO inputs must share a device")
         _prepare_coo_tensors(data, row, col, shape, False, value_dtypes=spec["supported_dtypes"])
-        return remember_registered_inputs(PreparedCooRoute(data, row, col, shape, code, alg, config,
-                               _normalize_spmv_coo_index_fallback_policy(index_fallback_policy)), original_inputs)
+        prepared = PreparedCooRoute(data, row, col, shape, code, alg, config,
+                                   _normalize_spmv_coo_index_fallback_policy(index_fallback_policy))
+        if selected in _COO_OWNER_ALGORITHMS:
+            _resolve_coo_config(selected, data.dtype, data.device, config)
+            prepared.raw_function, prepared.compiler_environment = _prepare_coo_owner_raw()
+        return remember_registered_inputs(prepared, original_inputs)
     if config is not None:
         raise ValueError("config requires an explicit alg")
     sort_by_row = True if sort_by_row is None else bool(sort_by_row)
@@ -1454,6 +1458,7 @@ def _coo_runclass_panel_kernel(A, Row, Col, B, C, NNZ, N,
 
 _COO_RUNCLASS_ALGORITHMS = ("coo_runclass_atomic", "coo_runclass_panel_atomic")
 _COO_MIXED_ALGORITHMS = ("coo_stream_prefetch_mixed", "coo_stream_panel_prefetch_mixed")
+_COO_OWNER_ALGORITHMS = ("coo_owner_stream_atomic",)
 
 _COO_NEW_ALGORITHMS = (
     "coo_segmented_atomic", "coo_rowrun_subgroup",
@@ -1461,13 +1466,14 @@ _COO_NEW_ALGORITHMS = (
     "coo_segmented_stream_atomic", "coo_segmented_stream_panel_atomic",
     *_COO_MIXED_ALGORITHMS,
     *_COO_RUNCLASS_ALGORITHMS,
+    *_COO_OWNER_ALGORITHMS,
 )
 _COO_ATOMIC_ALGORITHMS = ("coo_atomic", "coo_segmented_atomic", "coo_segmented_panel_atomic",
                           "coo_segmented_stream_atomic", "coo_segmented_stream_panel_atomic", *_COO_MIXED_ALGORITHMS,
-                          *_COO_RUNCLASS_ALGORITHMS)
+                          *_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS)
 SPMV_COO_ALGORITHMS = ("coo_rowrun", "coo_atomic", "coo_segmented_atomic",
                        "coo_rowrun_subgroup", "coo_segmented_stream_atomic", "coo_stream_prefetch_mixed",
-                       "coo_runclass_atomic")
+                       "coo_runclass_atomic", *_COO_OWNER_ALGORITHMS)
 
 
 def _resolve_coo_config(alg, dtype, device, config=None, n=1):
@@ -1481,6 +1487,32 @@ def _coo_sorted_runs(data, row, col):
     data, row, col = data[order], row[order], col[order]
     starts = _seg_starts_from_sorted_rows(row, row.numel(), row.device)
     return data, row, col, starts
+
+
+def _prepare_coo_owner_raw():
+    from ._spmv_csr_config import BackendCapabilityUnavailable, portfolio_tle_reason
+    reason = portfolio_tle_reason("coo_owner_stream_atomic")
+    if reason:
+        raise BackendCapabilityUnavailable(reason)
+    from ._spmv_csr_kernels import prepare_w1_raw
+    return prepare_w1_raw()
+
+
+def _launch_coo_owner_stream(raw_function, data, row, col, x, shape, cfg,
+                             conj=False, compute_dtype=None, out=None):
+    """Unsorted native COO; each warp flushes all owner runs with atomic add."""
+    from ._spmv_csr_kernels import launch_w1_raw, _portfolio_stage
+    compute_dtype = data.dtype if compute_dtype is None else compute_dtype
+    with _portfolio_stage("allocate"):
+        result = out if out is not None else torch.empty(shape[0], dtype=compute_dtype, device=data.device)
+    with _portfolio_stage("initialize"):
+        result.zero_()
+    if data.numel() and result.numel():
+        with _portfolio_stage("compute"):
+            launch_w1_raw(raw_function, data, col, row, x, result,
+                          mode="coo_stream", n_rows=shape[0], nnz=data.numel(),
+                          config=cfg, conjugate=conj)
+    return result
 
 
 def _launch_coo_extension(data, row, col, starts, B, shape, alg, cfg, conj=False, compute_dtype=None, out=None):
@@ -1553,6 +1585,8 @@ class PreparedCooRoute:
             raise TypeError("config must be a dictionary")
         self.config = dict(config or {})
         self.index_fallback_policy = index_fallback_policy
+        self.raw_function = None
+        self.compiler_environment = None
 
 
 def get_spmv_coo_algorithm_spec(alg):
@@ -1570,10 +1604,20 @@ def get_spmv_coo_algorithm_spec(alg):
                     compute_policy="half_fp32_other_native_component",
                     config_candidates=dict(block_nnz=(128, 256, 512, 1024),
                                            local_reduce=("classify", "segment", "none")))
+    if alg in _COO_OWNER_ALGORITHMS:
+        spec.update(kernel="portfolio_raw_kernel", raw_entry="flagsparse_w1_spmv", raw_mode="coo_stream",
+                    implementation_version=1, compiler_tier="raw-warp",
+                    validation="unverified", supported_backends=("cuda",),
+                    uses_tle=True, flagtree_api="0.6/0.7-raw-cuda",
+                    flagtree_families=("0.6", "0.7"),
+                    compute_policy="half_fp32_other_native_component",
+                    config_candidates=dict(nnz_per_warp=(128, 256, 512),
+                                           num_warps=(2, 4, 8), flush_mode=("change", "chunk")))
     return spec
 
 
 def list_spmv_coo_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=None, out_dtype=None):
+    from ._spmv_csr_config import portfolio_tle_reason
     if rhs_dtype is not None or out_dtype is not None:
         if dtype is None:
             raise ValueError("dtype is required for type-combination filtering")
@@ -1590,7 +1634,9 @@ def list_spmv_coo_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=Non
     if backend is not None and backend not in tuple(spec.name for spec in _common_mod.backend_specs()):
         return ()
     return tuple(name for name in SPMV_COO_ALGORITHMS
-                 if dtype is None or dtype in get_spmv_coo_algorithm_spec(name)["supported_dtypes"])
+                 if (dtype is None or dtype in get_spmv_coo_algorithm_spec(name)["supported_dtypes"])
+                 and (name not in _COO_OWNER_ALGORITHMS or
+                      backend is None or (backend == "cuda" and portfolio_tle_reason(name) is None)))
 
 
 def _coo_measure_run(execute, return_time, return_meta, timing):
@@ -1661,6 +1707,12 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
         cfg, info = _resolve_coo_config(selected, data.dtype, data.device, cfg_input)
     elif cfg_input:
         raise ValueError("legacy COO algorithms do not accept config")
+    raw_function, compiler_environment = None, None
+    if selected in _COO_OWNER_ALGORITHMS:
+        if prepared.alg == selected and prepared.raw_function is not None:
+            raw_function, compiler_environment = prepared.raw_function, prepared.compiler_environment
+        else:
+            raw_function, compiler_environment = _prepare_coo_owner_raw()
     def execute(phases):
         a, r, c = data, col if trans else row, row if trans else col
         starts = None
@@ -1679,6 +1731,11 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
             reason = None
             if selected in _COO_NEW_ALGORITHMS:
                 def launch(rr, cc, ss):
+                    if selected in _COO_OWNER_ALGORITHMS:
+                        compute_dtype = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
+                        return _launch_coo_owner_stream(raw_function, a, rr, cc, vector, shape, cfg,
+                            prepared.op == "conj", compute_dtype=compute_dtype,
+                            out=out if out is not None and out.dtype == compute_dtype else None)
                     return _launch_coo_extension(a, rr, cc, ss, vector[:, None], shape,
                                                  selected, cfg, prepared.op == "conj",
                                                  compute_dtype=torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype,
@@ -1701,11 +1758,21 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
                 view = _PreparedCooLaunch(a, r, c, shape, starts, 0,
                                          index_fallback_policy=prepared.index_fallback_policy)
                 y = _run_spmv_coo_prepared_with_fallback(view, vector, 256, 4, 128)
-            y = y.to(output_dtype)
-            if out is not None:
-                if y.data_ptr() != out.data_ptr() or y.stride() != out.stride():
-                    out.copy_(y)
-                y = out
+            if selected in _COO_OWNER_ALGORITHMS:
+                from ._spmv_csr_kernels import _portfolio_stage
+                with _portfolio_stage("output"):
+                    if out is not None:
+                        if y.data_ptr() != out.data_ptr() or y.stride() != out.stride():
+                            out.copy_(y)
+                        y = out
+                    else:
+                        y = y.to(output_dtype)
+            else:
+                y = y.to(output_dtype)
+                if out is not None:
+                    if y.data_ptr() != out.data_ptr() or y.stride() != out.stride():
+                        out.copy_(y)
+                    y = out
         return y, dict(info, alg=selected, alg_requested=requested, alg_resolved=selected,
                        a_dtype=str(data.dtype), rhs_dtype=str(x.dtype), output_dtype=str(output_dtype),
                        op=prepared.op, compute_dtype=str(torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype),
@@ -1713,12 +1780,15 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
                        backend=_backend_name(),
                        input_indices=(str(row.dtype), str(col.dtype)),
                        execution_indices=(str(r.dtype), str(c.dtype)), fallback_reason=reason,
-                       transpose_strategy="index_roles", implementation_version=5 if selected in _COO_RUNCLASS_ALGORITHMS else 4 if selected in _COO_MIXED_ALGORITHMS else 3,
+                       transpose_strategy="index_roles", implementation_version=spec["implementation_version"],
+                       compiler_environment=compiler_environment,
+                       nnz_per_warp=cfg.get("nnz_per_warp"), flush_mode=cfg.get("flush_mode"),
+                       implementation_path="tle_raw_cuda_owner_stream" if selected in _COO_OWNER_ALGORITHMS else None,
                        local_reduce=cfg.get("local_reduce"),
                        x_stride=tuple(x.stride()), output_stride=tuple(y.stride()),
                        prefetch_blocks=cfg.get("prefetch_blocks"),
                        input_materialized=(a.data_ptr() != data.data_ptr() or vector.data_ptr() != x.data_ptr()),
-                       output_buffer=("user_out" if out is not None and out.dtype == (torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else "compute_buffer") if selected in _COO_RUNCLASS_ALGORITHMS else ("user_out" if out is not None and out.dtype == torch.float32 else "compute_buffer"),
+                       output_buffer=("user_out" if out is not None and out.dtype == (torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else "compute_buffer") if selected in (*_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS) else ("user_out" if out is not None and out.dtype == torch.float32 else "compute_buffer"),
                        blocks_per_program=cfg.get("blocks_per_program", 1),
                        timing_contract_version=2)
     return _coo_measure_run(execute, return_time, return_meta, timing)

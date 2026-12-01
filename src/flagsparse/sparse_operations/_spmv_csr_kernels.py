@@ -3,6 +3,176 @@
 import torch
 import triton
 import triton.language as tl
+from contextlib import contextmanager, nullcontext
+
+
+_portfolio_stage_hook = None
+_portfolio_compiled_hook = None
+_portfolio_counter_hook = None
+_portfolio_raw_language = None
+
+
+@contextmanager
+def _portfolio_diagnostics(stage_hook=None, compiled_hook=None, counter_hook=None):
+    """Opt-in host scopes/compiled objects; ordinary timing installs no hooks."""
+    global _portfolio_stage_hook, _portfolio_compiled_hook, _portfolio_counter_hook
+    previous = (_portfolio_stage_hook, _portfolio_compiled_hook, _portfolio_counter_hook)
+    _portfolio_stage_hook, _portfolio_compiled_hook, _portfolio_counter_hook = stage_hook, compiled_hook, counter_hook
+    try:
+        yield
+    finally:
+        _portfolio_stage_hook, _portfolio_compiled_hook, _portfolio_counter_hook = previous
+
+
+def _portfolio_stage(name):
+    return nullcontext() if _portfolio_stage_hook is None else _portfolio_stage_hook(name)
+
+
+def _portfolio_compiled(kernel, label):
+    if kernel is not None and _portfolio_compiled_hook is not None:
+        _portfolio_compiled_hook(kernel, label)
+
+
+def prepare_w1_raw():
+    """Bind the reviewed 0.6/0.7 Raw file API outside the prepared run."""
+    from importlib import import_module
+    from importlib.metadata import version
+    from pathlib import Path
+    import hashlib
+    import shutil
+    from . import _spmv_csr_config as policy
+
+    reason = policy.portfolio_tle_reason("csr_warp_private_reduce")
+    if reason:
+        raise policy.BackendCapabilityUnavailable(reason)
+    package_version = version("flagtree")
+    family = ".".join(package_version.split(".")[:2])
+    raw = import_module("triton.experimental.tle.raw")
+    global _portfolio_raw_language
+    _portfolio_raw_language = import_module("triton.experimental.tle.language.raw")
+    source = Path(__file__).with_name("_spmv_tle_cuda.cu")
+    if not source.is_file():
+        raise RuntimeError(f"missing packaged Raw CUDA resource: {source}")
+
+    def marker(*args, **kwargs):
+        pass
+
+    if family == "0.7":
+        function = raw.dialect(name="cuda", file=source, extern_func_name="flagsparse_w1_spmv")(marker)
+    else:
+        # 0.6 accepts neither extern_func_name nor output_indices. The CUDA
+        # file has one exported device entry and all helpers are forceinline.
+        function = raw.dialect(name="cuda", file=source)(marker)
+    runtime = import_module(type(function).__module__)
+    if family == "0.7":
+        try:
+            compiler = runtime._resolve_clang()
+        except RuntimeError as exc:
+            if "requires clang >=" in str(exc):
+                raise policy.BackendCapabilityUnavailable(str(exc)) from exc
+            raise
+        compiler_flags = ["-x", "cuda", "--cuda-device-only", runtime._get_cuda_gpu_arch(),
+                          "-emit-llvm", function.opt_level, "-S", "-", "-o", "-", *runtime._clang_flags()]
+    else:
+        compiler = shutil.which(runtime.CLANG)
+        if compiler is None:
+            raise policy.BackendCapabilityUnavailable(f"FlagTree 0.6 Raw CUDA compiler is unavailable: {runtime.CLANG}")
+        compiler_flags = ["-x", "cuda", "--cuda-device-only", "-emit-llvm", "-O2", "-S", "-", "-o", "-"]
+    # This is a host handle, not an execution plan, and is config/dtype agnostic.
+    function._flagsparse_raw_family = family
+    environment = dict(compiler_tier="raw-warp", flagtree_api=f"{family}-raw-cuda",
+        flagtree_version=package_version, triton_version=triton.__version__,
+        tle_module_path=runtime.__file__, raw_compiler=str(compiler),
+        raw_compiler_flags=compiler_flags,
+        raw_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        raw_source_name=source.name, raw_source_path=str(source), raw_abi="global_address_space_1_single_entry",
+        raw_arch_flags="compiler_owned_no_override",
+        toolchain_validation="unverified_compile_on_compute_node",
+        fp_contract="off_explicit_rn_products_and_additions")
+    return function, environment
+
+
+def prepare_portfolio_layout(config):
+    from importlib import import_module
+    from importlib.metadata import version
+    from . import _spmv_csr_config as policy
+    reason = policy.portfolio_tle_reason("csr_storage_layout_reduce")
+    if reason:
+        raise policy.BackendCapabilityUnavailable(reason)
+    global _abc_tle
+    _abc_tle = import_module("triton.experimental.tle.language")
+    missing = [name for name in ("BlockEncoding", "SlicedEncoding", "set_layout")
+               if not hasattr(_abc_tle.gpu, name)]
+    if missing:
+        raise RuntimeError(f"declared FlagTree 0.7 layout APIs are missing: {missing}")
+    v, e, w = config["lanes_per_row"], config["elements_per_lane"], config["num_warps"]
+    parent = _abc_tle.gpu.BlockEncoding([1, e], [32 // v, v], [w, 1], [1, 0])
+    layout = (parent, _abc_tle.gpu.SlicedEncoding(1, parent), _abc_tle.gpu.SlicedEncoding(0, parent))
+    return dict(compiler_tier="storage-layout", flagtree_api="0.7-layout",
+        flagtree_version=version("flagtree"), triton_version=triton.__version__,
+        tle_module_path=_abc_tle.__file__), layout
+
+
+@triton.jit
+def portfolio_raw_kernel(A, I, P, X, Y, COUNTERS, M, Z, XS, YS,
+                         FUNCTION: tl.constexpr, FAMILY: tl.constexpr,
+                         TYPE: tl.constexpr, IBITS: tl.constexpr, PBITS: tl.constexpr,
+                         YTYPE: tl.constexpr, COMPUTE64: tl.constexpr, COMPLEX: tl.constexpr,
+                         MODE: tl.constexpr, Q: tl.constexpr, REUSE: tl.constexpr,
+                         FLUSH: tl.constexpr, CONJ: tl.constexpr, DIAGNOSTICS: tl.constexpr):
+    # 0.6 raw.call reads arg.handle directly: even compile-time parameters
+    # must be scalar tensors, and the older call has no output_indices kwarg.
+    args = [A, I, P, X, Y, COUNTERS, tl.cast(M, tl.int64), tl.cast(Z, tl.int64),
+            tl.cast(XS, tl.int64), tl.cast(YS, tl.int64),
+            tl.full((), TYPE, tl.int32), tl.full((), IBITS, tl.int32),
+            tl.full((), PBITS, tl.int32), tl.full((), YTYPE, tl.int32),
+            tl.full((), COMPUTE64, tl.int32), tl.full((), COMPLEX, tl.int32),
+            tl.full((), MODE, tl.int32), tl.full((), Q, tl.int32),
+            tl.full((), REUSE, tl.int32), tl.full((), FLUSH, tl.int32),
+            tl.full((), CONJ, tl.int32), tl.full((), DIAGNOSTICS, tl.int32)]
+    if FAMILY == 7:
+        if DIAGNOSTICS:
+            _portfolio_raw_language.call(FUNCTION, args, output_indices=[4, 5])
+        else:
+            _portfolio_raw_language.call(FUNCTION, args, output_indices=[4])
+    else:
+        _portfolio_raw_language.call(FUNCTION, args)
+
+
+def launch_w1_raw(raw_function, data, indices, indptr_or_rows, x, out, *,
+                  mode, n_rows, nnz, config, conjugate=False):
+    modes = {"csr_warp": 0, "csr_stream": 1, "coo_stream": 2}
+    if mode not in modes:
+        raise ValueError(f"unknown native Raw mode: {mode}")
+    types = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2,
+             torch.float64: 3, torch.complex64: 2, torch.complex128: 3}
+    w = config["num_warps"]
+    if mode == "csr_warp":
+        grid = min(config["grid_blocks"], triton.cdiv(n_rows, w))
+    else:
+        grid = triton.cdiv(nnz, w * config["nnz_per_warp"])
+    if not grid:
+        return None
+    c64 = data.dtype in (torch.float64, torch.complex128) or (mode != "coo_stream" and data.dtype == torch.float32)
+    complex_input = data.is_complex()
+    view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    diagnostics = _portfolio_counter_hook is not None and mode != "csr_warp"
+    counters = torch.zeros(6, dtype=torch.int64, device=out.device) if diagnostics else view(out)
+    with _portfolio_stage("launch"):
+        kernel = portfolio_raw_kernel[(grid,)](
+            view(data), indices, indptr_or_rows, view(x), view(out), counters,
+            n_rows, nnz, x.stride(0), out.stride(0),
+            FUNCTION=raw_function, FAMILY=int(raw_function._flagsparse_raw_family.split(".")[1]),
+            TYPE=types[data.dtype], IBITS=64 if indices.dtype == torch.int64 else 32,
+            PBITS=64 if indptr_or_rows.dtype == torch.int64 else 32, YTYPE=types[out.dtype],
+            COMPUTE64=c64, COMPLEX=complex_input, MODE=modes[mode],
+            Q=config.get("nnz_per_warp", 32), REUSE=config.get("owner_reuse", False),
+            FLUSH=config.get("flush_mode") == "chunk", CONJ=bool(conjugate), DIAGNOSTICS=diagnostics,
+            num_warps=w, num_stages=1, enable_fp_fusion=False)
+    _portfolio_compiled(kernel, mode + (":counters" if diagnostics else ""))
+    if diagnostics:
+        _portfolio_counter_hook(counters, mode)
+    return kernel
 
 
 @triton.jit
@@ -2729,6 +2899,103 @@ def abc_static_layout_kernel(A, I, P, X, Y, M, XS, YS,
             im += pi
     _abc_layout_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M,
                       YS, COMPLEX, EXPLICIT, LAYOUT)
+
+
+@triton.jit
+def portfolio_storage_layout_kernel(A, I, P, X, Y, M, XS, YS,
+                                    R: tl.constexpr, V: tl.constexpr, E: tl.constexpr,
+                                    EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr,
+                                    COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    first = tl.program_id(0).to(tl.int64) * R
+    row_ids, element_ids = tl.arange(0, R), tl.arange(0, V * E)
+    if EXPLICIT:
+        row_ids = _abc_tle.gpu.set_layout(row_ids, LAYOUT[1])
+        element_ids = _abc_tle.gpu.set_layout(element_ids, LAYOUT[2])
+    row = first + row_ids.to(tl.int64)
+    begin = tl.load(P + row, row < M, 0).to(tl.int64)
+    end = tl.load(P + row + 1, row < M, 0).to(tl.int64)
+    offset = begin[:, None] + element_ids[None, :].to(tl.int64)
+    re, im = tl.zeros((R, V * E), ACC), tl.zeros((R, V * E), ACC)
+    if EXPLICIT:
+        re = _abc_tle.gpu.set_layout(re, LAYOUT[0])
+        if COMPLEX:
+            im = _abc_tle.gpu.set_layout(im, LAYOUT[0])
+    # Scalar control avoids the known rank-zero SlicedEncoding propagation
+    # defect in 0.7; compiler/explicit modes keep this same control work.
+    longest = tl.full((), 0, tl.int64)
+    for r in tl.static_range(R):
+        b = tl.load(P + first + r, first + r < M, 0).to(tl.int64)
+        e = tl.load(P + first + r + 1, first + r < M, 0).to(tl.int64)
+        longest = tl.maximum(longest, e - b)
+    for q in range(tl.cdiv(longest, V * E)):
+        pos = offset + q * V * E
+        valid = (row[:, None] < M) & (pos < end[:, None])
+        pr, pi = _short_row_product(A, I, X, pos, valid, XS, COMPLEX, ACC)
+        re += pr
+        if COMPLEX:
+            im += pi
+    _abc_layout_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M,
+                      YS, COMPLEX, EXPLICIT, LAYOUT)
+
+
+def run_portfolio(prepared, x, out, timing, phase):
+    alg, cfg = prepared.alg, prepared.config
+    atomic = alg == "csr_cursor_stream_atomic"
+    complex_input = prepared.data.is_complex()
+    component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
+    compute_dtype = (torch.complex128 if component == torch.float64 else torch.complex64) if complex_input else component
+    with _portfolio_stage("output_allocation"):
+        y = out if out is not None else torch.empty(prepared.n_rows, dtype=prepared.data.dtype, device=x.device)
+    width = (8 if component == torch.float64 else 4) * (2 if complex_input else 1)
+    extra = prepared.n_rows * width if atomic and y.dtype != compute_dtype else 0
+    if atomic and extra > cfg["workspace_limit_bytes"]:
+        raise ValueError(f"{alg} numeric workspace {extra} exceeds workspace_limit_bytes")
+
+    def compute():
+        with _portfolio_stage("view_materialization"):
+            data, vector = prepared.data.resolve_conj().resolve_neg(), x.resolve_conj().resolve_neg()
+        with _portfolio_stage("workspace_allocation"):
+            target = torch.empty(prepared.n_rows, dtype=compute_dtype, device=y.device) if extra else y
+        if atomic:
+            with _portfolio_stage("initialization"):
+                target.zero_()
+        if alg == "csr_storage_layout_reduce":
+            if prepared.n_rows:
+                view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+                with _portfolio_stage("launch"):
+                    kernel = portfolio_storage_layout_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_group"]),)](
+                        view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
+                        prepared.n_rows, vector.stride(0), target.stride(0),
+                        R=cfg["rows_per_group"], V=cfg["lanes_per_row"], E=cfg["elements_per_lane"],
+                        EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout,
+                        COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                        num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
+                _portfolio_compiled(kernel, alg)
+        elif alg in ("csr_warp_private_reduce", "csr_cursor_stream_atomic"):
+            launch_w1_raw(prepared.raw_function, data, prepared.kernel_indices, prepared.kernel_indptr,
+                vector, target, mode="csr_stream" if atomic else "csr_warp",
+                n_rows=prepared.n_rows, nnz=data.numel(), config=cfg)
+        else:
+            raise ValueError(f"unrouted portfolio algorithm {alg}")
+        if target is not y:
+            with _portfolio_stage("output_conversion"):
+                y.copy_(target)
+
+    _, compute_ms = phase(compute, timing)
+    return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
+        execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
+        execution_indptr_dtype=str(prepared.kernel_indptr.dtype).removeprefix("torch."),
+        **prepared.compiler_environment, validation="hardware_unverified", implementation_version=1,
+        compute_dtype=str(compute_dtype).removeprefix("torch."), output_dtype=str(y.dtype).removeprefix("torch."),
+        plan_strategy="no_runtime_plan",
+        workspace_peak_bytes=extra, descriptor_peak_bytes=0,
+        output_buffer_identity="compute_precision_buffer" if extra else "output",
+        initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",
+        output_conversion="final_copy_cast" if extra else "final_store",
+        x_stride=tuple(x.stride()), y_stride=tuple(y.stride()),
+        layout_mode=cfg.get("layout_mode"), elements_per_lane=cfg.get("elements_per_lane"),
+        nnz_per_warp=cfg.get("nnz_per_warp"), owner_reuse=cfg.get("owner_reuse"),
+        flush_mode=cfg.get("flush_mode"), kernel_boundary="prepared_run_compute")
 
 
 def run_abc(prepared, x, out, timing, phase):
