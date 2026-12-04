@@ -14,7 +14,7 @@
 
 """Per-call GPU execution plans for CSR SpMM. Nothing is attached to prepared."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from math import gcd
 
 import torch
@@ -24,7 +24,7 @@ import triton.language as tl
 from . import _common as common
 from . import _spmm_csr_config as policy
 from ._spmm_csr_kernels import panel_staged_mixed_kernel, finish_kernel, reduce_kernel, row_panel_kernel, rows_kernel
-from ._spmm_csr_kernels import nnz_segment_panel_atomic_kernel
+from ._spmm_csr_kernels import nnz_segment_panel_atomic_kernel, shared_multipanel_kernel, multipanel_layout
 
 
 def output_has_internal_overlap(out):
@@ -44,8 +44,9 @@ def output_has_internal_overlap(out):
 def backend_caps(device):
     backend = common._backend_name()
     try:
-        target = triton.runtime.driver.active.get_current_target()
-        props = common._ACCEL.get_device_properties(device)
+        with common._ACCEL.device(device) if backend == "rocm" else nullcontext():
+            target = triton.runtime.driver.active.get_current_target()
+            props = common._ACCEL.get_device_properties(device)
     except (AttributeError, RuntimeError, NotImplementedError) as exc:
         raise NotImplementedError(f"cannot discover {backend} target capabilities: {exc}") from exc
     target_name = str(getattr(target, "backend", "unknown"))
@@ -80,6 +81,7 @@ def backend_caps(device):
         fp64_atomic=capability("supports_fp64_atomic", default=(
             True if backend == "rocm" and target_name == "hip" else
             int(getattr(props, "major", 0)) >= 6 if backend == "cuda" and target_name == "cuda" else None)),
+        shared_memory_per_block=int(property_value("shared_memory_per_block", "sharedMemPerBlock", default=0) or 0),
     )
 
 
@@ -138,6 +140,11 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
     counts = {"tile_rows": 0, "kparallel_rows": 0, "split_rows": 0, "panel_rows": 0}
     stats = dict(segment_count=0, reduction_levels=0, workspace_peak_bytes=0,
                  descriptor_peak_bytes_estimate=0, segment_batches=0)
+    multipanel_meta = {}
+    logical_output_copy_back = (algorithm in ("csr_shared_multipanel", "csr_row_panel", "csr_row_kparallel") and out is not None
+                           and (out.is_conj() or out.is_neg()))
+    if algorithm == "csr_shared_multipanel":
+        layouts, multipanel_meta = multipanel_layout(cfg, backend_caps(B.device))
     if algorithm == "csr_nnz_segment_panel_atomic":
         if out is not None and (out.is_conj() or out.is_neg()):
             raise ValueError("out must not be a lazy conjugate or negative view")
@@ -204,10 +211,14 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
         # Resolving lazy views is numerical input handling and remains inside run.
         A = prepared.data.resolve_conj().resolve_neg().contiguous()
         B = B.resolve_conj().resolve_neg()
-        C = out if out is not None and not fp32_output else (torch.empty_strided((m, n), (1, max(m, 1)), device=B.device, dtype=buffer_dtype)
+        C = out if out is not None and not fp32_output and not logical_output_copy_back else (torch.empty_strided((m, n), (1, max(m, 1)), device=B.device, dtype=buffer_dtype)
              if dense_layout == "col" else torch.empty((m, n), device=B.device, dtype=buffer_dtype))
         if algorithm in ("csr_split_nnz_reduce", "csr_adaptive_tile_split"):
             C.zero_()
+        if algorithm == "csr_shared_multipanel":
+            multipanel_compute_stride = tuple(C.stride())
+        if logical_output_copy_back:
+            stats["workspace_peak_bytes"] = C.numel() * C.element_size()
 
     def rows(row_ids, tile=False):
         size = m if row_ids is None else row_ids.numel()
@@ -225,7 +236,18 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
                 r, bk, bn, row_ids is not None, False, complex_input, acc, **launch)
 
     if m and n:
-        if algorithm == "csr_panel_staged_mixed":
+        if algorithm == "csr_shared_multipanel":
+            with phases.measure("compute_ms"):
+                compiled = shared_multipanel_kernel[(triton.cdiv(m, cfg["tile_rows"]),
+                                         triton.cdiv(n, cfg["panels"] * cfg["block_n"]))](
+                    _view(A), prepared.kernel_indices, prepared.kernel_indptr, _view(B), _view(C),
+                    m, n, *B.stride(), *C.stride(), cfg["tile_rows"], cfg["panels"], cfg["block_k"],
+                    cfg["block_n"], cfg["panel_accumulators"], cfg["staging"] == "shared",
+                    complex_input, acc, layouts, **launch)
+                from ._spmv_csr_kernels import _portfolio_compiled
+                _portfolio_compiled(compiled, algorithm)
+            counts["panel_rows"] = m
+        elif algorithm == "csr_panel_staged_mixed":
             with phases.measure("compute_ms"):
                 panel_staged_mixed_kernel[(triton.cdiv(m, cfg["tile_rows"]), triton.cdiv(n, cfg["tile_n"]))](
                     A, prepared.kernel_indices, prepared.kernel_indptr, B, C,
@@ -262,6 +284,12 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
             counts.update(tile_rows=short.numel(), kparallel_rows=medium.numel(), split_rows=long.numel())
             if long.numel():
                 _split(prepared, A, B, C, long, cfg, phases, stats, complex_input, acc, launch)
+    if logical_output_copy_back:
+        with phases.measure("compute_ms"):
+            # copy_ applies the destination's logical conjugate/negative bits;
+            # raw device pointer writes cannot preserve those view semantics.
+            out.copy_(C)
+            C = out
     if fp32_output:
         with phases.measure("compute_ms"):
             C = C.to(output_dtype)
@@ -281,6 +309,18 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
         meta.update(implementation_version=1, panel_load_nnz=cfg["panel_load_nnz"],
                     value_stage=cfg["value_stage"], execution_path="native_csr_staged_panel",
                     output_buffer="user_out" if out is not None else "direct_output")
+    if algorithm in ("csr_row_panel", "csr_row_kparallel"):
+        meta.update(execution_path=f"native_{algorithm}", input_conversion="on_load",
+                    output_conversion="copy_to_logical_view" if logical_output_copy_back else "none",
+                    output_buffer="temporary_for_lazy_out" if logical_output_copy_back else "user_out" if out is not None else "direct_output")
+    if algorithm == "csr_shared_multipanel":
+        meta.update(multipanel_meta, implementation_version=1, staging=cfg["staging"],
+                    execution_path="native_csr_shared_multipanel" if cfg["staging"] == "shared" else "native_csr_register_multipanel",
+                    shared_bytes=config_meta["shared_bytes"], barriers_per_chunk=2 if cfg["staging"] == "shared" else 0,
+                    loop_control="scalar_max_row_length", control_pointer_loads_per_cta=2 * cfg["tile_rows"],
+                    compute_c_stride=multipanel_compute_stride,
+                    output_conversion="copy_to_logical_view" if logical_output_copy_back else "none",
+                    output_buffer="temporary_for_lazy_out" if logical_output_copy_back else "user_out" if out is not None else "direct_output")
     meta.update(phases.results())
     if diagnostics:
         meta["diagnostics"] = {**counts, **stats, "config": dict(cfg),

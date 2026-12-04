@@ -33,11 +33,13 @@ SCRIPTS = [
     "run_flagsparse_performance.py",
     "run_flagsparse_pytest.py",
     "tests/test_spmv.py",
+    "tests/test_spmv_csr.py",
     "tests/test_spmv_coo.py",
     "tests/test_spmv_csc.py",
     "tests/test_spmv_bsr.py",
     "tests/test_spmv_bsr_scipy.py",
     "tests/test_spmm.py",
+    "tests/test_spmm_csr.py",
     "tests/test_spmm_csc.py",
     "tests/test_spmm_bsr.py",
     "tests/test_spmm_bell.py",
@@ -66,3 +68,5 @@ def test_script_help_runs(script):
     )
     combined = (proc.stdout or "") + (proc.stderr or "")
     assert "usage:" in combined.lower()
+    if script in ("tests/test_spmv_csr.py", "tests/test_spmv_coo.py", "tests/test_spmm_csr.py"):
+        assert "--exclude-raw" in combined

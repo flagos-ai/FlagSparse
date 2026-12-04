@@ -204,12 +204,15 @@ def sparse_work_metrics(*, operator, shape, nnz, dense_cols, a_dtype, rhs_dtype,
         return amount / (value * 1e6) if math.isfinite(value) and value > 0 else None
 
     return dict(metrics_model="spmx_logical_access_v1", metrics_time_basis="process_cpu_ms+gpu_ms",
+                metrics_gpu_time_basis="full_native_run_gpu_event",
+                metrics_traffic_kind="modeled_logical_access_not_measured_hbm",
+                metrics_excludes="cache_reuse,padding,execution_plan,scratch,atomics",
                 useful_flops=flops, sparse_input_bytes=sparse_bytes, rhs_gather_bytes=rhs_bytes,
                 output_write_bytes=output_bytes, logical_bytes=logical_bytes,
                 arithmetic_intensity=flops / logical_bytes if logical_bytes else None,
                 useful_gflops=rate(flops, ms), logical_gbs=rate(logical_bytes, ms),
                 gnnz_s=rate(work_nnz, ms), gpu_useful_gflops=rate(flops, gpu_ms),
-                gpu_logical_gbs=rate(logical_bytes, gpu_ms),
+                gpu_logical_gbs=rate(logical_bytes, gpu_ms), gpu_gnnz_s=rate(work_nnz, gpu_ms),
                 metrics_reason="" if rate(1, ms) is not None else "missing/nonpositive/nonfinite full-run time")
 
 

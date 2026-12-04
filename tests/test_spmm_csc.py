@@ -762,6 +762,13 @@ def main():
     vendor_short = fs_common._expected_vendor_sparse_short()
 
     fields = PERF_FIELDS + (TIMING_FIELDS if args.timing else [])
+    if args.perf_metrics:
+        from benchmark_utils import SPARSE_METRIC_FIELDS, regular_sparse_metrics
+        fields += SPARSE_METRIC_FIELDS
+        reference_options = dict(reference_gbs=args.reference_bandwidth_gbs,
+            bandwidth_source=args.reference_bandwidth_source, peak_gflops=args.reference_peak_gflops,
+            peak_source=args.reference_peak_source)
+        print("Metrics use full GPU event time and modeled logical accesses, NOT DRAM/HBM counters.")
     rows = []
     if args.csv_csc:
         Path(args.csv_csc).parent.mkdir(parents=True, exist_ok=True)
@@ -864,6 +871,12 @@ def main():
                                     run_cusparse,
                                     config=config,
                                 )
+                                if args.perf_metrics:
+                                    row.update(regular_sparse_metrics(row, operator="spmm_csc", shape=shape,
+                                        nnz=data.numel(), dtype=dtype, index_dtype=index_dtype,
+                                        dense_cols=dense_cols, op=op, reference_options=reference_options,
+                                        fallback_reason=("legacy FP16 benchmark promotes to FP32; use --type-combos for native FP16 metrics"
+                                                         if row.get("fallback_used") else None)))
                                 rows.append(row)
                                 _print_row(row, timing=args.timing)
                                 if writer:

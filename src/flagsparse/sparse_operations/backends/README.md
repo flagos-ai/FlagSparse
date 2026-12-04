@@ -1,6 +1,7 @@
 # Backend Triton Implementations
 
-Each directory owns the Triton operator source selected for one runtime:
+The shared operators live in `sparse_operations/`. These directories hold only
+deliberate per-backend overrides, selected by `_dispatch.install_overrides()`:
 
 | Runtime selector | Implementation directory |
 | --- | --- |
@@ -11,13 +12,12 @@ Each directory owns the Triton operator source selected for one runtime:
 | `ascend` | `ascend/` |
 | `xpu` | `xpu/` |
 
-Public imports remain stable. For example,
-`flagsparse.sparse_operations.spmv_csr` dispatches to exactly one of
-`backends/<backend>/spmv_csr.py` when the package is imported. This keeps the
-C API shims and existing Python callers on their original module paths while
-letting Triton read backend-owned source files.
+Public imports remain stable. If `backends/<backend>/spmv_csr.py` exists it
+shadows `flagsparse.sparse_operations.spmv_csr` at package import. Otherwise the
+shared source is used. No full operator copy is needed for launch tuning.
 
-The six directories start from the same compatible API baseline. Backend-specific
-launch tuning, lowering workarounds, and fallbacks belong in the selected
-directory, not in the public compatibility entry points. XPU is a separate
-implementation directory, but still requires validation on Kunlunxin hardware.
+Prefer capability-based constexpr variants, per-architecture profiles and shared
+policy helpers before a whole-file override. DCU/HIP CSR SpMV and SpMM use the
+shared policies with actual target wave width; their automatic selection and
+validation commands are documented in [DCU/HIP SpMV and SpMM](../../../../docs/DCU_HIP_SPMX.md).
+Architecture-specific measured profiles must not silently apply to other devices.

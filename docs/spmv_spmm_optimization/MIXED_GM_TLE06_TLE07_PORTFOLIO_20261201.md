@@ -1,5 +1,7 @@
 # Mixed GM 优先：Triton、FlagTree 0.6/0.7 多方向优化方案
 
+> 2026-12-03优先级更新：见[排除Raw后的复盘与路线](SPMV_NONRAW_PORTFOLIO_REVIEW_20261203.md)。本页保留原十方向设计与历史状态；当前暂停Raw主线，优先纯TL状态流/中长行调度及非Raw布局/真实复用。`portfolio_183044`已出现D1准确性PASS，三个Raw被Clang依赖阻断；不能再把四者统一写成未做硬件正确性测试，也不能称为已有性能收益。HCU Raw须区分0.7.0与0.7.1a1专用HIP适配。
+
 日期：2026-12-01。目标：`FlagSparse-main/zyq_sparse`；本次核查 HEAD 为 `3df0c16b3a3fe034812bacc02a6675eebd5ac4ba`。
 
 后续执行按[分批实施计划](MIXED_PORTFOLIO_EXECUTION_PLAN_20261201.md)推进：W0诊断/契约，W1四个直接与长尾独立候选，W2跨格式/协作，W3流水/hash等机制门槛。本文继续维护十方向总台账，实施文档不替代或删去任何方向。

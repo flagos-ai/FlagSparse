@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "graphs": [
+    {
+      "id": "amazon0601_mtx_full",
+      "path": "tests/data/amazon0601.mtx",
+      "format": "matrix_market",
+      "source_url": "https://sparse.tamu.edu/SNAP/amazon0601",
+      "input_kind": "adjacency",
+      "orientation": "row_to_col",
+      "directed": true,
+      "weight_mode": "unweighted",
+      "duplicate_policy": "deduplicate",
+      "self_loops": "keep",
+      "node_universe": "matrix_shape",
+      "id_namespace": "matrix_row_1based",
+      "expected_shape": [
+        403394,
+        403394
+      ],
+      "expected_stored_entries": 3387388,
+      "split": "development"
+    },
+    {
+      "id": "roadNet-TX_mtx_full",
+      "path": "tests/data/roadNet-TX.mtx",
+      "format": "matrix_market",
+      "source_url": "https://sparse.tamu.edu/SNAP/roadNet-TX",
+      "input_kind": "adjacency",
+      "orientation": "row_to_col",
+      "directed": false,
+      "weight_mode": "unweighted",
+      "duplicate_policy": "deduplicate",
+      "self_loops": "keep",
+      "node_universe": "matrix_shape",
+      "id_namespace": "matrix_row_1based",
+      "expected_shape": [
+        1393383,
+        1393383
+      ],
+      "expected_stored_entries": 1921660,
+      "split": "development"
+    }
+  ]
+}

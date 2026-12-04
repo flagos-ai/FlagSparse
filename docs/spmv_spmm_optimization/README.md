@@ -6,8 +6,11 @@
 
 | 文档 | 范围 | 当前状态 |
 |---|---|---|
+| [12.03 非Raw二次审查与防复发记录](NONRAW_STATIC_REVIEW_AND_REGRESSIONS_20261203.md) | 输出逻辑视图、指针类型透传、异常分类；历史SSA/layout/stride问题的固定检查与回归 | 确定问题已修复，静态检查完成；GPU编译与准确性仍待计算节点验收 |
+| [12.03 非Raw状态流、边界与多面板实施方案](NONRAW_STATE_BOUNDARY_MULTIPANEL_IMPLEMENTATION_PLAN_20261203.md) | 四个独立候选的状态、张量、同步、精度/路由契约；只排Raw的benchmark/pytest过滤；原测试及成本门槛 | 四候选、Raw过滤及原测试链路已源码接入；仅静态审查，硬件编译/正确性/收益待验收；保留旧算法与默认路由 |
+| [12.03 排除Raw的优化复盘与路线](SPMV_NONRAW_PORTFOLIO_REVIEW_20261203.md) | 官方CUDA/HCU Raw边界；十方向重新排序；纯TL状态流/边界表达、非Raw布局/面板复用、访存与调用成本 | 当前优先规划；仅文档更新，未修改算子；Raw保留对照，暂停作为主线 |
 | [12.01 Mixed多方向分批实施计划](MIXED_PORTFOLIO_EXECUTION_PLAN_20261201.md) | W0诊断与Raw契约；W1四独立候选；W2跨格式；W3流水/hash；原测试和泛化门槛 | W0/W1源码接入；原accuracy、compare、runner及包资源联动，硬件编译/正确性/性能待验证；W2/W3保持规划 |
-| [12.01 Mixed GM与TLE 0.6/0.7多方向方案](MIXED_GM_TLE06_TLE07_PORTFOLIO_20261201.md) | 十方向完整台账、矩阵结构泛化协议、TLE实测能力复盘、版本与公平验收 | 已分析180份代表case的nsys（带兼容警告）；第11–13节为当前总规划，十候选均未实现；每批须更新全部方向，局部两个候选不替代总规划，ncu不作为所有研发的前提 |
+| [12.01 Mixed GM与TLE 0.6/0.7多方向方案](MIXED_GM_TLE06_TLE07_PORTFOLIO_20261201.md) | 十方向完整台账、矩阵结构泛化协议、TLE实测能力复盘、版本与公平验收 | 四候选已源码接入；D1有准确性PASS，三个Raw受工具链阻断，无性能验收；当前调度以12.03非Raw复盘为准，十方向历史台账保留 |
 | [11.24 三组实验实际落地方案](SPMV_THREE_TRACK_EXECUTION_PLAN_20261124.md) | 直接算法配置消融、局部行重组/merge事件两个独立候选、局部性与开销诊断、原测试联动 | 两个独立算法与局部性诊断源码接入、静态检查完成；硬件编译/正确性/收益未验证；旧默认不变 |
 | [11.24 SpMV多方向理论与实践复盘规划](SPMV_PORTFOLIO_RESEARCH_PLAN_20261124.md) | 已验证方向深化、事件空间分解、局部重排、x局部性、结构复用及实验门槛 | 分析与研究计划；未修改算子，不以方案代替实机证据 |
 | [11.24 CSR SpMV 独立静态consumer融合](CSR_SPMV_FUSED_STATIC_PLAN_20261124.md) | 有界中行＋长行静态consumer融合，实际队列/任务粒度诊断 | 源码接入，硬件编译、准确性和性能待验收；保留旧static及默认路由 |

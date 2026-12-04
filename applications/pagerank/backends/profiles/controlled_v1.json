@@ -1,0 +1,6 @@
+{
+  "name": "controlled_v1",
+  "description": "Explicit controlled comparison candidates; auto remains the library default. Validate on the target device before interpreting compute precision.",
+  "vector": {"algorithm": "legacy_segbin", "config": {}},
+  "batch": {"algorithm": "csr_row_panel", "config": {}}
+}

@@ -39,7 +39,9 @@ def prepare_w1_raw():
     from importlib.metadata import version
     from pathlib import Path
     import hashlib
+    import json
     import shutil
+    import subprocess
     from . import _spmv_csr_config as policy
 
     reason = policy.portfolio_tle_reason("csr_warp_private_reduce")
@@ -80,9 +82,26 @@ def prepare_w1_raw():
         compiler_flags = ["-x", "cuda", "--cuda-device-only", "-emit-llvm", "-O2", "-S", "-", "-o", "-"]
     # This is a host handle, not an execution plan, and is config/dtype agnostic.
     function._flagsparse_raw_family = family
+    compiler_path = str(Path(shutil.which(compiler) or compiler).resolve())
+    compiler_version = subprocess.check_output(
+        [compiler_path, "--version"], text=True, stderr=subprocess.STDOUT
+    ).strip()
+    compiled_source_hash = hashlib.sha256(function.code.encode("utf-8")).hexdigest()
+    compile_identity = dict(source_sha256=compiled_source_hash,
+        flagtree_version=package_version, triton_version=triton.__version__,
+        compiler_path=compiler_path, compiler_version=compiler_version,
+        compiler_flags=compiler_flags, entry="flagsparse_w1_spmv", raw_family=family)
+    # ASTSource.hash consults constexpr.cache_key. A parameter-bound Raw
+    # handle is not a global dependency, so the dialect's global-source hash
+    # protocol alone cannot give it a stable source/toolchain identity.
+    function.cache_key = hashlib.sha256(json.dumps(
+        compile_identity, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
     environment = dict(compiler_tier="raw-warp", flagtree_api=f"{family}-raw-cuda",
         flagtree_version=package_version, triton_version=triton.__version__,
-        tle_module_path=runtime.__file__, raw_compiler=str(compiler),
+        tle_module_path=runtime.__file__, raw_compiler=compiler_path,
+        raw_compiler_version=compiler_version, raw_cache_key=function.cache_key,
+        raw_compiled_source_sha256=compiled_source_hash,
         raw_compiler_flags=compiler_flags,
         raw_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         raw_source_name=source.name, raw_source_path=str(source), raw_abi="global_address_space_1_single_entry",
@@ -130,13 +149,15 @@ def portfolio_raw_kernel(A, I, P, X, Y, COUNTERS, M, Z, XS, YS,
             tl.full((), MODE, tl.int32), tl.full((), Q, tl.int32),
             tl.full((), REUSE, tl.int32), tl.full((), FLUSH, tl.int32),
             tl.full((), CONJ, tl.int32), tl.full((), DIAGNOSTICS, tl.int32)]
+    # Raw call treats its function argument as a Python device-function handle;
+    # its builtin does not unwrap the kernel parameter's constexpr container.
     if FAMILY == 7:
         if DIAGNOSTICS:
-            _portfolio_raw_language.call(FUNCTION, args, output_indices=[4, 5])
+            _portfolio_raw_language.call(FUNCTION.value, args, output_indices=[4, 5])
         else:
-            _portfolio_raw_language.call(FUNCTION, args, output_indices=[4])
+            _portfolio_raw_language.call(FUNCTION.value, args, output_indices=[4])
     else:
-        _portfolio_raw_language.call(FUNCTION, args)
+        _portfolio_raw_language.call(FUNCTION.value, args)
 
 
 def launch_w1_raw(raw_function, data, indices, indptr_or_rows, x, out, *,
@@ -453,6 +474,222 @@ def nnz_local_reduce_atomic_kernel(A, I, P, X, Y, M, NNZ, XS, YS,
         tail = valid & ((pos + 1 == row_stops) | (pos + 1 == end))
         _nnz_local_write(Y, row, sr, si, tail, (row_starts >= begin) & (row_stops <= end),
                          YS, COMPLEX, BOUNDARY)
+
+
+@triton.jit
+def _owner_state_flush(Y, OWNER, VALID, RE, IM, YS,
+                       T: tl.constexpr, COMPLEX: tl.constexpr, DIAGNOSTICS: tl.constexpr):
+    lane = tl.arange(0, T)
+    previous = tl.maximum(lane - 1, 0)
+    following = tl.minimum(lane + 1, T - 1)
+    previous_owner = tl.gather(OWNER, previous, 0)
+    next_owner = tl.gather(OWNER, following, 0)
+    previous_valid = tl.gather(VALID, previous, 0)
+    next_valid = tl.gather(VALID, following, 0)
+    head = (lane == 0) | ~VALID | ~previous_valid | (OWNER != previous_owner)
+    tail = VALID & ((lane == T - 1) | ~next_valid | (OWNER != next_owner))
+    real = tl.where(VALID, RE, 0)
+    if COMPLEX:
+        imag = tl.where(VALID, IM, 0)
+        real, imag, _ = tl.associative_scan((real, imag, head), 0, _nnz_local_scan)
+    else:
+        real, _ = tl.associative_scan((real, head), 0, _rowgroup_segment_add)
+    # Masked-off lanes also have a valid base address; no negative sentinel math.
+    offset = tl.where(VALID, OWNER, 0).to(tl.int64) * tl.cast(YS, tl.int64)
+    if COMPLEX:
+        tl.atomic_add(Y + 2 * offset, real, tail, sem="relaxed")
+        tl.atomic_add(Y + 2 * offset + 1, imag, tail, sem="relaxed")
+    else:
+        tl.atomic_add(Y + offset, real, tail, sem="relaxed")
+    if DIAGNOSTICS:
+        return tl.sum(tail.to(tl.int64), 0)
+    return tl.full((), 0, tl.int64)
+
+
+@triton.jit
+def owner_state_stream_kernel(A, I, P, X, Y, COUNTERS, M, NNZ, XS, YS,
+                              T: tl.constexpr, BLOCKS: tl.constexpr,
+                              REUSE: tl.constexpr, FLUSH_CHUNK: tl.constexpr,
+                              COMPLEX: tl.constexpr, ACC: tl.constexpr,
+                              DIAGNOSTICS: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    begin = pid * (T * BLOCKS)
+    end = tl.minimum(begin + T * BLOCKS, tl.cast(NNZ, tl.int64))
+    lane = tl.arange(0, T).to(tl.int64)
+    position = begin + lane
+    valid = position < end
+    # Prologue consumes the first tile, not merely its row metadata.
+    owner = _nnz_local_owner(P, position, valid, 0, tl.cast(M, tl.int64) - 1, T)
+    row_end = tl.load(P + owner + 1, valid, 0).to(tl.int64)
+    partial_re, partial_im = _short_row_product(A, I, X, position, valid, XS, COMPLEX, ACC)
+    if DIAGNOSTICS:
+        searches = tl.sum(valid.to(tl.int64), 0)
+        rounds = tl.full((), 1, tl.int64)
+        flushes = tl.full((), 0, tl.int64)
+        runs = tl.full((), 0, tl.int64)
+        reused = tl.full((), 0, tl.int64)
+    # Only visit nonempty rounds. Every launched program has a nonempty prologue.
+    for block in range(1, tl.cdiv(end - begin, T)):
+        new_position = begin + block * T + lane
+        new_valid = new_position < end
+        if REUSE:
+            miss = new_valid & (~valid | (new_position >= row_end))
+        else:
+            miss = new_valid
+        located = _nnz_local_owner(P, new_position, miss, 0, tl.cast(M, tl.int64) - 1, T)
+        located_end = tl.load(P + located + 1, miss, 0).to(tl.int64)
+        new_owner = tl.where(new_valid, tl.where(miss, located, owner), 0)
+        new_end = tl.where(new_valid, tl.where(miss, located_end, row_end), 0)
+        changed = tl.sum(((valid != new_valid) | (valid & new_valid & (owner != new_owner))).to(tl.int32), 0) > 0
+        if FLUSH_CHUNK or changed:
+            emitted = _owner_state_flush(Y, owner, valid, partial_re, partial_im, YS,
+                                         T, COMPLEX, DIAGNOSTICS)
+            partial_re = tl.full((T,), 0, ACC)
+            if COMPLEX:
+                partial_im = tl.full((T,), 0, ACC)
+            if DIAGNOSTICS:
+                flushes += 1
+                runs += emitted
+        if DIAGNOSTICS:
+            searches += tl.sum(miss.to(tl.int64), 0)
+            reused += tl.sum((new_valid & ~miss).to(tl.int64), 0)
+            rounds += 1
+        # Flush uses OLD validity/owners before installing the next tile.
+        owner, row_end, valid = new_owner, new_end, new_valid
+        real, imag = _short_row_product(A, I, X, new_position, valid, XS, COMPLEX, ACC)
+        partial_re += real
+        if COMPLEX:
+            partial_im += imag
+    emitted = _owner_state_flush(Y, owner, valid, partial_re, partial_im, YS,
+                                 T, COMPLEX, DIAGNOSTICS)
+    if DIAGNOSTICS:
+        flushes += 1
+        runs += emitted
+        slot = tl.arange(0, 8)
+        counts = tl.where(slot == 0, searches, tl.where(slot == 1, rounds,
+                 tl.where(slot == 2, flushes, tl.where(slot == 3, runs,
+                 tl.where(slot == 4, runs * (2 if COMPLEX else 1), reused)))))
+        tl.store(COUNTERS + pid * 6 + slot, counts, slot < 6)
+
+
+@triton.jit
+def _rowboundary_heads(START, END, ROW_VALID, BEGIN, STOP, T: tl.constexpr):
+    lo = tl.maximum(START, BEGIN)
+    hi = tl.minimum(END, STOP)
+    active = ROW_VALID & (lo < hi)
+    # Only bounded local offsets are narrowed; global CSR pointers remain int64.
+    local_start = tl.where(active, lo - BEGIN, 0).to(tl.int32)
+    head = tl.histogram(local_start, num_bins=T, mask=active) > 0
+    pick = tl.minimum(tl.maximum(hi - BEGIN - 1, 0), T - 1).to(tl.int32)
+    return head, pick, active
+
+
+@triton.jit
+def rowboundary_stream_kernel(A, I, P, X, Y, COUNTERS, M, XS, YS,
+                              R: tl.constexpr, T: tl.constexpr,
+                              COMPLEX: tl.constexpr, ACC: tl.constexpr,
+                              DIAGNOSTICS: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    first = pid * R
+    row = first + tl.arange(0, R).to(tl.int64)
+    row_valid = row < M
+    start = tl.load(P + row, row_valid, 0).to(tl.int64)
+    end = tl.load(P + row + 1, row_valid, 0).to(tl.int64)
+    begin = tl.load(P + first).to(tl.int64)
+    stop = tl.load(P + tl.minimum(first + R, tl.cast(M, tl.int64))).to(tl.int64)
+    lane = tl.arange(0, T).to(tl.int64)
+    row_re = tl.zeros((R,), ACC)
+    if COMPLEX:
+        row_im = tl.zeros((R,), ACC)
+    if DIAGNOSTICS:
+        chunks = tl.full((), 0, tl.int64)
+        fragments = tl.full((), 0, tl.int64)
+    for base in range(begin, stop, T):
+        tile_end = tl.minimum(base + T, stop)
+        head, pick, active = _rowboundary_heads(start, end, row_valid, base, tile_end, T)
+        real, imag = _short_row_product(A, I, X, base + lane, base + lane < tile_end,
+                                       XS, COMPLEX, ACC)
+        if COMPLEX:
+            scan_re, scan_im, _ = tl.associative_scan((real, imag, head), 0, _nnz_local_scan)
+            row_im += tl.where(active, tl.gather(scan_im, pick, 0), 0)
+        else:
+            scan_re, _ = tl.associative_scan((real, head), 0, _rowgroup_segment_add)
+        row_re += tl.where(active, tl.gather(scan_re, pick, 0), 0)
+        if DIAGNOSTICS:
+            chunks += 1
+            fragments += tl.sum(active.to(tl.int64), 0)
+    if COMPLEX:
+        _csr_direct_store(Y, row, row_re, row_im, row_valid, YS, COMPLEX)
+    else:
+        _csr_direct_store(Y, row, row_re, tl.full((R,), 0, ACC), row_valid, YS, COMPLEX)
+    if DIAGNOSTICS:
+        rows = tl.sum(row_valid.to(tl.int64), 0)
+        empty = tl.sum((row_valid & (start == end)).to(tl.int64), 0)
+        slot = tl.arange(0, 8)
+        counts = tl.where(slot == 0, chunks, tl.where(slot == 1, fragments,
+                 tl.where(slot == 2, stop - begin, tl.where(slot == 3, rows,
+                 tl.where(slot == 4, empty, chunks * T)))))
+        tl.store(COUNTERS + pid * 6 + slot, counts, slot < 6)
+
+
+def run_nonraw_spmv(prepared, x, out, timing, phase):
+    """Independent native state/head kernels; diagnostics never allocate in normal runs."""
+    alg, cfg = prepared.alg, prepared.config
+    atomic = alg == "csr_owner_state_stream_atomic"
+    if alg not in ("csr_owner_state_stream_atomic", "csr_rowboundary_stream_reduce"):
+        raise ValueError(f"unrouted non-Raw CSR algorithm {alg}")
+    complex_input = prepared.data.is_complex()
+    component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
+    compute_dtype = (torch.complex128 if component == torch.float64 else torch.complex64) if complex_input else component
+    y = out if out is not None else torch.empty(prepared.n_rows, dtype=prepared.data.dtype, device=x.device)
+    extra = atomic and y.dtype != compute_dtype
+    width = (8 if component == torch.float64 else 4) * (2 if complex_input else 1)
+    programs = (triton.cdiv(prepared.data.numel(), cfg["block_nnz"] * cfg["blocks_per_program"])
+                if atomic else triton.cdiv(prepared.n_rows, cfg["rows_per_program"]))
+    diagnostics = _portfolio_counter_hook is not None
+
+    def compute():
+        data, vector = prepared.data.resolve_conj().resolve_neg(), x.resolve_conj().resolve_neg()
+        target = torch.empty(prepared.n_rows, dtype=compute_dtype, device=y.device) if extra else y
+        if atomic:
+            target.zero_()
+        counters = torch.empty((programs, 6), dtype=torch.int64, device=y.device) if diagnostics else None
+        view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+        if programs:
+            args = (view(data), prepared.kernel_indices, prepared.kernel_indptr,
+                    view(vector), view(target), counters, prepared.n_rows)
+            options = dict(COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                           T=cfg["block_nnz"], DIAGNOSTICS=diagnostics,
+                           num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
+            if atomic:
+                compiled = owner_state_stream_kernel[(programs,)](
+                    *args, data.numel(), vector.stride(0), target.stride(0),
+                    BLOCKS=cfg["blocks_per_program"], REUSE=cfg["owner_reuse"],
+                    FLUSH_CHUNK=cfg["flush_mode"] == "chunk", **options)
+            else:
+                compiled = rowboundary_stream_kernel[(programs,)](
+                    *args, vector.stride(0), target.stride(0), R=cfg["rows_per_program"], **options)
+            _portfolio_compiled(compiled, alg)
+        if diagnostics:
+            _portfolio_counter_hook(counters, alg)
+        if target is not y:
+            y.copy_(target)
+
+    _, compute_ms = phase(compute, timing)
+    return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
+        execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
+        execution_indptr_dtype=str(prepared.kernel_indptr.dtype).removeprefix("torch."),
+        plan_strategy="no_runtime_plan", descriptor_peak_bytes=0,
+        workspace_peak_bytes=prepared.n_rows * width if extra else 0,
+        diagnostic_workspace_bytes=programs * 6 * 8 if diagnostics else 0,
+        output_buffer_identity="compute_precision_buffer" if extra else "output",
+        initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",
+        output_conversion="final_copy_cast" if extra else "final_store",
+        compute_dtype=str(compute_dtype).removeprefix("torch."),
+        owner_reuse=cfg.get("owner_reuse"), flush_mode=cfg.get("flush_mode"),
+        blocks_per_program=cfg.get("blocks_per_program"), head_source="owner_state" if atomic else "row_boundary_histogram",
+        x_stride=tuple(x.stride()), y_stride=tuple(y.stride()),
+        uses_tle=False, uses_tle_raw=False, validation="hardware_unverified")
 
 
 def run_nnz_local_reduce(prepared, x, out, timing, phase):
@@ -1909,9 +2146,10 @@ def row_tile_real_kernel(
     FIXED_STEPS: tl.constexpr,
 ):
     """Real-only row tile without complex component bookkeeping."""
-    ridx = tl.program_id(0) * R + tl.arange(0, R)
     if POSITION_64:
-        ridx = ridx.to(tl.int64)
+        ridx = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+    else:
+        ridx = tl.program_id(0) * R + tl.arange(0, R)
     valid = ridx < N
     if INDEXED:
         row = tl.load(ROWS + ridx, valid, 0)
@@ -1931,7 +2169,7 @@ def row_tile_real_kernel(
     for step in tl.range(0, steps, num_stages=STAGES):
         pos = start[:, None] + step * V + lane[None, :]
         mask = valid[:, None] & (pos < end[:, None])
-        col = tl.load(CI + pos, mask, 0).to(tl.int64)
+        col = tl.load(CI + pos, mask, 0)
         value = tl.load(A + pos, mask, 0).to(ACC)
         vector = tl.load(X + col, mask, 0).to(ACC)
         acc += value * vector
@@ -2236,6 +2474,7 @@ def build_plan(prepared, config, adaptive):
 
 
 def compute(prepared, x, y, alg, config, plan=None):
+    from . import _spmv_csr_config as _csr_config
     m = prepared.n_rows
     if not m:
         return y
@@ -2358,25 +2597,11 @@ def compute(prepared, x, y, alg, config, plan=None):
                 avg_nnz = prepared.data.numel() / m
                 fixed_steps = 0
                 if alg == "row_tile" and rows is None:
-                    # On gfx936, short FP32 rows spanning several vector
-                    # loads benefit from a tile-local bound: a matrix-wide
-                    # maximum makes every tile execute the same masked tail.
-                    # Retain fixed bounds for one-load rows and 25-32 NNZ rows.
-                    if (
-                        prepared.data.dtype == torch.float32
-                        and prepared.max_row_nnz <= 32
-                        and (
-                            prepared.max_row_nnz <= c["lanes_per_row"]
-                            or prepared.max_row_nnz > 24
-                        )
-                    ) or (
-                        prepared.data.dtype == torch.float64
-                        and avg_nnz > 7.0
-                        and prepared.max_row_nnz <= 32
-                    ):
-                        fixed_steps = triton.cdiv(
-                            prepared.max_row_nnz, c["lanes_per_row"]
-                        )
+                    fixed_steps = _csr_config.hip_row_tile_fixed_steps(
+                        prepared.backend_caps, dtype=prepared.data.dtype,
+                        max_row_nnz=prepared.max_row_nnz, mean_row_nnz=avg_nnz,
+                        lanes_per_row=c["lanes_per_row"],
+                    )
                 row_tile_real_kernel[grid](
                     *launch_args,
                     INDEXED=rows is not None,
@@ -2384,9 +2609,11 @@ def compute(prepared, x, y, alg, config, plan=None):
                     V=c["lanes_per_row"],
                     STAGES=c["loop_num_stages"],
                     ACC=acc,
-                    POSITION_64=not (
-                        prepared.data.dtype == torch.float32
-                        and prepared.kernel_indptr.dtype == torch.int32
+                    POSITION_64=not _csr_config.hip_row_tile_uses_int32_positions(
+                        rows=prepared.n_rows, nnz=prepared.data.numel(),
+                        max_row_nnz=prepared.max_row_nnz,
+                        indptr_dtype=prepared.kernel_indptr.dtype,
+                        rows_per_program=c["rows_per_program"], lanes_per_row=c["lanes_per_row"],
                     ),
                     FIXED_STEPS=fixed_steps,
                     num_warps=c["num_warps"],

@@ -65,6 +65,8 @@ SPMV_CSR_NEW_ALGORITHMS = (
     "csr_storage_layout_reduce",
     "csr_warp_private_reduce",
     "csr_cursor_stream_atomic",
+    "csr_owner_state_stream_atomic",
+    "csr_rowboundary_stream_reduce",
 )
 SPMV_CSR_SUPPORTED_ALGORITHMS = _csr_config.ALGORITHMS
 SPMV_CSR_NEW_VALUE_DTYPES = (
@@ -1089,12 +1091,15 @@ def prepare_spmv_csr(
         op=op_code,
         index_fallback_policy=index_fallback_policy,
     )
-    prepared = _configure_spmv_route(prepared, requested_alg, config)
-    if (not transpose and requested_alg == "auto" and config is None
-          and _backend_name() == "cuda" and data.dtype in (torch.float16, torch.complex64)):
-        from . import _spmv_csr_transpose
-        prepared.non_gather_plan = _spmv_csr_transpose.make_plan(
-            kernel_indices, kernel_indptr, None, n_rows)
+    # Configuration can build the measured gfx936 NNZ plan, which launches
+    # kernels/events during prepare. Keep it on the input device as well as run.
+    with _spmv_device_context(data.device):
+        prepared = _configure_spmv_route(prepared, requested_alg, config)
+        if (not transpose and requested_alg == "auto" and config is None
+              and _backend_name() == "cuda" and data.dtype in (torch.float16, torch.complex64)):
+            from . import _spmv_csr_transpose
+            prepared.non_gather_plan = _spmv_csr_transpose.make_plan(
+                kernel_indices, kernel_indptr, None, n_rows)
     return remember_registered_inputs(prepared, original_inputs)
 
 
@@ -1558,16 +1563,15 @@ def _configure_spmv_route(prepared, alg, config=None):
         prepared.non_gather_plan = None
     requested = _csr_config.normalize_alg(alg)
     resolved = requested
-    if resolved == "auto":
-        # On gfx936 the row-tile kernel is the fastest validated no-preprocess
-        # route across the delivery matrix sweep. Keep legacy selection for the
-        # other backends, whose row-tile profiles have not been measured here.
-        resolved = (
-            "row_tile"
-            if _is_rocm_runtime()
-            else "legacy_" + _spmv_csr_default_backend()
-        )
     caps = _spmv_backend_caps(prepared.data.device)
+    if resolved == "auto":
+        resolved = _csr_config.select_auto_algorithm(
+            caps,
+            mean_row_nnz=prepared.data.numel() / max(prepared.n_rows, 1),
+            transpose=prepared.transpose,
+            legacy_default="legacy_" + _spmv_csr_default_backend(),
+            explicit_config=config is not None,
+        )
     _csr_config.validate_support(
         resolved,
         _spmv_op_to_name(prepared.op),
@@ -1598,7 +1602,7 @@ def _configure_spmv_route(prepared, alg, config=None):
     prepared.raw_function = raw_function
     if (
         resolved == "row_tile"
-        and caps.backend == "rocm"
+        and _csr_config.has_gfx936_profile(caps)
         and config is None
         and prepared.n_rows > 0
     ):
@@ -1693,8 +1697,7 @@ def _configure_spmv_route(prepared, alg, config=None):
     if (
         resolved == "row_tile"
         and config is None
-        and caps.backend == "rocm"
-        and caps.arch == "gfx936"
+        and _csr_config.has_gfx936_profile(caps)
         and not prepared.transpose
         and prepared.data.dtype in (torch.float32, torch.float64)
         and prepared.n_rows > 0
@@ -1724,7 +1727,7 @@ def _spmv_check_output(out, prepared, x, output_dtype=None):
         or out.shape != (prepared.n_cols if prepared.transpose else prepared.n_rows,)
     ):
         raise ValueError("out shape/dtype/device must match the CSR SpMV result")
-    strided_algorithms = ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_nnz_local_reduce_atomic", "csr_longrow_grid_atomic", "csr_longrow_queue_atomic", "csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_transpose_sharded_atomic", *_csr_config.SHORT_ROW_ALGORITHMS, *_csr_config.ROWQUEUE_ALGORITHMS, *_csr_config.COOPERATIVE_ALGORITHMS, *_csr_config.THREE_TIER_ALGORITHMS, *_csr_config.EXPERIMENT_ALGORITHMS, *_csr_config.ABC_ALGORITHMS, *_csr_config.PORTFOLIO_ALGORITHMS)
+    strided_algorithms = ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_nnz_local_reduce_atomic", "csr_longrow_grid_atomic", "csr_longrow_queue_atomic", "csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_transpose_sharded_atomic", *_csr_config.SHORT_ROW_ALGORITHMS, *_csr_config.ROWQUEUE_ALGORITHMS, *_csr_config.COOPERATIVE_ALGORITHMS, *_csr_config.THREE_TIER_ALGORITHMS, *_csr_config.EXPERIMENT_ALGORITHMS, *_csr_config.ABC_ALGORITHMS, *_csr_config.PORTFOLIO_ALGORITHMS, *_csr_config.NONRAW_ALGORITHMS)
     if not out.is_contiguous() and prepared.alg not in strided_algorithms:
         raise ValueError("out must be contiguous")
     if prepared.alg in strided_algorithms and out.numel() > 1 and out.stride(0) <= 0:
@@ -1898,6 +1901,14 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
         execution, plan, buckets = prepared, None, None
         process_ms = 0.0 if timing else None
 
+    if alg in _csr_config.NONRAW_ALGORITHMS:
+        from ._spmv_csr_kernels import run_nonraw_spmv
+        y, stats = run_nonraw_spmv(execution, x, out, timing, _spmv_phase)
+        stats["transpose_strategy"] = "per_run_csr_rebuild" if prepared.transpose else "none"
+        if timing:
+            stats["process_gpu_ms"] += process_ms or 0.0
+        return y, stats
+
     if alg in _csr_config.PORTFOLIO_ALGORITHMS:
         from ._spmv_csr_kernels import run_portfolio
         y, stats = run_portfolio(execution, x, out, timing, _spmv_phase)
@@ -1960,6 +1971,13 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
         if alg in SPMV_CSR_NEW_ALGORITHMS:
             from . import _spmv_csr_kernels as kernels
 
+            if alg in ("row_tile", "row_vector", "row_split_reduce", "row_adaptive_split"):
+                # Use the invocation's actual CSR (including transpose row
+                # lengths) for metadata, exactly as kernels.compute does.
+                runtime_info["compute_dtype"] = (
+                    "float32" if kernels.uses_native_rocm_fp32_accumulation(matrix)
+                    else _csr_config.compute_dtype(alg, matrix.data.dtype)
+                )
             y = (
                 out
                 if out is not None
@@ -2075,7 +2093,7 @@ def flagsparse_spmv_csr_run(
         if timing:
             _, phases, _ = execute(actual, diagnostics=True)
         spec = get_spmv_csr_algorithm_spec(actual.alg)
-        compute_dtype = _csr_config.compute_dtype(actual.alg, actual.data.dtype)
+        compute_dtype = phases.get("compute_dtype", _csr_config.compute_dtype(actual.alg, actual.data.dtype))
         scatter = _spmv_transpose_scatter_enabled(actual)
         non_gather = actual.non_gather_plan is not None and actual.alg_requested == "auto"
         if scatter:
@@ -2191,7 +2209,7 @@ def flagsparse_spmv_csr_run(
             meta.update(grid_capacity=phases["grid_capacity"], task_acquisition=phases["task_acquisition"])
             if timing:
                 meta.update({key: phases[key] for key in ("init_ms", "producer_ms", "consumer_ms", "finish_ms")})
-        if actual.alg in _csr_config.ABC_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS:
+        if actual.alg in _csr_config.ABC_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS + _csr_config.NONRAW_ALGORITHMS:
             meta.update(execution_path="native_" + actual.alg)
             meta.update(phases)
         if actual.alg in _csr_config.EXPERIMENT_ALGORITHMS:
@@ -2260,7 +2278,7 @@ def flagsparse_spmv_csr(
     timing=False,
     out_dtype=None,
 ):
-    """Native CSR SpMV; auto preserves the existing backend default algorithm.
+    """Native CSR SpMV; auto selects the backend and wave-aware default algorithm.
 
     ``out_dtype`` (or ``out.dtype``) selects the cuSPARSE mixed outputs: float16 /
     bfloat16 -> float32, int8 -> int32 or float32. A real matrix times a complex
@@ -2278,10 +2296,11 @@ def flagsparse_spmv_csr(
     ):
         if alg is not None or config is not None or use_opt is not None:
             raise ValueError("alg/config/use_opt do not apply to mixed-precision SpMV")
-        y = _mixed_spmx.spmv_csr_mixed(
-            data, indices, indptr, x, shape, op=op, transpose=transpose,
-            out=out, out_dtype=out_dtype, return_time=bool(return_time or return_meta),
-        )
+        with _spmv_device_context(data.device):
+            y = _mixed_spmx.spmv_csr_mixed(
+                data, indices, indptr, x, shape, op=op, transpose=transpose,
+                out=out, out_dtype=out_dtype, return_time=bool(return_time or return_meta),
+            )
         if not (return_time or return_meta):
             return y
         y, elapsed = y

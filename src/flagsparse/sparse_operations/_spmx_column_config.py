@@ -21,10 +21,11 @@ DTYPES = _csr_policy.DTYPES
 COO_MIXED_ALGORITHMS = ("coo_stream_prefetch_mixed", "coo_stream_panel_prefetch_mixed")
 COO_RUNCLASS_ALGORITHMS = ("coo_runclass_atomic", "coo_runclass_panel_atomic")
 COO_OWNER_ALGORITHMS = ("coo_owner_stream_atomic",)
+COO_OWNER_STATE_ALGORITHMS = ("coo_owner_state_stream_atomic",)
 COO_ALGORITHMS = ("coo_segmented_atomic", "coo_rowrun_subgroup",
                   "coo_segmented_panel_atomic", "coo_rowrun_panel",
                   "coo_segmented_stream_atomic", "coo_segmented_stream_panel_atomic", *COO_MIXED_ALGORITHMS,
-                  *COO_RUNCLASS_ALGORITHMS, *COO_OWNER_ALGORITHMS)
+                  *COO_RUNCLASS_ALGORITHMS, *COO_OWNER_ALGORITHMS, *COO_OWNER_STATE_ALGORITHMS)
 COO_ARCH_PROFILES = {}
 COO_BACKEND_PROFILES = {name: {} for name in _csr_policy.BACKENDS}
 
@@ -90,6 +91,65 @@ def _resolve_coo_owner_config(alg, dtype, caps, overrides):
                      implementation_path="tle_raw_cuda_owner_stream", timing_contract_version=2)
 
 
+def _resolve_coo_owner_state_config(alg, dtype, caps, overrides):
+    """Pure Triton owner state; COO FP32 retains native FP32 accumulation."""
+    if dtype not in DTYPES:
+        raise TypeError(f"{alg} does not support {dtype}")
+    if (caps.backend not in _csr_policy.BACKENDS or not caps.legal_num_warps
+            or not caps.subgroup_width or not caps.max_threads_per_block):
+        raise _csr_policy.BackendCapabilityUnavailable("COO state-stream launch capabilities unknown")
+    required = ("int64", "reduction", "scan",
+                "fp64_atomic" if dtype in ("float64", "complex128") else "fp32_atomic")
+    if dtype in ("float64", "complex128"):
+        required += ("fp64",)
+    for feature in required:
+        if getattr(caps, feature) is not True:
+            raise _csr_policy.BackendCapabilityUnavailable(f"COO state-stream {feature} capability unavailable or unknown")
+    legal = tuple(w for w in caps.legal_num_warps if w * caps.subgroup_width <= caps.max_threads_per_block)
+    if not legal:
+        raise _csr_policy.BackendCapabilityUnavailable("no legal COO state-stream launch")
+    cfg = dict(block_nnz=64, blocks_per_program=4,
+               num_warps=max((w for w in legal if w <= 2), default=min(legal)),
+               num_stages=1, flush_mode="change")
+
+    def validate(candidate):
+        if set(candidate) != set(cfg):
+            raise ValueError("unsupported COO state-stream configuration fields")
+        for key in ("block_nnz", "blocks_per_program", "num_warps", "num_stages"):
+            if type(candidate[key]) is not int:
+                raise ValueError(f"{key} must be an integer")
+        if candidate["block_nnz"] not in (32, 64, 128):
+            raise ValueError("block_nnz must be 32, 64 or 128")
+        if candidate["blocks_per_program"] not in (1, 2, 4, 8):
+            raise ValueError("blocks_per_program must be 1, 2, 4 or 8")
+        if candidate["num_warps"] not in legal or candidate["num_stages"] != 1:
+            raise ValueError("illegal COO state-stream launch")
+        if candidate["flush_mode"] not in ("change", "chunk"):
+            raise ValueError("flush_mode must be change or chunk")
+
+    source, rejected = "conservative", []
+    for origin, profile in (("backend", COO_BACKEND_PROFILES.get(caps.backend, {}).get(alg, {})),
+                            ("architecture", COO_ARCH_PROFILES.get((caps.backend, caps.arch), {}).get(alg, {}))):
+        candidate = dict(cfg, **profile)
+        try:
+            validate(candidate)
+        except ValueError as exc:
+            rejected.append(f"{origin}: {exc}")
+        else:
+            cfg = candidate
+            if profile:
+                source = origin
+    if overrides is not None:
+        candidate = dict(cfg, **overrides)
+        validate(candidate)
+        cfg, source = candidate, "explicit" if overrides else source
+    return cfg, dict(backend=caps.backend, target=caps.target, arch=caps.arch,
+                     config=cfg, config_source=source, rejected_profiles=rejected,
+                     validation="hardware_unverified", implementation_version=1,
+                     implementation_path="triton_owner_state_stream", uses_tle_raw=False,
+                     timing_contract_version=2)
+
+
 def _validate_mixed_coo_config(cfg, caps, fields):
     if set(cfg) != fields:
         raise ValueError("unsupported mixed COO configuration fields")
@@ -116,6 +176,10 @@ def resolve_coo_config(alg, dtype, caps, config=None, n=1):
         raise ValueError(f"unknown COO extension {alg!r}")
     if config is not None and not isinstance(config, dict):
         raise TypeError("config must be a dictionary")
+    if alg in COO_OWNER_STATE_ALGORITHMS:
+        if n != 1:
+            raise ValueError("COO state-stream requires one RHS column")
+        return _resolve_coo_owner_state_config(alg, dtype, caps, config)
     if alg in COO_OWNER_ALGORITHMS:
         if n != 1:
             raise ValueError("COO owner-stream is a SpMV algorithm and requires one RHS column")

@@ -1,0 +1,222 @@
+# PageRank / PPR 实验模块
+
+本模块提供图审计、独立 FP64 参考、PageRank/PPR 求解、FlagSparse CSR SpMV/SpMM 接入、六组精度、缩放与固定切换、结果记录及等质量汇总。
+
+**求解器不依赖 FlagSparse 内部实现。** `pagerank.py` 只调用 `SparseProduct.apply(rhs, out=...)` 和原问题检查器。FlagSparse 的算法名、公共 prepare/run 调用、索引和设备处理都在 `backends/flagsparse_backend.py` 中。算法优化后重新做接入回归；不需要在 PageRank 公式中添加算法分支。
+
+## 1. 从哪个目录、用哪个环境执行
+
+所有命令在 **FlagSparse-main 仓库根目录** 执行。输出目录必须不存在或为空，重复实验请换目录，程序不会静默覆盖旧结果。
+
+CPU 图处理/参考需要 NumPy、SciPy；测试需要 pytest。真实求解器的 CPU 验证还需要 CPU torch。FlagSparse 运行使用目标 CUDA/DCU 节点已经配置好的 torch、Triton/FlagTree 和驱动环境，不用 CPU 示例环境代替 GPU 环境。
+
+```bash
+python -m pip install -r applications/pagerank/requirements-cpu.txt
+python -m pip install -e . --no-deps --no-build-isolation
+python -m applications.pagerank --help
+```
+
+第二行将当前库加入所用解释器的搜索路径；要求已有 setuptools/wheel，且不负责安装GPU依赖。CPU `audit/reference` 无需安装 FlagSparse 或 torch。不要从外层带有 `flagsparse.py` 的目录启动，适配器会检查导入是否来自当前仓库的 `src/flagsparse`。
+
+本次开发已建立工作区独立环境 `../.venv-pagerank`，包含 CPU torch、SciPy，并继承现有 pytest。在本机 PowerShell 可将命令中的 `python` 换成：
+
+```powershell
+& '..\.venv-pagerank\Scripts\python.exe' -m applications.pagerank --help
+```
+
+这是 CPU 验证环境，不是已配置好的 FlagSparse GPU 环境。
+
+## 2. 先检验代码与数据
+
+不依赖GPU的测试：
+
+```bash
+python -m pytest -c applications/pagerank/pytest.ini applications/pagerank/tests/cpu -q
+```
+
+实际 torch 求解器在CPU上的测试：
+
+```bash
+python -m pytest -c applications/pagerank/pytest.ini applications/pagerank/tests/solver_cpu -q
+```
+
+全部应用测试（设备不具备条件时，GPU模块明确skip）：
+
+```bash
+python -m pytest -c applications/pagerank/pytest.ini applications/pagerank/tests -q
+```
+
+GPU接入测试必须在目标环境运行；**全部skip不代表GPU通过**。测试覆盖六精度、空行、不同RHS、别名拒绝、SpMM B=1/8/7/33、尾列及PPR单步对照：
+
+```bash
+python -m pytest -c applications/pagerank/pytest.ini applications/pagerank/tests/gpu -q
+```
+
+审计本地两张开发图，并独立计算小图参考：
+
+```bash
+python -m applications.pagerank audit --manifest applications/pagerank/configs/graphs_local.json --output results/pagerank/audit_local
+python -m applications.pagerank reference --config applications/pagerank/configs/pr_cpu_smoke.json --output results/pagerank/reference_tiny
+python -m applications.pagerank reference --matrix tests/data/amazon0601.mtx --output results/pagerank/reference_amazon
+```
+
+输入约定：MTX中的 `A[i,j]` 默认为 i→j；生成 `P=(D^-1 A)^T`，dangling 来自原邻接的出度。`--orientation col_to_row` 可显式指定另一种输入约定。默认无权图，保留非负权重时加 `--weighted`。负权、复数、非方阵、NaN/Inf明确拒绝；对称MTX仅展开一次，矩阵shape中的孤点保留。
+
+## 3. 选择 FlagSparse 算法：默认、指定、全部
+
+`--operator` 选择应用使用的乘法形式：
+
+| 选项 | 实际调用 | 用途 |
+|---|---|---|
+| `spmv` | CSR SpMV | 普通PageRank |
+| `spmm` | CSR SpMM；B=1仍是二维SpMM | 批量个性化PageRank |
+| `columnwise_spmv` | 逐列调用CSR SpMV，打包和回填成本计入执行 | 与同一批PPR的SpMM对照 |
+
+`--alg` 的语义：
+
+| 选项 | 行为 |
+|---|---|
+| `auto` 或 `default`，未指定时也是auto | 原样使用FlagSparse库的默认路线，不被profile悄悄改成另一算法 |
+| `legacy_segbin` 等名字 | 只请求这个算法 |
+| `row_tile,row_vector` 等逗号列表 | 各算法分别运行，不根据结果选最快后隐藏其余结果 |
+| `all` | 枚举该算子的全部公开注册算法；逐项记录支持、执行错误或数值失败，不只挑当前dtype支持者 |
+
+查看运行版本的注册名称：
+
+```bash
+python -m applications.pagerank algorithms --operator spmv --device cuda:0
+python -m applications.pagerank algorithms --operator spmm --device cuda:0
+```
+
+列表是支持声明，不能代替真实设备运行。部分算法有硬件或编译依赖；注册存在并不保证当前设备可用。
+
+先用 `smoke` 验证乘法API。它复用同一product，以不同输入对照CPU对已量化输入的FP64乘法，检查输出身份和输入不变；保存原始输入误差与量化输入误差。其调用墙钟仅作接入诊断，不是正式kernel性能成绩。
+
+```bash
+python -m applications.pagerank smoke --synthetic tiny4 --operator spmv --alg auto --precisions fp32,fp64 --output results/pagerank/smoke_mv_auto
+python -m applications.pagerank smoke --synthetic tiny4 --operator spmv --alg legacy_segbin --precisions all --output results/pagerank/smoke_mv_segbin
+python -m applications.pagerank smoke --synthetic tiny4 --operator spmv --alg all --precisions fp32,fp64 --output results/pagerank/smoke_mv_all
+python -m applications.pagerank smoke --synthetic tiny4 --operator spmm --alg csr_row_panel --precisions all --personalization random --batch-sizes 1,8,7,33 --output results/pagerank/smoke_mm_panel
+python -m applications.pagerank smoke --synthetic tiny4 --operator spmm --alg all --precisions fp32,fp64 --batch-sizes 8 --output results/pagerank/smoke_mm_all
+```
+
+`--algorithm-config` 接受JSON对象，仅允许配一个显式算法；不允许配auto/all，以免参数被忽略或对不同算法含义不一致。复杂参数建议写到后端profile，应用示例见 `backends/profiles/controlled_v1.json`。profile仅提供匹配算法的配置，不改变 `--alg auto` 的含义。
+
+## 4. 运行完整 PageRank 链路
+
+首次建议从小图、常规精度开始：
+
+```bash
+python -m applications.pagerank run --synthetic tiny4 --operator spmv --alg legacy_segbin --precisions fp32,fp64 --repeat 2 --output results/pagerank/pr_tiny
+```
+
+真实Amazon图，指定/默认/全算法都能通过同一入口选择：
+
+```bash
+python -m applications.pagerank run --matrix tests/data/amazon0601.mtx --operator spmv --alg auto --precisions fp32,fp64 --output results/pagerank/pr_amazon_auto
+python -m applications.pagerank run --matrix tests/data/amazon0601.mtx --operator spmv --alg legacy_segbin --precisions all --output results/pagerank/pr_amazon_six
+python -m applications.pagerank run --synthetic tiny4 --operator spmv --alg all --precisions fp32,fp64 --repeat 1 --output results/pagerank/pr_tiny_all
+```
+
+全算法扫描建议先小图、再真图。不同算法可能累加精度不同；所有记录保留请求路线、可获得的解析路线和精度声明，未知实际累加分支不会伪装成已验证。`--checker-alg` 单独控制在线FP64检查器，默认auto；候选算法的配置不会传给检查器。
+
+没有GPU环境时，可以先用CPU诊断后端走完同一solver与结果链路：
+
+```bash
+python -m applications.pagerank run --config applications/pagerank/configs/cpu_demo.json --output results/pagerank/cpu_demo --save-scores
+```
+
+`--backend torch --device cpu` 仅支持FP32/FP64稀疏CSR，不将大图转稠密，也不在FlagSparse失败时自动接管。CPU成绩标为 `CPU_SOLVER`，不能冒充GPU性能。
+
+## 5. 批量 PPR：相同查询比较 SpMM 与 SpMV
+
+普通PR默认均匀初值和均匀v；PPR默认固定种子查询，所有迭代使用相同V。`--personalization random` 构造不同的、归一化的概率列；随机仅发生在输入生成时，之后rank由迭代更新。固定seed保证不同B使用同一查询序列的前B列。`--seed-nodes` 按图的ID规则解释：MTX默认1based，内置图默认0based。
+
+```bash
+python -m applications.pagerank run --matrix tests/data/amazon0601.mtx --operator spmm --alg csr_row_panel --precisions fp32,fp64,fp16_fp32,bf16_fp32 --personalization random --batch-sizes 1,8,32 --seed 42 --output results/pagerank/ppr_pair/spmm
+python -m applications.pagerank run --matrix tests/data/amazon0601.mtx --operator columnwise_spmv --alg legacy_segbin --precisions fp32,fp64,fp16_fp32,bf16_fp32 --personalization random --batch-sizes 1,8,32 --seed 42 --output results/pagerank/ppr_pair/spmv
+```
+
+两种方式采用相同查询、初值、检查周期和整批终止规则；全部列满足原问题残差才通过。逐列SpMV的连续缓冲打包、回填包含在其执行时间里。B较大时CPU/GPU内存也会增长，OOM保留为失败记录。
+
+也提供成对配置：`ppr_spmm_fixed.json` 与 `ppr_columnwise_spmv_fixed.json`。这两份默认使用小图随机查询，除实验ID和乘法形式之外配置相同；真实图使用上面的命令或修改manifest。
+
+## 6. 低精度、混合精度和固定切换
+
+| 名称 | P/RHS | 乘法输出 | 持久状态 |
+|---|---|---|---|
+| fp64 | FP64 | FP64 | FP64 |
+| fp32 | FP32 | FP32 | FP32 |
+| fp16_fp16 | FP16 | FP16 | FP32 |
+| fp16_fp32 | FP16 | FP32 | FP32 |
+| bf16_bf16 | BF16 | BF16 | FP32 |
+| bf16_fp32 | BF16 | FP32 | FP32 |
+
+输入/输出类型不等于累加类型；后者由具体实现决定并单独记录。
+
+以下为先低精度、10轮后FP32、40轮后FP64的完整求解。若提前通过质量检查，会直接结束；切换不会重新初始化rank。
+
+```bash
+python -m applications.pagerank run --matrix tests/data/amazon0601.mtx --operator spmv --alg legacy_segbin --start-precision fp16_fp32 --switches 10:fp32,40:fp64 --scale 1024 --output results/pagerank/pr_switch
+python -m applications.pagerank run --synthetic tiny4 --backend torch --device cpu --start-precision fp32 --switches 10:fp64 --scale 1024 --repeat 1 --output results/pagerank/cpu_switch
+```
+
+`--scale` 使用 `z=s*r`，更新与残差都使用对应尺度；默认1。`--scale n` 是显式实验选项，不保证适合所有图，尤其尖峰PPR可能溢出。发现非有限值会记录失败，不悄悄归一化或改精度。FP64阶段的矩阵和V来自原始母版，状态升级后继续迭代。
+
+默认α=0.85，目标L1误差 `1e-6`，每5轮检查，最多200轮。可用 `--alpha --epsilon --check-every --max-iter` 修改；所有对照需使用同一质量协议。默认初值检查可返回0轮；`--no-initial-check` 必须对整组实验一致使用。
+
+## 7. 输出、计时和结果解读
+
+每次运行保存：
+
+- `run.json`、`environment.json`、`tracked_changes.patch`、`application_source.zip`：配置、代码指纹、依赖、设备与工作树身份；归档本次应用源码，指定profile时另存其快照。
+- `graphs.json`、`queries.json`、`references/`：来源、处理规则、图/查询哈希、独立参考分数和真实残差。
+- `backend.jsonl`：逐case的公共路线报告、精度声明和准备开销。实际累加精度无法独立证明时为unknown。
+- `application.jsonl` / `application.csv`：每次求解的时间、轮数、误差、残差、质量、失败状态和切换记录。
+- `checkpoints.jsonl`、`ppr_columns.jsonl/csv`：检查点轨迹与逐列质量；某列失败不伪造其他列的状态。
+- `failures.jsonl`：实际错误及traceback。启动环境失败写 `startup_failure.json`。
+- `solutions/`：加 `--save-scores` 时保存概率尺度的最终分数。
+- `run_timing.json`：整条命令墙钟和代码是否在运行期间变化。
+
+`solve_wall_ms` 包括RHS转换、乘法、PR更新、检查、同步、切换和输出尺度还原；setup、CPU独立参考、最终离线复核另计。`setup_plus_first_solve_ms` 是准备加第一遍求解，不冒称隔离进程测出的冷启动时间。`smoke` 是正确性接入诊断，不能作为正式性能结论。
+
+| 状态 | 意义与下一步 |
+|---|---|
+| PASS | 在线停止和独立离线质量均通过 |
+| MAX_ITER / QUALITY_FAIL | 质量未达标；查看残差/误差，低精度可能停滞，不自动说明程序实现有bug |
+| NONFINITE | 产生NaN/Inf；先查缩放范围和精度，再查看输入/算子 |
+| UNSUPPORTED | 已确认不满足该后端/算法/类型请求，无替代路线 |
+| ERROR | 参数、环境、编译或执行故障，保留traceback；注册支持不代表执行成功 |
+| OOM | 资源不足；保留case，按图/批宽/精度副本分析 |
+
+退出码0：至少有成功case，且没有错误/质量失败；全算法扫描中的已确认UNSUPPORTED仍保留但不单独导致失败。退出码2：配置/环境/运行/质量失败，或显式请求不支持、没有成功case、运行时代码发生变化。`--fail-fast` 在首个出现非PASS的case结束后停止后续扫描；该case已完成的重复仍保留。
+
+汇总同一算子的FP32基线：
+
+```bash
+python -m applications.pagerank summarize --input results/pagerank/pr_amazon_six --output results/pagerank/summary_pr
+```
+
+以逐列SpMV的FP32作为成对PPR基线：
+
+```bash
+python -m applications.pagerank summarize --input results/pagerank/ppr_pair --baseline-mode columnwise_spmv --baseline-alg legacy_segbin --baseline-precision fp32 --output results/pagerank/summary_ppr
+```
+
+如已安装matplotlib，加 `--plots` 导出时间柱状图和残差轨迹的PNG/SVG。默认输出 `summary.csv/json/md`。只对图、查询、质量/检查协议、代码和环境身份匹配，且所有登记重复均通过的case计算中位时间加速比；不完整记录或基线有歧义时显示N/A，失败覆盖始终保留。CPU只生成诊断比较。
+
+正式论文实验还需要冻结未用于调参的测试图、在目标GPU运行、统计真实精度/性能和平台差异。当前代码和CPU测试通过不等于这些实验成绩已经取得；真实GPU能力以该节点实际执行的smoke、pytest与run结果为准。
+
+## 8. 文件维护边界
+
+| 文件 | 责任 |
+|---|---|
+| graph_loader.py / inputs.py / reference.py | CPU数据、固定输入和独立数学参考 |
+| interfaces.py / models.py | 稳定计算协议与数值数据结构 |
+| pagerank.py / precision_policy.py | 迭代、停止、缩放和精度调度 |
+| columnwise_product.py | 与厂商无关的逐列乘法组合 |
+| checkers.py | 原问题在线检查，不了解FlagSparse内部 |
+| backends/flagsparse_backend.py | 唯一调用FlagSparse公共API的适配实现 |
+| config.py / benchmark.py / results.py | 配置、装配、时间边界、输出和配对 |
+
+改算法时优先运行应用GPU契约测试；改求解状态机时运行solver_cpu；改数据规则时运行cpu图/参考测试。注册列表与实际运行失败都要记录，不能为了测试通过静默切换算法。

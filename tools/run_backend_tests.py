@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import subprocess
@@ -49,9 +50,39 @@ def backend_choices() -> list[str]:
     return sorted(path.parent.name for path in SUITES_DIR.glob("*/suite.json"))
 
 
+def resolve_backend(requested: str) -> str:
+    """Resolve aliases/auto without treating HIP's torch.cuda API as NVIDIA."""
+    aliases = {"hip": "rocm", "dcu": "rocm", "metax": "maca", "mthreads": "musa"}
+    if requested != "auto":
+        return aliases.get(requested, requested)
+    override = os.environ.get("FLAGSPARSE_BACKEND", "").strip().lower()
+    if override:
+        backend = aliases.get(override, override)
+        if backend not in backend_choices():
+            raise ValueError(f"unsupported FLAGSPARSE_BACKEND={override!r}")
+        return backend
+    source = str(ROOT / "src")
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    try:
+        common = importlib.import_module("flagsparse.sparse_operations._common")
+        backend = aliases.get(common._backend_name(), common._backend_name())
+    except ImportError:
+        # The environment checker will give a precise missing Triton error.
+        try:
+            torch = importlib.import_module("torch")
+        except ImportError as exc:
+            raise ValueError("auto detection requires the target PyTorch runtime; use --backend for a dry run") from exc
+        backend = "rocm" if getattr(torch.version, "hip", None) else "cuda"
+    if backend not in backend_choices():
+        raise ValueError(f"no test profile for detected backend {backend!r}")
+    return backend
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True, choices=backend_choices())
+    parser.add_argument("--backend", default="auto", choices=["auto", "hip", "dcu", *backend_choices()])
+    parser.add_argument("--dry-run", action="store_true", help="Print the resolved command without requiring or executing a GPU runtime.")
     parser.add_argument(
         "--phase", choices=("accuracy", "benchmark", "both"), default="accuracy"
     )
@@ -78,7 +109,10 @@ def main() -> int:
     )
     args, extra = parser.parse_known_args()
 
-    suite = load_suite(args.backend)
+    try:
+        suite = load_suite(resolve_backend(args.backend))
+    except ValueError as exc:
+        parser.error(str(exc))
     runner_phase = "performance" if args.phase == "benchmark" else args.phase
     command = [
         sys.executable,
@@ -109,6 +143,31 @@ def main() -> int:
         f"capi={suite['capi_backend']} buildable={suite['capi_buildable']}",
         flush=True,
     )
+    if args.dry_run:
+        print(json.dumps({"command": command, "FLAGSPARSE_BACKEND": env["FLAGSPARSE_BACKEND"]}, indent=2))
+        return 0
+    if suite["backend"] in ("cuda", "rocm"):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from run_flagsparse_pytest import _base_env, parse_gpus
+
+        gpu_ids = parse_gpus(args.gpus or "0")
+        for gpu_id in gpu_ids:
+            try:
+                child_env = _base_env(ROOT, gpu_id, source_env=env)
+            except ValueError as exc:
+                parser.error(str(exc))
+            # Checking only the parent permits --gpus 999 to produce an all-SKIP
+            # accuracy run. Probe the exact mask each worker will inherit.
+            check = [sys.executable, str(ROOT / "tools/ci/check_gpu_environment.py"),
+                     "--require-hip" if suite["backend"] == "rocm" else "--require-cuda",
+                     "--require-triton"]
+            if args.results_dir:
+                name = "gpu_environment.json" if len(gpu_ids) == 1 else f"gpu_environment_{gpu_id}.json"
+                check.extend(("--metadata", str(Path(args.results_dir) / name)))
+            result = subprocess.run(check, cwd=ROOT, env=child_env, check=False)
+            if result.returncode:
+                return result.returncode
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
 
 

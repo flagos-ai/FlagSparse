@@ -27,6 +27,8 @@ Wrapper options:
 All arguments after -- are passed verbatim to the Python entry, without eval.
 The runner gets a job-specific --results-dir unless one was supplied explicitly.
 Use --entry tests/test_spmv_csr.py (etc.) to run a benchmark directly.
+An explicit CLANG environment variable is forwarded to the container for TLE Raw;
+its executable is checked inside the container. No compiler is installed or selected by this wrapper.
 HELP
 }
 
@@ -102,6 +104,10 @@ gpu_env=()
 if [[ ${CUDA_VISIBLE_DEVICES+x} ]]; then
     gpu_env+=(--env "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES")
 fi
+if [[ -n ${CLANG:-} ]]; then
+    # This can name a container-only path; do not test it on the host.
+    gpu_env+=(--env "CLANG=$CLANG")
+fi
 # Forward only the explicit external-matrix accuracy opt-in through --cleanenv.
 if [[ -n ${FLAGSPARSE_SPMV_CSR_MTX_DIR:-} ]]; then
     [[ -d "$FLAGSPARSE_SPMV_CSR_MTX_DIR" ]] || die "External CSR matrix directory does not exist"
@@ -122,6 +128,19 @@ shift 5
 source "$venv/bin/activate"
 set -u
 cd "$repo"
+if [[ -n ${CLANG:-} ]]; then
+    if [[ "$CLANG" == */* ]]; then
+        [[ -f "$CLANG" && -x "$CLANG" ]] || {
+            printf 'ERROR: CLANG is not an executable file inside the container: %s\n' "$CLANG" >&2
+            exit 2
+        }
+    else
+        command -v "$CLANG" >/dev/null 2>&1 || {
+            printf 'ERROR: CLANG is not on the container PATH: %s\n' "$CLANG" >&2
+            exit 2
+        }
+    fi
+fi
 [[ -d "$libcuda" ]] || { echo "ERROR: libcuda directory missing: $libcuda" >&2; exit 2; }
 [[ -e "$libcuda/libcuda.so" || -e "$libcuda/libcuda.so.1" ]] || {
     echo "ERROR: libcuda.so/libcuda.so.1 not found in $libcuda" >&2; exit 2;
@@ -150,6 +169,7 @@ fi
 {
     printf 'Python=%s\nTRITON_LIBCUDA_PATH=%s\nCUDA_VISIBLE_DEVICES=%s\n' \
         "$(command -v python)" "$TRITON_LIBCUDA_PATH" "${CUDA_VISIBLE_DEVICES-<unset>}"
+    if [[ -n ${CLANG:-} ]]; then printf 'CLANG=%s\n' "$CLANG"; fi
     python --version
     printf 'Command:'; printf ' %q' python "$entry" "$@"; printf '\n'
 } | tee "$job_dir/launch.txt"

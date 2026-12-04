@@ -622,6 +622,8 @@ def prepare_spmv_coo(
         _prepare_coo_tensors(data, row, col, shape, False, value_dtypes=spec["supported_dtypes"])
         prepared = PreparedCooRoute(data, row, col, shape, code, alg, config,
                                    _normalize_spmv_coo_index_fallback_policy(index_fallback_policy))
+        if selected in _COO_OWNER_STATE_ALGORITHMS:
+            _resolve_coo_config(selected, data.dtype, data.device, config)
         if selected in _COO_OWNER_ALGORITHMS:
             _resolve_coo_config(selected, data.dtype, data.device, config)
             prepared.raw_function, prepared.compiler_environment = _prepare_coo_owner_raw()
@@ -1238,6 +1240,82 @@ def _coo_product(A, B, k, c, n, bs0, bs1, mask,
 
 
 @triton.jit
+def _coo_owner_state_flush(Y, owner, valid, real, imag, ys,
+                           T: tl.constexpr, COMPLEX: tl.constexpr, DIAGNOSTICS: tl.constexpr):
+    lane = tl.arange(0, T)
+    previous = tl.maximum(lane - 1, 0)
+    following = tl.minimum(lane + 1, T - 1)
+    previous_owner = tl.gather(owner, previous, 0)
+    next_owner = tl.gather(owner, following, 0)
+    previous_valid = tl.gather(valid, previous, 0)
+    next_valid = tl.gather(valid, following, 0)
+    head = (lane == 0) | ~valid | ~previous_valid | (owner != previous_owner)
+    tail = valid & ((lane == T - 1) | ~next_valid | (owner != next_owner))
+    real, _ = tl.associative_scan((tl.where(valid, real, 0), head), 0, _coo_scan_pair)
+    destination = tl.where(valid, owner, 0).to(tl.int64) * ys
+    if COMPLEX:
+        imag, _ = tl.associative_scan((tl.where(valid, imag, 0), head), 0, _coo_scan_pair)
+        tl.atomic_add(Y + 2 * destination, real, tail, sem="relaxed")
+        tl.atomic_add(Y + 2 * destination + 1, imag, tail, sem="relaxed")
+    else:
+        tl.atomic_add(Y + destination, real, tail, sem="relaxed")
+    if DIAGNOSTICS:
+        return tl.sum(tail.to(tl.int64), 0)
+    else:
+        return 0
+
+
+@triton.jit
+def _coo_owner_state_stream_kernel(A, Row, Col, X, Y, COUNTERS, NNZ, XS, YS,
+                                    T: tl.constexpr, BLOCKS: tl.constexpr,
+                                    CHUNK: tl.constexpr, COMPLEX: tl.constexpr,
+                                    CONJ: tl.constexpr, FP64: tl.constexpr, DIAGNOSTICS: tl.constexpr):
+    first = tl.program_id(0).to(tl.int64) * (T * BLOCKS)
+    lane = tl.arange(0, T)
+    position = first + lane.to(tl.int64)
+    valid = position < NNZ
+    owner = tl.load(Row + position, valid, 0).to(tl.int64)
+    column = tl.load(Col + position, valid, 0).to(tl.int64)
+    real, imag = _coo_product(A, X, position, column, 0, XS, 0,
+                              valid, COMPLEX, CONJ, FP64)
+    if DIAGNOSTICS:
+        flushes = tl.full((), 0, tl.int64)
+        emitted = tl.full((), 0, tl.int64)
+    # Prologue owns the first contribution; later rounds flush OLD state before
+    # overwriting owner/valid, including when a tail lane becomes invalid.
+    for block in range(1, tl.minimum(BLOCKS, tl.cdiv(NNZ - first, T))):
+        position = first + block * T + lane.to(tl.int64)
+        new_valid = position < NNZ
+        new_owner = tl.load(Row + position, new_valid, 0).to(tl.int64)
+        changed = tl.sum(((valid != new_valid) |
+                          (valid & new_valid & (owner != new_owner))).to(tl.int32), 0) > 0
+        if CHUNK or changed:
+            segments = _coo_owner_state_flush(Y, owner, valid, real, imag, YS, T, COMPLEX, DIAGNOSTICS)
+            if DIAGNOSTICS:
+                flushes += 1
+                emitted += segments
+            real = tl.full((T,), 0, tl.float64 if FP64 else tl.float32)
+            imag = tl.full((T,), 0, tl.float64 if FP64 else tl.float32)
+        owner, valid = new_owner, new_valid
+        column = tl.load(Col + position, valid, 0).to(tl.int64)
+        product_re, product_im = _coo_product(A, X, position, column, 0, XS, 0,
+                                              valid, COMPLEX, CONJ, FP64)
+        real += product_re
+        if COMPLEX:
+            imag += product_im
+    segments = _coo_owner_state_flush(Y, owner, valid, real, imag, YS, T, COMPLEX, DIAGNOSTICS)
+    if DIAGNOSTICS:
+        emitted += segments
+        offset = tl.program_id(0).to(tl.int64) * 6
+        tl.store(COUNTERS + offset, 0)
+        tl.store(COUNTERS + offset + 1, tl.minimum(BLOCKS, tl.cdiv(NNZ - first, T)))
+        tl.store(COUNTERS + offset + 2, flushes + 1)
+        tl.store(COUNTERS + offset + 3, emitted)
+        tl.store(COUNTERS + offset + 4, emitted * (2 if COMPLEX else 1))
+        tl.store(COUNTERS + offset + 5, 0)
+
+
+@triton.jit
 def _coo_segmented_panel_kernel(A, Row, Col, B, C, NNZ, N,
                                 bs0, bs1, cs0, cs1,
                                 T: tl.constexpr, BN: tl.constexpr,
@@ -1459,6 +1537,7 @@ def _coo_runclass_panel_kernel(A, Row, Col, B, C, NNZ, N,
 _COO_RUNCLASS_ALGORITHMS = ("coo_runclass_atomic", "coo_runclass_panel_atomic")
 _COO_MIXED_ALGORITHMS = ("coo_stream_prefetch_mixed", "coo_stream_panel_prefetch_mixed")
 _COO_OWNER_ALGORITHMS = ("coo_owner_stream_atomic",)
+_COO_OWNER_STATE_ALGORITHMS = ("coo_owner_state_stream_atomic",)
 
 _COO_NEW_ALGORITHMS = (
     "coo_segmented_atomic", "coo_rowrun_subgroup",
@@ -1467,13 +1546,14 @@ _COO_NEW_ALGORITHMS = (
     *_COO_MIXED_ALGORITHMS,
     *_COO_RUNCLASS_ALGORITHMS,
     *_COO_OWNER_ALGORITHMS,
+    *_COO_OWNER_STATE_ALGORITHMS,
 )
 _COO_ATOMIC_ALGORITHMS = ("coo_atomic", "coo_segmented_atomic", "coo_segmented_panel_atomic",
                           "coo_segmented_stream_atomic", "coo_segmented_stream_panel_atomic", *_COO_MIXED_ALGORITHMS,
-                          *_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS)
+                          *_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS, *_COO_OWNER_STATE_ALGORITHMS)
 SPMV_COO_ALGORITHMS = ("coo_rowrun", "coo_atomic", "coo_segmented_atomic",
                        "coo_rowrun_subgroup", "coo_segmented_stream_atomic", "coo_stream_prefetch_mixed",
-                       "coo_runclass_atomic", *_COO_OWNER_ALGORITHMS)
+                       "coo_runclass_atomic", *_COO_OWNER_ALGORITHMS, *_COO_OWNER_STATE_ALGORITHMS)
 
 
 def _resolve_coo_config(alg, dtype, device, config=None, n=1):
@@ -1512,6 +1592,31 @@ def _launch_coo_owner_stream(raw_function, data, row, col, x, shape, cfg,
             launch_w1_raw(raw_function, data, col, row, x, result,
                           mode="coo_stream", n_rows=shape[0], nnz=data.numel(),
                           config=cfg, conjugate=conj)
+    return result
+
+
+def _launch_coo_owner_state(data, row, col, x, shape, cfg, conj=False, compute_dtype=None, out=None):
+    """Native unsorted COO; preserve vector/out strides and component precision."""
+    compute_dtype = data.dtype if compute_dtype is None else compute_dtype
+    result = out if out is not None else torch.empty(shape[0], dtype=compute_dtype, device=data.device)
+    result.zero_()
+    if data.numel() and result.numel():
+        from . import _spmv_csr_kernels as diagnostics
+        complex_input = data.is_complex()
+        view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+        grid = triton.cdiv(data.numel(), cfg["block_nnz"] * cfg["blocks_per_program"])
+        counted = diagnostics._portfolio_counter_hook is not None
+        counters = torch.empty((grid, 6), dtype=torch.int64, device=data.device) if counted else view(result)
+        kernel = _coo_owner_state_stream_kernel[(grid,)](
+            view(data), row, col, view(x), view(result), counters, data.numel(), x.stride(0), result.stride(0),
+            T=cfg["block_nnz"], BLOCKS=cfg["blocks_per_program"], CHUNK=cfg["flush_mode"] == "chunk",
+            COMPLEX=complex_input, CONJ=conj, FP64=compute_dtype in (torch.float64, torch.complex128),
+            DIAGNOSTICS=counted,
+            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+        if counted:
+            diagnostics._portfolio_counter_hook(counters, "coo_owner_state_stream_atomic")
+        else:
+            diagnostics._portfolio_compiled(kernel, "coo_owner_state_stream_atomic")
     return result
 
 
@@ -1598,7 +1703,12 @@ def get_spmv_coo_algorithm_spec(alg):
                 half_output_dtypes={dtype: (dtype, torch.float32)
                                     for dtype in (torch.float16, torch.bfloat16)},
                 implementation_version=5 if alg in _COO_RUNCLASS_ALGORITHMS else 4 if alg in _COO_MIXED_ALGORITHMS else 3, timing_contract_version=2,
-                requires_sort=alg not in _COO_ATOMIC_ALGORITHMS)
+                requires_sort=alg not in _COO_ATOMIC_ALGORITHMS, uses_tle=False, uses_tle_raw=False)
+    if alg in _COO_OWNER_STATE_ALGORITHMS:
+        spec.update(kernel="_coo_owner_state_stream_kernel", implementation_version=1,
+                    validation="hardware_unverified", compute_policy="half_fp32_other_native_component",
+                    config_candidates=dict(block_nnz=(32, 64, 128), blocks_per_program=(1, 2, 4, 8),
+                                           flush_mode=("change", "chunk")))
     if alg in _COO_RUNCLASS_ALGORITHMS:
         spec.update(kernel="_coo_runclass_panel_kernel", validation="unverified",
                     compute_policy="half_fp32_other_native_component",
@@ -1608,7 +1718,7 @@ def get_spmv_coo_algorithm_spec(alg):
         spec.update(kernel="portfolio_raw_kernel", raw_entry="flagsparse_w1_spmv", raw_mode="coo_stream",
                     implementation_version=1, compiler_tier="raw-warp",
                     validation="unverified", supported_backends=("cuda",),
-                    uses_tle=True, flagtree_api="0.6/0.7-raw-cuda",
+                    uses_tle=True, uses_tle_raw=True, flagtree_api="0.6/0.7-raw-cuda",
                     flagtree_families=("0.6", "0.7"),
                     compute_policy="half_fp32_other_native_component",
                     config_candidates=dict(nnz_per_warp=(128, 256, 512),
@@ -1713,6 +1823,13 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
             raw_function, compiler_environment = prepared.raw_function, prepared.compiler_environment
         else:
             raw_function, compiler_environment = _prepare_coo_owner_raw()
+    state_output = None
+    if selected in _COO_OWNER_STATE_ALGORITHMS and out is not None:
+        compute_dtype = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
+        # Triton addresses physical storage: lazy output signs/conjugation must
+        # be applied by the final logical copy, never by atomic pointer writes.
+        if out.dtype == compute_dtype and not out.is_conj() and not out.is_neg():
+            state_output = out
     def execute(phases):
         a, r, c = data, col if trans else row, row if trans else col
         starts = None
@@ -1731,6 +1848,11 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
             reason = None
             if selected in _COO_NEW_ALGORITHMS:
                 def launch(rr, cc, ss):
+                    if selected in _COO_OWNER_STATE_ALGORITHMS:
+                        compute_dtype = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
+                        return _launch_coo_owner_state(a, rr, cc, vector, shape, cfg,
+                            prepared.op == "conj", compute_dtype=compute_dtype,
+                            out=state_output)
                     if selected in _COO_OWNER_ALGORITHMS:
                         compute_dtype = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
                         return _launch_coo_owner_stream(raw_function, a, rr, cc, vector, shape, cfg,
@@ -1783,12 +1905,13 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
                        transpose_strategy="index_roles", implementation_version=spec["implementation_version"],
                        compiler_environment=compiler_environment,
                        nnz_per_warp=cfg.get("nnz_per_warp"), flush_mode=cfg.get("flush_mode"),
-                       implementation_path="tle_raw_cuda_owner_stream" if selected in _COO_OWNER_ALGORITHMS else None,
+                       implementation_path="triton_owner_state_stream" if selected in _COO_OWNER_STATE_ALGORITHMS else "tle_raw_cuda_owner_stream" if selected in _COO_OWNER_ALGORITHMS else None,
+                       uses_tle_raw=spec["uses_tle_raw"], block_nnz=cfg.get("block_nnz"),
                        local_reduce=cfg.get("local_reduce"),
                        x_stride=tuple(x.stride()), output_stride=tuple(y.stride()),
                        prefetch_blocks=cfg.get("prefetch_blocks"),
                        input_materialized=(a.data_ptr() != data.data_ptr() or vector.data_ptr() != x.data_ptr()),
-                       output_buffer=("user_out" if out is not None and out.dtype == (torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else "compute_buffer") if selected in (*_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS) else ("user_out" if out is not None and out.dtype == torch.float32 else "compute_buffer"),
+                       output_buffer=("user_out" if state_output is not None else "compute_buffer") if selected in _COO_OWNER_STATE_ALGORITHMS else ("user_out" if out is not None and out.dtype == (torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else "compute_buffer") if selected in (*_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS) else ("user_out" if out is not None and out.dtype == torch.float32 else "compute_buffer"),
                        blocks_per_program=cfg.get("blocks_per_program", 1),
                        timing_contract_version=2)
     return _coo_measure_run(execute, return_time, return_meta, timing)

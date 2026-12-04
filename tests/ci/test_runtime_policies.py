@@ -1182,6 +1182,41 @@ def test_owner_stream_csr_reuse_counts_upper_bound_searches_and_bounds_sampling(
     assert large["coverage"] != "exact"
 
 
+def test_nonraw_owner_diagnostics_use_program_scope_and_separate_counter_schemas():
+    from tests.benchmark_utils import sparse_execution_structure, work_counter_names
+
+    result = sparse_execution_structure("spmv_csr", [0] * 256, [0, 0, 256, 256], (3, 1),
+        alg="csr_owner_state_stream_atomic", config={"block_nnz": 64, "blocks_per_program": 4})
+    model = result["owner_stream"]
+    assert model["nnz_per_program"] == 256 and model["block_nnz"] == 64
+    assert (model["program_rounds"], model["state_flushes"], model["predicted_owner_searches"]) == (4, 1, 64)
+    assert "total_warps" not in model and model["total_programs"] == 1
+    coo = sparse_execution_structure("spmv_coo", [0, 1, 0, 1] * 32, [0] * 128, (2, 1),
+                                    alg="coo_owner_state_stream_atomic")
+    assert coo["owner_stream"]["emitted_runs"] == 64  # two rounds, unchanged owner state
+    assert work_counter_names("coo_owner_state_stream_atomic")[1] == "valid_program_rounds"
+    assert work_counter_names("csr_rowboundary_stream_reduce")[0] == "histogram_calls"
+    assert work_counter_names("csr_cursor_stream_atomic")[1] == "valid_warp_chunks"
+
+
+def test_raw_filter_preserves_nonraw_tle_and_shared_cli_contract():
+    import argparse
+    from tests.benchmark_utils import add_type_combo_arguments, algorithm_exclusion_reason
+
+    raw = {"uses_tle": True, "uses_tle_raw": True}
+    shared = {"uses_tle": True, "uses_tle_raw": False}
+    native = {"uses_tle": False, "uses_tle_raw": False}
+    assert algorithm_exclusion_reason(raw, exclude_raw=True) == "excluded TLE Raw"
+    assert algorithm_exclusion_reason(shared, exclude_raw=True) is None
+    assert algorithm_exclusion_reason(native, exclude_raw=True) is None
+    assert algorithm_exclusion_reason(shared, exclude_tle=True) == "excluded TLE"
+    assert algorithm_exclusion_reason(raw) is None
+    parser = argparse.ArgumentParser()
+    add_type_combo_arguments(parser, spmm=True)
+    args = parser.parse_args(["--exclude-raw", "--op-b", "non,trans,conj", "--perf-metrics"])
+    assert args.exclude_raw and args.op_b == "non,trans,conj" and args.perf_metrics
+
+
 def test_spmm_structure_uses_effective_op_b_stride_and_does_not_invent_csc_peers():
     from tests.benchmark_utils import sparse_execution_structure
 
@@ -1236,3 +1271,20 @@ def test_profile_sync_and_stage_hooks_stay_in_independent_worker():
     counter_hook = next(n for n in ast.walk(worker) if isinstance(n, ast.FunctionDef) and n.name == "counter_hook")
     assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                    and n.func.attr in ("cpu", "item", "synchronize") for n in ast.walk(counter_hook))
+
+
+def test_cuda_wrapper_preserves_explicit_raw_compiler_inside_clean_environment():
+    from pathlib import Path
+
+    wrapper = Path(__file__).resolve().parents[2] / "tools" / "run_cuda_tests.sbatch"
+    source = wrapper.read_text(encoding="utf-8")
+    outside, inside = source.split("<<'CONTAINER'", 1)
+    assert '--env "CLANG=$CLANG"' in outside
+    assert '--cleanenv' in outside
+    assert '[[ -f "$CLANG" && -x "$CLANG" ]]' not in outside
+    assert '[[ -f "$CLANG" && -x "$CLANG" ]]' in inside
+    assert 'command -v "$CLANG"' in inside
+    assert "printf 'CLANG=%s\\n'" in inside
+    # Absence of an override leaves compiler discovery to FlagTree.
+    assert 'export CLANG=' not in source
+    assert 'CLANG_FLAGS=' not in source

@@ -23,6 +23,9 @@ import argparse
 import csv
 import glob
 import json
+import itertools
+import math
+import time
 import traceback
 import os
 import sys
@@ -38,9 +41,9 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 if __package__:
-    from .utils import filtered_avg_ms, cupy_event_benchmark_filtered, operator_benchmark_filtered
+    from .utils import filtered_avg_ms, cupy_event_benchmark_filtered, operator_benchmark_filtered, sparse_work_metrics, sparse_reference_metrics
 else:
-    from utils import filtered_avg_ms, cupy_event_benchmark_filtered, operator_benchmark_filtered
+    from utils import filtered_avg_ms, cupy_event_benchmark_filtered, operator_benchmark_filtered, sparse_work_metrics, sparse_reference_metrics
 
 import flagsparse as fs
 from flagsparse.sparse_operations import _common as fs_common
@@ -70,14 +73,16 @@ DEFAULT_RUN_DTYPE_NAMES = ("float32", "float64")
 DEFAULT_INDEX_DTYPE_NAMES = ("int32", "int64")
 DEFAULT_OP_NAMES = tuple(spmm_ops.SPMM_OP_NAMES.values())
 CUSPARSE_DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
-TLE_CSR_SPMM_ALGORITHMS = {"alpha_alg1_tle_opt", "alpha_alg1_tle_opt2"}
+TLE_CSR_SPMM_ALGORITHMS = {"alpha_alg1_tle_opt", "alpha_alg1_tle_opt2", "csr_shared_multipanel"}
 
 PERF_FIELDS = [
     "metadata",
     "matrix",
     "dtype",
     "index_dtype",
+    "indptr_dtype",
     "op",
+    "op_b",
     "layout",
     "alg",
     "n_rows",
@@ -97,16 +102,27 @@ PERF_FIELDS = [
     "err_vs_cusparse",
     "status",
     "reason",
+    "execution_error",
     "cusparse_reason",
 ]
 
 TIMING_FIELDS = ["process_gpu_ms", "compute_ms"]
+METRIC_FIELDS = ["metrics_model", "metrics_time_basis", "metrics_gpu_time_basis", "metrics_traffic_kind", "metrics_excludes", "gpu_gnnz_s", "useful_flops", "sparse_input_bytes",
+                 "rhs_gather_bytes", "output_write_bytes", "logical_bytes", "arithmetic_intensity",
+                 "useful_gflops", "logical_gbs", "gnnz_s", "gpu_useful_gflops", "gpu_logical_gbs",
+                 "metrics_reason", "prepared_run_ms", "prepared_run_time_basis",
+                 "prepared_useful_gflops", "prepared_logical_gbs", "reference_bandwidth_gbs",
+                 "reference_bandwidth_source", "reference_peak_gflops", "reference_peak_source",
+                 "logical_bw_ratio", "gpu_logical_bw_ratio", "logical_roofline_gflops", "gpu_logical_roofline_ratio"]
 
 DIAG_FIELDS = [
     "matrix",
     "dtype",
     "index_dtype",
+    "indptr_dtype",
     "op",
+    "op_b",
+    "dense_cols",
     "layout",
     "alg",
     "launch_config_scope",
@@ -135,9 +151,13 @@ BEST_FIELDS = [
     "matrix",
     "dtype",
     "index_dtype",
+    "indptr_dtype",
     "op",
+    "op_b",
+    "dense_cols",
     "layout",
     "best_alg",
+    "best_status",
     "best_ms",
     "best_gpu_ms",
     "best_torch_speedup",
@@ -281,7 +301,14 @@ def _parse_algs(value):
     return names
 
 
-def _expand_algs(alg_names, op, dtype, exclude_tle=False):
+def _index_pairs(index_names, indptr_names):
+    """Preserve paired legacy defaults; explicit pointer types form a product."""
+    if indptr_names is None:
+        return [(name, name) for name in index_names]
+    return list(itertools.product(index_names, indptr_names))
+
+
+def _expand_algs(alg_names, op, dtype, exclude_tle=False, exclude_raw=False):
     expanded = []
     for alg in alg_names:
         if alg == "all":
@@ -298,6 +325,15 @@ def _expand_algs(alg_names, op, dtype, exclude_tle=False):
             and fs.resolve_spmm_csr_algorithm(alg, op, dtype).name
             not in TLE_CSR_SPMM_ALGORITHMS
         ]
+    if exclude_raw:
+        # Current SpMM registry is entirely non-Raw. Consume the common switch
+        # through specs so a future Raw addition cannot silently enter this sweep.
+        for alg in expanded:
+            name = fs.resolve_spmm_csr_algorithm(alg, op, dtype).name
+            if fs.get_spmm_csr_algorithm_spec(name).get("uses_tle_raw", False) and alg in alg_names:
+                raise ValueError(f"explicit Raw algorithm {alg} conflicts with --exclude-raw")
+        expanded = [alg for alg in expanded if not fs.get_spmm_csr_algorithm_spec(
+            fs.resolve_spmm_csr_algorithm(alg, op, dtype).name).get("uses_tle_raw", False)]
     deduped = []
     for alg in expanded:
         if alg not in deduped:
@@ -364,10 +400,10 @@ def _cupy_event_benchmark(op, warmup, iters):
 
 
 def _time_route(
-    prepared, B, alg, warmup, iters, timing=False, diagnose=False, layout="row", config=None
+    prepared, B, alg, warmup, iters, timing=False, diagnose=False, layout="row", config=None, op_b="non"
 ):
     out, measured, _ = operator_benchmark_filtered(
-        lambda: fs.flagsparse_spmm_csr_run(prepared, B, alg=alg, dense_layout=layout, config=config, return_time=True, return_meta=True),
+        lambda: fs.flagsparse_spmm_csr_run(prepared, B, alg=alg, dense_layout=layout, config=config, op_b=op_b, return_time=True, return_meta=True),
         warmup,
         iters,
     )
@@ -377,6 +413,7 @@ def _time_route(
         alg=alg,
         dense_layout=layout,
         config=config,
+        op_b=op_b,
         return_meta=True,
         timing=bool(timing),
         diagnostics=bool(diagnose),
@@ -547,46 +584,69 @@ def run_one_case(
     diagnose,
     exclude_tle=False,
     config=None,
+    op_b="non", exclude_raw=False, perf_metrics=False, reference_options=None, emit_row=None,
+    diagnostic_args=None, diagnostic_cache=None,
+    indptr_dtype_name=None,
 ):
     device = accelerator_device()
-    data, indices, indptr, shape = load_mtx_to_csr_torch(
-        path, dtype=dtype, device=device
-    )
+    if path == "synthetic":
+        # Direct CSR preserves duplicates and includes an empty row and K tails.
+        lengths = torch.tensor([0, 1, 65, 3, 129], device=device, dtype=torch.int64)
+        indptr = torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
+        offsets = torch.arange(198, device=device)
+        indices = (offsets * 13) % 71
+        real = ((offsets % 11) - 5).to(torch.float64) / 32
+        data = (torch.complex(real, real.flip(0) / 2) if dtype.is_complex else real).to(dtype)
+        shape = (5, 71)
+    else:
+        data, indices, indptr, shape = load_mtx_to_csr_torch(path, dtype=dtype, device=device)
     indices = indices.to(index_dtype)
-    indptr = indptr.to(index_dtype)
+    indptr_dtype_name = index_dtype_name if indptr_dtype_name is None else indptr_dtype_name
+    indptr = indptr.to(INDEX_DTYPE_MAP[indptr_dtype_name])
     n_rows, n_cols = shape
     b_rows = n_rows if op in ("trans", "conj") else n_cols
-    B = _materialize_dense_layout_for_test(
+    effective_b = _materialize_dense_layout_for_test(
         _build_dense_matrix(b_rows, dense_cols, dtype, device),
         layout,
     )
+    B = effective_b if op_b == "non" else effective_b.T
+    if op_b == "conj":
+        B = B.conj().resolve_conj()
     b_stride = _stride_string(B)
     ref, torch_op, _torch_format, _torch_reason = _build_pytorch_reference(
-        data, indices, indptr, shape, B, op=op
+        data, indices, indptr, shape, effective_b, op=op
     )
     # Some backends provide a correctness-only CPU reference, without a timed
     # PyTorch device implementation. That does not disable the native routes.
     torch_ms = None
-    if torch_op is not None:
+    if torch_op is not None and op_b == "non":
         _torch_out, torch_ms = _cuda_event_benchmark(torch_op, warmup, iters)
     cusparse_out = None
     cusparse_ms = None
     cusparse_reason = ""
-    if run_cusparse:
+    if run_cusparse and op_b != "non":
+        cusparse_reason = "regular vendor adapter does not expose op_b; transformed RHS is correctness-only"
+    elif run_cusparse:
         cusparse_out, cusparse_ms, cusparse_reason = _time_vendor_sparse_ref(
             data, indices, indptr, shape, B, op, warmup, iters, layout=layout
         )
 
     rows = []
     diag_rows = []
+    def record(row):
+        row["op_b"] = op_b
+        row["indptr_dtype"] = indptr_dtype_name
+        rows.append(row)
+        if emit_row is not None:
+            emit_row(row)
     prepared = fs.prepare_spmm_csr_route(
         data, indices, indptr, shape, op=op, alg="auto"
     )
-    for alg in _expand_algs(alg_names, op, dtype, exclude_tle=exclude_tle):
+    for alg in _expand_algs(alg_names, op, dtype, exclude_tle=exclude_tle, exclude_raw=exclude_raw):
         try:
             resolved = fs.resolve_spmm_csr_algorithm(alg, op, dtype)
             if layout == "col" and "col" not in fs.get_spmm_csr_algorithm_spec(resolved.name)["layouts"]:
-                rows.append(
+                record(
                     _skip_row(
                         path,
                         dtype,
@@ -616,10 +676,10 @@ def run_one_case(
                 diagnose=diagnose,
                 layout=layout,
                 config=config,
+                op_b=op_b,
             )
-        except (fs.SpmmCsrAlgorithmUnavailable, ValueError, TypeError, RuntimeError) as exc:
-            rows.append(
-                _skip_row(
+        except Exception as exc:
+            failed_row = _skip_row(
                     path,
                     dtype,
                     index_dtype_name,
@@ -636,12 +696,12 @@ def run_one_case(
                     timing,
                     cusparse_reason=cusparse_reason,
                 )
-            )
-            if alg == "csr_nnz_segment_panel_atomic" and not isinstance(exc, fs.SpmmCsrAlgorithmUnavailable):
-                from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
-                if not isinstance(exc, BackendCapabilityUnavailable):
-                    rows[-1]["status"] = "FAIL"
-                    traceback.print_exc()
+            from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+            if not isinstance(exc, (fs.SpmmCsrAlgorithmUnavailable, BackendCapabilityUnavailable)):
+                failed_row["status"] = "FAIL"
+                failed_row["execution_error"] = True
+                traceback.print_exc()
+            record(failed_row)
             continue
         out = result.pop("out")
         diagnostics = result.pop("diagnostics")
@@ -671,19 +731,62 @@ def run_one_case(
             "err_vs_torch": torch_profile["global_err"],
             "err_vs_cusparse": cusparse_profile["global_err"],
             "status": torch_profile["status"],
-            "reason": "",
+            "reason": "correctness check failed" if torch_profile["status"] == "FAIL" else "",
             "cusparse_reason": cusparse_reason or "",
         }
         if timing:
             row["process_gpu_ms"] = result["process_gpu_ms"]
             row["compute_ms"] = result["compute_ms"]
-        rows.append(row)
+        if perf_metrics:
+            if dtype.is_complex:
+                row.update(metrics_model="not_applicable", metrics_reason="logical-access v1 supports real values only; timings remain available")
+            else:
+                row.update(sparse_work_metrics(operator="spmm_csr", shape=tuple(shape), nnz=data.numel(),
+                    dense_cols=dense_cols, a_dtype=dtype, rhs_dtype=dtype, output_dtype=dtype,
+                    index_dtype=indices.dtype, indptr_dtype=indptr.dtype, op=op,
+                    ms=row["ms"], gpu_ms=row["gpu_ms"]))
+            row.update(sparse_reference_metrics(row, **(reference_options or {})))
+            try:
+                wall_samples = []
+                for _ in range(iters):
+                    ACCEL.synchronize()
+                    wall_start = time.perf_counter()
+                    # Same allocation semantics as _time_route; this is an
+                    # independent wall measurement without internal timing.
+                    wall_out = fs.flagsparse_spmm_csr_run(prepared, B, alg=alg, config=config,
+                        dense_layout=layout, op_b=op_b)
+                    ACCEL.synchronize()
+                    wall_samples.append((time.perf_counter() - wall_start) * 1000)
+                    del wall_out
+                wall = filtered_avg_ms(wall_samples)
+                row.update(prepared_run_ms=wall, prepared_run_time_basis="synchronized_wall_run_without_internal_timing",
+                           prepared_useful_gflops=row["useful_flops"] / (wall * 1e6) if wall > 0 and row.get("useful_flops") is not None else None,
+                           prepared_logical_gbs=row["logical_bytes"] / (wall * 1e6) if wall > 0 and row.get("logical_bytes") is not None else None)
+            except Exception as exc:
+                traceback.print_exc()
+                row.update(status="FAIL", execution_error=True,
+                           reason=f"{row['reason']}; independent wall run: {type(exc).__name__}: {exc}".strip("; "))
+        resolved_config = json.loads(row["metadata"]).get("config", config)
+        if diagnostic_args is not None and diagnostic_args.locality_diagnostics:
+            from benchmark_utils import write_sparse_locality_diagnostics
+            row["op_b"] = op_b
+            row.update(write_sparse_locality_diagnostics("spmm_csr", diagnostic_args.csv or "spmm_csr.csv",
+                row, (data, indices, indptr), B, shape, op, resolved_config,
+                diagnostic_cache if diagnostic_cache is not None else {}))
+        record(row)
+        if diagnostic_args is not None and diagnostic_args.profile:
+            from benchmark_utils import profile_benchmark_case
+            profile_benchmark_case("spmm_csr", diagnostic_args, row, (data, indices, indptr), B,
+                shape, resolved_config, run_kwargs={"op_b": op_b, "dense_layout": layout})
         if diagnose:
             diag = {
                 "matrix": os.path.basename(path),
                 "dtype": _dtype_name(dtype),
                 "index_dtype": index_dtype_name,
+                "indptr_dtype": indptr_dtype_name,
                 "op": op,
+                "op_b": op_b,
+                "dense_cols": dense_cols,
                 "layout": layout,
                 "alg": result["alg"],
             }
@@ -697,27 +800,34 @@ def run_one_case(
 def _best_rows(rows):
     groups = {}
     for row in rows:
-        if row.get("status") != "PASS" or row.get("ms") is None:
+        if row.get("execution_error") or row.get("ms") is None or not math.isfinite(row["ms"]) or row["ms"] <= 0:
             continue
         key = (
             row["matrix"],
             row["dtype"],
             row["index_dtype"],
+            row.get("indptr_dtype", row["index_dtype"]),
             row["op"],
+            row.get("op_b", "non"),
+            row["dense_cols"],
             row["layout"],
         )
         groups.setdefault(key, []).append(row)
     best = []
-    for (matrix, dtype, index_dtype, op, layout), group in sorted(groups.items()):
+    for (matrix, dtype, index_dtype, indptr_dtype, op, op_b, dense_cols, layout), group in sorted(groups.items()):
         selected = min(group, key=lambda item: item["ms"])
         best.append(
             {
                 "matrix": matrix,
                 "dtype": dtype,
                 "index_dtype": index_dtype,
+                "indptr_dtype": indptr_dtype,
                 "op": op,
+                "op_b": op_b,
+                "dense_cols": dense_cols,
                 "layout": layout,
                 "best_alg": selected["alg"],
+                "best_status": selected["status"],
                 "best_ms": selected["ms"],
                 "best_gpu_ms": selected["gpu_ms"],
                 "best_torch_speedup": selected["torch_vs_alg_speedup"],
@@ -736,11 +846,13 @@ def _write_csv(path, rows, fields):
 
 def _print_row(row):
     print(
-        f"{row['matrix']:<28} {row['dtype']:<10} {row['index_dtype']:<5} {row['op']:<5} {row['layout']:<4} {row['alg']:<10} "
+        f"{row['matrix']:<28} {row['dtype']:<10} {row['index_dtype']+'/'+row.get('indptr_dtype', row['index_dtype']):<11} {row['op']+'/'+row.get('op_b', 'non'):<11} {row['dense_cols']:<5} {row['layout']:<4} {row['alg']:<10} "
         f"{_fmt(row['ms']):>9} {_fmt(row['gpu_ms']):>9} {_fmt(row['process_cpu_ms']):>9} "
         f"{_fmt(row['torch_ms']):>9} {_fmt(row['cusparse_ms']):>9} "
         f"{_fmt(row['torch_vs_alg_speedup'], 2):>9} {_fmt(row['cusparse_vs_alg_speedup'], 2):>9} "
         f"{_fmt(row['err_vs_torch'], 2):>10} {row['status']:>6}"
+        + (f" {_fmt(row.get('gpu_useful_gflops')):>10} {_fmt(row.get('gpu_logical_gbs')):>10} {_fmt(row.get('prepared_run_ms')):>10}"
+           if "metrics_model" in row else "")
     )
 
 
@@ -765,7 +877,7 @@ def main():
     )
     parser.add_argument("--index-dtype", default="all", help="int32, int64, or all")
     parser.add_argument("--layout", default="row", help="row, col, or all")
-    parser.add_argument("--dense-cols", type=int, default=32)
+    parser.add_argument("--dense-cols", default="32", help="Comma-separated nonnegative dense widths")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0)
@@ -787,7 +899,7 @@ def main():
     parser.add_argument(
         "--exclude-tle",
         action="store_true",
-        help="Exclude alpha_alg1_tle_opt and alpha_alg1_tle_opt2 from --alg sweeps",
+        help="Exclude all TLE routes, including non-Raw shared/layout kernels",
     )
     parser.add_argument(
         "--diagnose", action="store_true", help="Write separate diagnose metadata CSV"
@@ -802,6 +914,8 @@ def main():
         print("A CUDA/ROCm PyTorch device is not available.")
         return
     paths = _resolve_input_paths(args.input)
+    if args.synthetic:
+        paths.append("synthetic")
     if not paths:
         print("No .mtx files found.")
         return
@@ -813,12 +927,19 @@ def main():
             explicit_names=tuple(DTYPE_MAP),
         )
         op_names = _parse_csv_names(args.op, DEFAULT_OP_NAMES, "--op")
+        op_b_names = _parse_csv_names(args.op_b, DEFAULT_OP_NAMES, "--op-b")
+        dense_widths = tuple(dict.fromkeys(int(n.strip()) for n in str(args.dense_cols).split(",")))
+        if not dense_widths or min(dense_widths) < 0 or args.warmup < 0 or args.iters < 1:
+            raise ValueError("require nonnegative dense-cols/warmup and positive iters")
         index_dtype_names = _parse_csv_names(
             args.index_dtype,
             DEFAULT_INDEX_DTYPE_NAMES,
             "--index-dtype",
             explicit_names=tuple(INDEX_DTYPE_MAP),
         )
+        indptr_dtype_names = (None if args.indptr_dtypes is None else _parse_csv_names(
+            args.indptr_dtypes, DEFAULT_INDEX_DTYPE_NAMES, "--indptr-dtypes",
+            explicit_names=tuple(INDEX_DTYPE_MAP)))
         layout_names = _layout_names(args.layout)
         alg_names = _parse_algs(args.alg)
         config = json.loads(args.config) if isinstance(args.config, str) else args.config
@@ -828,13 +949,37 @@ def main():
         parser.error(str(exc))
 
     torch.manual_seed(int(args.seed))
-    fields = PERF_FIELDS + (TIMING_FIELDS if args.timing else [])
+    fields = PERF_FIELDS + (TIMING_FIELDS if args.timing else []) + (METRIC_FIELDS if args.perf_metrics else [])
+    if args.locality_diagnostics:
+        from benchmark_utils import CSR_LOCALITY_FIELDS
+        fields += CSR_LOCALITY_FIELDS
+    csv_path = _normalize_csv_path(args.csv) if args.csv else None
+    if csv_path:
+        _write_csv(csv_path, [], fields)
+    def emit(row):
+        _print_row(row)
+        if csv_path:
+            with open(csv_path, "a", newline="", encoding="utf-8") as handle:
+                csv.DictWriter(handle, fieldnames=fields).writerow({key: json.dumps(value, default=str)
+                    if isinstance(value, (dict, list, tuple)) else value for key, value in row.items()})
+        if args.fail_fast and row.get("execution_error"):
+            raise RuntimeError(f"execution failed: {row['matrix']}/{row['alg']}")
+    reference_options = dict(reference_gbs=args.reference_bandwidth_gbs,
+        bandwidth_source=args.reference_bandwidth_source, peak_gflops=args.reference_peak_gflops,
+        peak_source=args.reference_peak_source)
+    try:
+        sparse_reference_metrics({}, **reference_options)
+    except ValueError as exc:
+        parser.error(str(exc))
     rows = []
     diag_rows = []
+    diagnostic_cache = {}
     if args.exclude_tle:
         print("TLE runtime availability: skipped by --exclude-tle")
     else:
         _print_tle_availability(alg_names)
+    if args.exclude_raw:
+        print("Raw exclusion enabled; all current CSR SpMM specifications are non-Raw.")
     vendor_label = _vendor_label()
     vendor_column = _vendor_column_label()
     first_dtype = DTYPE_MAP[dtype_names[0]]
@@ -855,17 +1000,18 @@ def main():
         f"Vendor sparse baseline: {vendor_label}; unsupported combinations are reported as N/A with reason."
     )
     print(
-        f"{'Matrix':<28} {'DType':<10} {'Idx':<5} {'Op':<5} {'Lay':<4} {'Alg':<10} "
+        f"{'Matrix':<28} {'DType':<10} {'Idx/Ptr':<11} {'OpA/OpB':<11} {'N':<5} {'Lay':<4} {'Alg':<10} "
         f"{'ms':>9} {'gpu_ms':>9} {'cpu_ms':>9} {'torch':>9} {vendor_column:>9} "
         f"{'PT/Alg':>9} {'V/Alg':>9} {'ErrPT':>10} {'Status':>6}"
+        + (f" {'GPU GFLOPS':>10} {'LogicalGBs':>10} {'Wall ms':>10}" if args.perf_metrics else "")
     )
     for dtype_name in dtype_names:
         dtype = DTYPE_MAP[dtype_name]
-        for index_dtype_name in index_dtype_names:
+        for index_dtype_name, indptr_dtype_name in _index_pairs(index_dtype_names, indptr_dtype_names):
             index_dtype = INDEX_DTYPE_MAP[index_dtype_name]
             for op in op_names:
                 for layout in layout_names:
-                    for path in paths:
+                    for path, op_b, dense_cols in itertools.product(paths, op_b_names, dense_widths):
                         try:
                             case_rows, case_diag = run_one_case(
                                 path,
@@ -875,7 +1021,7 @@ def main():
                                 op,
                                 layout,
                                 alg_names,
-                                args.dense_cols,
+                                dense_cols,
                                 args.warmup,
                                 args.iters,
                                 not args.no_cusparse,
@@ -883,19 +1029,23 @@ def main():
                                 args.diagnose,
                                 exclude_tle=args.exclude_tle,
                                 config=config,
+                                op_b=op_b, exclude_raw=args.exclude_raw, perf_metrics=args.perf_metrics,
+                                reference_options=reference_options, emit_row=emit,
+                                diagnostic_args=args, diagnostic_cache=diagnostic_cache,
+                                indptr_dtype_name=indptr_dtype_name,
                             )
                             rows.extend(case_rows)
                             diag_rows.extend(case_diag)
-                            for row in case_rows:
-                                _print_row(row)
                         except Exception as exc:
+                            traceback.print_exc()
                             print(
                                 f"  ERROR on {os.path.basename(path)} dtype={dtype_name} "
-                                f"index_dtype={index_dtype_name} op={op} layout={layout}: {exc}"
+                                f"index_dtype={index_dtype_name} op={op}/{op_b} N={dense_cols} layout={layout}: {exc}"
                             )
+                            if args.fail_fast:
+                                raise
     if args.csv:
-        csv_path = _normalize_csv_path(args.csv)
-        _write_csv(csv_path, rows, fields)
+        # Rows were flushed individually; retain completed work on interruption.
         root, ext = os.path.splitext(csv_path)
         best_path = f"{root}.best{ext}"
         _write_csv(best_path, _best_rows(rows), BEST_FIELDS)

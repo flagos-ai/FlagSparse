@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "graphs": [
+    {
+      "id": "tiny4_mtx",
+      "path": "applications/pagerank/tests/data/tiny4.mtx",
+      "format": "matrix_market",
+      "input_kind": "adjacency",
+      "orientation": "row_to_col",
+      "directed": true,
+      "weight_mode": "unweighted",
+      "duplicate_policy": "deduplicate",
+      "self_loops": "keep",
+      "node_universe": "matrix_shape",
+      "id_namespace": "matrix_row_1based",
+      "expected_shape": [
+        4,
+        4
+      ],
+      "expected_stored_entries": 4,
+      "split": "development"
+    },
+    {
+      "id": "sink3",
+      "synthetic": "sink3",
+      "orientation": "row_to_col",
+      "weight_mode": "unweighted",
+      "split": "development"
+    },
+    {
+      "id": "all_dangling4",
+      "synthetic": "all_dangling",
+      "n": 4,
+      "orientation": "row_to_col",
+      "weight_mode": "unweighted",
+      "split": "development"
+    }
+  ]
+}

@@ -139,13 +139,16 @@ def choices(value, allowed):
     return names
 
 
-def compare_selection(specs, dtype, op, backend, index_dtype, indptr_dtype, exclude_tle=False):
+def compare_selection(specs, dtype, op, backend, index_dtype, indptr_dtype, exclude_tle=False,
+                      exclude_raw=False):
     """Select declared support only; prepare still checks device capabilities."""
     selected, excluded = [], {}
     for spec in specs:
         reasons = []
         if exclude_tle and spec.get("uses_tle"):
             reasons.append("excluded TLE")
+        if exclude_raw and spec.get("uses_tle_raw"):
+            reasons.append("excluded TLE Raw")
         if spec.get("unavailable_reason"):
             reasons.append(spec["unavailable_reason"])
         for value, key in (
@@ -216,6 +219,7 @@ def main(argv=None):
     import triton
     import flagsparse as fs
     from flagsparse.sparse_operations import _common as common
+    from flagsparse.sparse_operations import _spmv_csr_config as csr_policy
     from flagsparse.sparse_operations._spmv_csr_benchmark import (
         measure_route,
         measure_vendor,
@@ -295,6 +299,7 @@ def main(argv=None):
                             index_name,
                             ptr_name,
                             exclude_tle=args.exclude_tle,
+                            exclude_raw=args.exclude_raw,
                         )
                         selections[key] = selected
                         print(
@@ -310,10 +315,14 @@ def main(argv=None):
         explicit_algorithms = choices(args.alg, ("auto",) + registered)
         if args.exclude_tle and any(fs.get_spmv_csr_algorithm_spec(a).get("uses_tle") for a in explicit_algorithms if a != "auto"):
             p.error("--exclude-tle conflicts with an explicitly selected TLE algorithm")
-    fields = FIELDS + (["process_gpu_ms", "compute_ms", "fused_plan_compute_ms", "init_ms", "producer_ms", "consumer_ms", "medium_consumer_ms", "long_consumer_ms", "consumer_fused_ms", "finish_ms", "scatter_ms", "reduce_ms"] if args.timing else [])
+        if args.exclude_raw and any(fs.get_spmv_csr_algorithm_spec(a).get("uses_tle_raw") for a in explicit_algorithms if a != "auto"):
+            p.error("--exclude-raw conflicts with an explicitly selected TLE Raw algorithm")
+    fields = FIELDS + ["exclude_raw"] + (["process_gpu_ms", "compute_ms", "fused_plan_compute_ms", "init_ms", "producer_ms", "consumer_ms", "medium_consumer_ms", "long_consumer_ms", "consumer_fused_ms", "finish_ms", "scatter_ms", "reduce_ms"] if args.timing else [])
     fields += ["output_reused", "event_time_boundary", "output_allocation_policy", "consumer_timing_scope", "task_diagnostic_status", "task_diagnostic_reason", "task_diagnostic_path",
                "task_diagnostic_runs", "task_queue_order_variants", "timing_samples", "wall_samples"]
     if args.perf_metrics:
+        from benchmark_utils import SPARSE_METRIC_FIELDS
+        fields += SPARSE_METRIC_FIELDS
         fields += ["metrics_model", "metrics_time_basis", "useful_flops", "sparse_input_bytes",
                    "rhs_gather_bytes", "output_write_bytes", "logical_bytes", "arithmetic_intensity",
                    "useful_gflops", "logical_gbs", "gnnz_s", "gpu_useful_gflops", "gpu_logical_gbs",
@@ -382,6 +391,7 @@ def main(argv=None):
                                 index_dtype=index_name,
                                 indptr_dtype=ptr_name,
                                 op=op,
+                                exclude_raw=args.exclude_raw,
                                 sample_rule="median +/-10% filtered mean",
                                 ref="CPU FP64/complex128 scatter (correctness only)",
                             )
@@ -569,7 +579,16 @@ def main(argv=None):
                                     )
                                     failures += not ok
                                 except NotImplementedError as exc:
-                                    row.update(status="SKIP", reason=str(exc))
+                                    # New native routes use a precise capability error.
+                                    # A compiler/internal NotImplementedError is a fault,
+                                    # not evidence that the environment lacks support.
+                                    if (alg in csr_policy.PORTFOLIO_ALGORITHMS
+                                            and not isinstance(exc, csr_policy.BackendCapabilityUnavailable)):
+                                        traceback.print_exc()
+                                        row.update(status="ERROR", reason=str(exc))
+                                        failures += 1
+                                    else:
+                                        row.update(status="SKIP", reason=str(exc))
                                 except Exception as exc:
                                     traceback.print_exc()
                                     row.update(status="ERROR", reason=str(exc))

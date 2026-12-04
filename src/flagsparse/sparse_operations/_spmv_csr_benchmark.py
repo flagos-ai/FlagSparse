@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from . import _common as common
+from . import _spmv_csr_config as policy
 from .spmv_csr import flagsparse_spmv_csr_run, _spmv_device_context
 
 
@@ -29,24 +30,11 @@ def _prepared_row_tile_op(prepared, x, out):
         else tl.float64
     )
     avg_nnz = prepared.data.numel() / prepared.n_rows
-    fixed_steps = 0
-    # Match the production row-tile loop policy in kernels.compute: short
-    # multi-load FP32 rows use the tile-local maximum, not the matrix maximum.
-    if (
-        prepared.data.dtype == torch.float32
-        and prepared.max_row_nnz <= 32
-        and (
-            prepared.max_row_nnz <= config["lanes_per_row"]
-            or prepared.max_row_nnz > 24
-        )
-    ) or (
-        prepared.data.dtype == torch.float64
-        and avg_nnz > 7.0
-        and prepared.max_row_nnz <= 32
-    ):
-        fixed_steps = triton.cdiv(
-            prepared.max_row_nnz, config["lanes_per_row"]
-        )
+    fixed_steps = policy.hip_row_tile_fixed_steps(
+        prepared.backend_caps, dtype=prepared.data.dtype,
+        max_row_nnz=prepared.max_row_nnz, mean_row_nnz=avg_nnz,
+        lanes_per_row=config["lanes_per_row"],
+    )
 
     def launch():
         if prepared.data.is_complex():
@@ -81,13 +69,15 @@ def _prepared_row_tile_op(prepared, x, out):
                 V=config["lanes_per_row"],
                 STAGES=config["loop_num_stages"],
                 ACC=acc,
-                POSITION_64=not (
-                    prepared.data.dtype == torch.float32
-                    and prepared.kernel_indptr.dtype == torch.int32
+                POSITION_64=not policy.hip_row_tile_uses_int32_positions(
+                    rows=prepared.n_rows, nnz=prepared.data.numel(),
+                    max_row_nnz=prepared.max_row_nnz,
+                    indptr_dtype=prepared.kernel_indptr.dtype,
+                    rows_per_program=config["rows_per_program"], lanes_per_row=config["lanes_per_row"],
                 ),
                 FIXED_STEPS=fixed_steps,
                 num_warps=config["num_warps"],
-                enable_fp_fusion=(acc == tl.float32),
+                enable_fp_fusion=(prepared.data.dtype == torch.float32),
             )
         return out
 

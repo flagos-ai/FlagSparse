@@ -1157,6 +1157,9 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
     config = json.loads(args.config) if args.config else None
     if config is not None and (not isinstance(config, dict) or args.alg in ("all", "compare", "auto") or "," in args.alg):
         raise ValueError("--config requires one explicit algorithm and a JSON object")
+    if getattr(args, "exclude_raw", False) and args.alg not in ("all", "compare", "auto"):
+        if any(fs.get_spmv_coo_algorithm_spec(name).get("uses_tle_raw", False) for name in args.alg.split(",")):
+            raise ValueError("--exclude-raw conflicts with an explicitly selected Raw algorithm")
     paths = []
     for path in args.mtx:
         paths.extend(sorted(glob.glob(os.path.join(path, "*.mtx"))) if os.path.isdir(path) else [path])
@@ -1178,6 +1181,8 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
                              peak_gflops=args.reference_peak_gflops, peak_source=args.reference_peak_source)
     sparse_reference_metrics({}, **reference_options)
     if metrics_enabled:
+        from benchmark_utils import SPARSE_METRIC_FIELDS
+        fields += [field for field in SPARSE_METRIC_FIELDS if field not in fields]
         fields += ["metrics_model", "metrics_time_basis", "useful_flops", "sparse_input_bytes", "rhs_gather_bytes",
                    "output_write_bytes", "logical_bytes", "arithmetic_intensity", "useful_gflops", "logical_gbs",
                    "gnnz_s", "gpu_useful_gflops", "gpu_logical_gbs", "metrics_reason", "sample_count", "sample_kept",
@@ -1195,6 +1200,7 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
     if metrics_enabled:
         print("Wall=synchronized prepared run; GPU rates use full-run event time; logical bytes are not measured DRAM traffic.")
     with output.open("w", newline="", encoding="utf-8") as handle:
+        fields = list(dict.fromkeys(fields))
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
 
@@ -1235,6 +1241,11 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
                                 traceback.print_exc()
                         names = (fs.list_spmv_coo_algorithms(op=op, dtype=dtype, backend=fs_common._backend_name())
                                  if args.alg in ("all", "compare") else args.alg.split(","))
+                        if getattr(args, "exclude_raw", False) and args.alg in ("all", "compare"):
+                            excluded = [name for name in names if fs.get_spmv_coo_algorithm_spec(name).get("uses_tle_raw", False)]
+                            names = [name for name in names if name not in excluded]
+                            for name in excluded:
+                                print(f"  excluded {name}: excluded Raw")
                         print(f"Algorithms {dtype}/{index_dtype}/{op}: {', '.join(names)}")
                         for alg in names:
                             row = dict(matrix=os.path.basename(path) if path else "synthetic", value_dtype=_dtype_name(dtype),

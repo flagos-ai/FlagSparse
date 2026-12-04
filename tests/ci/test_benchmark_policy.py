@@ -96,6 +96,8 @@ def _timing_function(path, name, namespace=None):
     node = next(item for item in ast.parse(source).body
                 if isinstance(item, ast.FunctionDef) and item.name == name)
     scope = {} if namespace is None else dict(namespace)
+    if name == "add_type_combo_arguments":
+        scope["add_profiler_arguments"] = _timing_function(path, "add_profiler_arguments")
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     return scope[name]
 
@@ -231,7 +233,7 @@ def test_mixed_metric_cli_is_shared_by_all_six_benchmarks():
     runner = (PROJECT_ROOT / "run_flagsparse_pytest.py").read_text(encoding="utf-8")
     assert '"--type-combos"' in runner and '"tests/test_spmm_csr.py"' in runner
     source = path.read_text(encoding="utf-8")
-    assert "--perf-metrics currently requires --type-combos" in source
+    assert "All six regular CSR/COO/CSC paths expose the same model" in source
     assert 'row["ms"] = row["gpu_ms"] + row["process_cpu_ms"]' in source
     assert "benchmark_sample_summary([c + g for c, g in zip(cpu, gpu)])" in source
     assert "NOT DRAM/HBM" in source
@@ -287,6 +289,13 @@ def test_mixed_benchmark_run_signatures_preserve_type_and_operation_contract():
                         assert "op_b" in arguments, name
             run = functions[f"flagsparse_{op}_run"]
             if kind == "spmm":
+                # CSR's public wrapper holds the HIP device context around the
+                # complete run; op_b is applied once in its validated body.
+                implementation = functions.get(f"_flagsparse_{op}_run_impl", run)
+                if implementation is not run:
+                    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                               and node.func.id == implementation.name for node in ast.walk(run))
+                run = implementation
                 applications = [node for node in ast.walk(run) if isinstance(node, ast.Call)
                                 and isinstance(node.func, ast.Attribute)
                                 and node.func.attr == "apply_registered_op_b"]

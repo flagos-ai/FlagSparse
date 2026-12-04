@@ -584,9 +584,31 @@ def _resolve_spmm_alg1_launch_config(
     }
 
 
+def _spmm_device_wave_info(device, props):
+    """Query HIP wave size instead of inheriting CUDA's fallback of 32."""
+    warp_size = int(getattr(props, "warp_size", 0) or getattr(props, "warpSize", 0) or 0)
+    arch = str(getattr(props, "gcnArchName", "") or getattr(props, "gcn_arch_name", "") or "")
+    if not _is_rocm_runtime():
+        return warp_size or 32, arch
+    if not warp_size or not arch:
+        try:
+            # The selected tensor may be on a different device from the current
+            # one; restore the caller's current device when the query finishes.
+            with _ACCEL.device(device):
+                target = triton.runtime.driver.active.get_current_target()
+            if str(getattr(target, "backend", "")) == "hip":
+                warp_size = warp_size or int(getattr(target, "warp_size", 0) or 0)
+                arch = arch or str(getattr(target, "arch", "") or "")
+        except (AttributeError, RuntimeError, NotImplementedError):
+            pass
+    if warp_size not in (32, 64):
+        raise SpmmCsrAlgorithmUnavailable("HIP SpMM requires a reported wave32 or wave64 target")
+    return warp_size, arch.split(":", 1)[0]
+
+
 def _normalize_spmm_base_device_props(device):
     props = _ACCEL.get_device_properties(device)
-    warp_size = int(getattr(props, "warp_size", 32) or 32)
+    warp_size, arch = _spmm_device_wave_info(device, props)
     max_threads_per_block = int(getattr(props, "max_threads_per_block", 1024) or 1024)
     max_threads_per_mp = int(
         getattr(props, "max_threads_per_multi_processor", 2048) or 2048
@@ -596,6 +618,7 @@ def _normalize_spmm_base_device_props(device):
         # the launch tuning too; reading torch.version.hip directly would bypass it.
         "is_hip": _is_rocm_runtime(),
         "is_maca": _is_maca_runtime(),
+        "arch": arch,
         "warp_size": max(1, warp_size),
         "max_threads_per_block": max(32, max_threads_per_block),
         "max_threads_per_mp": max(32, max_threads_per_mp),
@@ -618,15 +641,19 @@ def _spmm_thread_cap(device_props):
 
 
 def _spmm_hip_base_launch_overrides(
-    n_dense_cols, max_row_nnz, block_n, block_nnz, num_warps, num_stages
+    n_dense_cols, max_row_nnz, block_n, block_nnz, num_warps, num_stages, *, device_props=None
 ):
     """DCU/ROCm launch shape for the base CSR SpMM path.
 
-    Smaller tiles and fewer warps than the CUDA defaults; staged pipelining is
-    disabled because it does not pay off on the HIP backend.
+    Bound tile/thread size and use one stage as a portable starting point.
+    Only gfx936 uses the previously measured DenseN=32 profile; the other
+    defaults are shape heuristics that still require device benchmarking.
     """
     n_dense_cols = int(n_dense_cols)
     max_row_nnz = int(max_row_nnz)
+    device_props = device_props or {}
+    wave = int(device_props.get("warp_size", 64))
+    measured_gfx936 = wave == 64 and str(device_props.get("arch", "")).split(":", 1)[0] == "gfx936"
     if block_n is None:
         if n_dense_cols <= 16:
             block_n = 16
@@ -643,18 +670,18 @@ def _spmm_hip_base_launch_overrides(
         # the 32-column output tile that avoids redundant output programs.
         block_nnz = (
             16
-            if n_dense_cols == 32
-            else (64 if max_row_nnz < 512 else 128)
+            if n_dense_cols == 32 and measured_gfx936
+            else 32 if n_dense_cols == 32 else (64 if max_row_nnz < 512 else 128)
         )
     else:
         block_nnz = min(int(block_nnz), 512)
     if num_warps is None:
         if n_dense_cols <= 16 or n_dense_cols == 32:
-            num_warps = 1
+            num_warps = max(1, 64 // wave)
         elif n_dense_cols <= 64:
-            num_warps = 2
+            num_warps = max(1, 128 // wave)
         else:
-            num_warps = 4
+            num_warps = max(1, 256 // wave)
     if num_stages is None:
         num_stages = 1
     return block_n, block_nnz, num_warps, num_stages
@@ -697,6 +724,7 @@ def _resolve_spmm_base_triton_launch(
             block_nnz,
             num_warps,
             num_stages,
+            device_props=device_props,
         )
     launch = _resolve_spmm_alg1_launch_config(
         n_dense_cols,
@@ -708,7 +736,7 @@ def _resolve_spmm_base_triton_launch(
     if device_props is not None and _spmm_is_hip_device(device_props):
         return {
             **launch,
-            "num_warps": int(num_warps),
+            "num_warps": _clip_spmm_base_num_warps(num_warps, device_props),
             "num_stages": int(num_stages),
         }
     if device_props is None:
@@ -1932,7 +1960,7 @@ def _spmm_csr_alg2_bucket_specs(dtype):
 
 def _normalize_spmm_csr_alg2_device_props(device):
     props = _ACCEL.get_device_properties(device)
-    warp_size = int(getattr(props, "warp_size", 32) or 32)
+    warp_size, _ = _spmm_device_wave_info(device, props)
     sm_count = int(getattr(props, "multi_processor_count", 0) or 0)
     max_threads_per_mp = int(
         getattr(props, "max_threads_per_multi_processor", 2048) or 2048
@@ -2787,7 +2815,7 @@ def get_spmm_csr_algorithm_spec(alg):
                 half_output_dtypes={str(dtype).removeprefix("torch."): (str(dtype).removeprefix("torch."), "float32")
                                     for dtype in (torch.float16, torch.bfloat16)
                                     if dtype in algorithm.supported_dtypes},
-                layouts=("row", "col"))
+                layouts=("row", "col"), uses_tle=name.startswith("alpha_alg1_tle"), uses_tle_raw=False)
 
 
 def resolve_spmm_csr_algorithm(alg, op, dtype):
@@ -2903,6 +2931,35 @@ def flagsparse_spmm_csr_run(
     reported separately by the route. Stage timing is only collected when
     ``timing=True``.
     """
+    kwargs = dict(alg=alg, config=config, out=out, out_dtype=out_dtype, op=op,
+                  op_b=op_b, dense_layout=dense_layout, return_time=return_time,
+                  return_meta=return_meta, timing=timing, diagnostics=diagnostics)
+    if _is_rocm_runtime() and torch.is_tensor(B) and _is_accel_tensor(B):
+        # Target discovery, events, allocations, stream selection and every
+        # kernel must agree on the input device, even when another GPU is
+        # current. The timing decorator calls this wrapper for both invocations.
+        with _ACCEL.device(B.device):
+            return _flagsparse_spmm_csr_run_impl(prepared, B, **kwargs)
+    return _flagsparse_spmm_csr_run_impl(prepared, B, **kwargs)
+
+
+def _flagsparse_spmm_csr_run_impl(
+    prepared,
+    B,
+    *,
+    alg=None,
+    config=None,
+    out=None,
+    out_dtype=None,
+    op=None,
+    op_b=None,
+    dense_layout="auto",
+    return_time=False,
+    return_meta=False,
+    timing=False,
+    diagnostics=False,
+):
+    """Execute one invocation inside the public wrapper's device context."""
     from .mixed_spmx import validate_registered_output_alias
     validate_registered_output_alias(prepared, B, out)
     if not isinstance(prepared, PreparedCsrSpmmRoute):
@@ -2935,6 +2992,24 @@ def flagsparse_spmm_csr_run(
     if B.dtype != prepared.data.dtype:
         raise TypeError("B dtype must match sparse matrix dtype")
 
+    auto_selection = None
+    auto_caps = None
+    if alg_name == "auto" and _is_rocm_runtime() and prepared.data.dtype in (torch.float16, torch.bfloat16):
+        from . import _spmm_csr_runtime
+
+        # Read target capabilities after input validation. Shape/stride and the
+        # prepared maximum row length are already known on the host.
+        try:
+            auto_caps = _spmm_csr_runtime.backend_caps(B.device)
+        except NotImplementedError:
+            auto_caps = None
+        input_layout = "row" if B.stride(1) == 1 else "col" if B.stride(0) == 1 else "strided"
+        selected = ("csr_base" if auto_caps is None else _csr_extension_config.select_hip_auto_algorithm(
+            str(B.dtype).removeprefix("torch."), op_name, int(B.shape[1]),
+            input_layout, prepared.max_row_nnz, auto_caps))
+        algorithm = resolve_spmm_csr_algorithm(selected, op_name, prepared.data.dtype)
+        auto_selection = "hip_native_storage" if selected != "csr_base" else "legacy_capability_fallback"
+
     extension = algorithm.name in SPMM_CSR_NEW_ALGORITHMS
     if op_name != prepared.op:
         raise ValueError("op conflicts with prepared CSR route")
@@ -2958,10 +3033,11 @@ def flagsparse_spmm_csr_run(
         from . import _spmm_csr_runtime
 
         overrides = config if config is not None else (prepared.config if alg_name == prepared.alg else None)
-        caps = _spmm_csr_runtime.backend_caps(B.device)
+        caps = auto_caps if auto_caps is not None else _spmm_csr_runtime.backend_caps(B.device)
+        input_layout = "row" if B.stride(1) == 1 else "col" if B.stride(0) == 1 else "strided"
         resolved_config, config_meta = _csr_extension_config.resolve_config(
             algorithm.name, str(B.dtype).removeprefix("torch."), int(B.shape[1]),
-            dense_layout, caps, overrides, op=op_name,
+            input_layout if caps.backend == "rocm" else dense_layout, caps, overrides, op=op_name,
         )
         route_kwargs.update(config=resolved_config, config_meta=config_meta, out=out,
                             out_dtype=output_dtype)
@@ -3062,6 +3138,8 @@ def flagsparse_spmm_csr_run(
         }
         if half_legacy:
             meta["compute_dtype"] = "torch.float32"
+        if auto_selection is not None:
+            meta["auto_selection"] = auto_selection
         if extension:
             meta.update({key: value for key, value in route_meta.items()
                          if key not in ("process_gpu_ms", "compute_ms")})
@@ -3223,7 +3301,7 @@ def _select_spmm_opt_block_n(n_dense_cols):
 
 def _normalize_spmm_opt_device_props(device):
     props = _ACCEL.get_device_properties(device)
-    warp_size = int(getattr(props, "warp_size", 32) or 32)
+    warp_size, _ = _spmm_device_wave_info(device, props)
     max_threads_per_block = int(getattr(props, "max_threads_per_block", 1024) or 1024)
     max_threads_per_mp = int(
         getattr(props, "max_threads_per_multi_processor", 2048) or 2048
@@ -4606,7 +4684,10 @@ def flagsparse_spmm_csr(
     """
     from .mixed_spmx import validate_registered_output_alias
     validate_registered_output_alias(prepared, B, out, (data, indices, indptr))
-    if alg is not None or prepared is not None or config is not None:
+    hip_native_default = (_is_rocm_runtime() and torch.is_tensor(data)
+                          and data.dtype in (torch.float16, torch.bfloat16)
+                          and all(value is None for value in (block_n, block_nnz, max_segments)))
+    if alg is not None or prepared is not None or config is not None or hip_native_default:
         if any(value is not None for value in (block_n, block_nnz, max_segments)):
             raise ValueError("legacy launch parameters cannot be combined with a registered route")
         op_code = _normalize_spmm_op(op, transpose=False if transpose is None else bool(transpose))

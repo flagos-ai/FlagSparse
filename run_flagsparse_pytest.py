@@ -222,6 +222,12 @@ PERFORMANCE_METRIC_COLUMNS = {
     "total_ms",
     "max_abs_err",
     "max_rel_err",
+    "useful_flops", "sparse_input_bytes", "rhs_gather_bytes", "output_write_bytes",
+    "logical_bytes", "arithmetic_intensity", "useful_gflops", "logical_gbs", "gnnz_s",
+    "gpu_useful_gflops", "gpu_logical_gbs", "gpu_gnnz_s",
+    "prepared_useful_gflops", "prepared_logical_gbs", "reference_bandwidth_gbs",
+    "reference_peak_gflops", "logical_bw_ratio", "gpu_logical_bw_ratio",
+    "logical_roofline_gflops", "gpu_logical_roofline_ratio",
 }
 # VENDOR FIRST, PyTorch as the fallback. The runner reports the first non-empty
 # match, so within every family the vendor pair is listed ahead of the PyTorch
@@ -359,7 +365,7 @@ PERFORMANCE_COMMANDS: dict[str, tuple[str, ...]] = {
         "{iters}",
     ),
     # `auto`, not `compare`: the delivery number is the path a caller actually
-    # gets (row_tile on ROCm, legacy_segbin on CUDA, ...). `compare` writes one
+    # gets (shape-aware rows on ROCm, legacy_segbin on CUDA, ...). `compare` writes one
     # row per registered algorithm, and _is_delivery_performance_row drops those
     # -- pass `--op-benchmark-args 'spmv_csr=--alg compare'` to tune, not deliver.
     "spmv_csr": (
@@ -1759,13 +1765,50 @@ def write_phase_result(
     return path
 
 
-def _base_env(project_root: Path, gpu_id: int) -> dict[str, str]:
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+def _runner_is_hip(environ=None) -> bool:
+    """Detect HIP without importing all operators or initializing a device."""
+    selected = (os.environ if environ is None else environ).get("FLAGSPARSE_BACKEND", "").strip().lower()
+    if selected:
+        return selected == "rocm"
+    try:
+        return bool(getattr(importlib.import_module("torch").version, "hip", None))
+    except ImportError:
+        return False
+
+
+def _hip_child_visible_device(env: dict[str, str], gpu_id: int) -> str:
+    """Map a parent-visible HIP ordinal without widening scheduler allocation.
+
+    ROCR_VISIBLE_DEVICES is an outer runtime filter and remains untouched.
+    HIP/CUDA masks contain ordinals in that namespace; an inherited mask must
+    be indexed, not replaced with the parent's logical ordinal.
+    """
+    for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        if name in env:
+            devices = [item.strip() for item in env[name].split(",") if item.strip()]
+            if not 0 <= gpu_id < len(devices) or devices[gpu_id] == "-1":
+                raise ValueError(f"GPU index {gpu_id} is outside {name}={env[name]!r}")
+            return devices[gpu_id]
+    outer = env.get("ROCR_VISIBLE_DEVICES")
+    if gpu_id < 0 or (outer is not None and gpu_id >= len([v for v in outer.split(",") if v.strip()])):
+        raise ValueError(f"GPU index {gpu_id} is outside ROCR_VISIBLE_DEVICES={outer!r}")
+    return str(gpu_id)
+
+
+def _base_env(project_root: Path, gpu_id: int, *, source_env=None) -> dict[str, str]:
+    source_env = os.environ if source_env is None else source_env
+    env = dict(source_env)
+    is_hip = _runner_is_hip(source_env)
+    if is_hip:
+        visible = _hip_child_visible_device(env, gpu_id)
+        env["HIP_VISIBLE_DEVICES"] = visible
+        env["CUDA_VISIBLE_DEVICES"] = visible
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     # The CUDA sbatch wrapper defines an allocation-local namespace. Preserve
     # physical ordinals/UUIDs supplied by Slurm instead of replacing them by 0.
-    allocation = os.environ.get("FLAGSPARSE_SLURM_CUDA_VISIBLE_DEVICES")
-    if allocation is not None:
+    allocation = source_env.get("FLAGSPARSE_SLURM_CUDA_VISIBLE_DEVICES")
+    if allocation is not None and not is_hip:
         devices = [item.strip() for item in allocation.split(",") if item.strip()]
         if not 0 <= gpu_id < len(devices):
             raise ValueError(f"GPU index {gpu_id} is outside the Slurm allocation {devices}")
@@ -1777,7 +1820,7 @@ def _base_env(project_root: Path, gpu_id: int) -> dict[str, str]:
     for key in ("TMPDIR", "TMP", "TEMP"):
         if not env.get(key) or not os.path.isdir(env[key]):
             env[key] = "/tmp"
-    if os.environ.get("FLAGSPARSE_BACKEND", "").strip().lower() == "ascend":
+    if source_env.get("FLAGSPARSE_BACKEND", "").strip().lower() == "ascend":
         # torch_npu ignores CUDA_VISIBLE_DEVICES: without this every child landed
         # on physical NPU 0 whatever --gpus said (measured on 910B, 2026-09-17).
         env["ASCEND_RT_VISIBLE_DEVICES"] = str(gpu_id)
@@ -1795,9 +1838,10 @@ def _subprocess_device_id(gpu_id: int) -> int:
     Backends whose runtime honours that mask renumber the one visible device to
     0, so passing the physical id would point past it: Ascend reads
     ASCEND_RT_VISIBLE_DEVICES, and XPU's torch_xmlir shim reads
-    CUDA_VISIBLE_DEVICES. Every other backend keeps the id it was given.
+    CUDA_VISIBLE_DEVICES. HIP children also see a single device after masking.
+    Other backends retain their existing device selection convention.
     """
-    if "FLAGSPARSE_SLURM_CUDA_VISIBLE_DEVICES" in os.environ:
+    if _runner_is_hip() or "FLAGSPARSE_SLURM_CUDA_VISIBLE_DEVICES" in os.environ:
         return 0
     backend = os.environ.get("FLAGSPARSE_BACKEND", "").strip().lower()
     return 0 if backend in ("ascend", "xpu") else gpu_id
@@ -1929,6 +1973,30 @@ def run_subprocess(
     return returncode, stdout or "", stderr or "", duration, timed_out
 
 
+def _accuracy_marker_arguments(marker: str, extra_args: list[str]) -> tuple[str, list[str]]:
+    """Keep an optional user marker filter inside this operator's test scope."""
+    remaining = []
+    user_marker = None
+    position = 0
+    while position < len(extra_args):
+        token = extra_args[position]
+        if token in ("-m", "--markexpr"):
+            if position + 1 == len(extra_args):
+                raise ValueError(f"{token} requires a pytest marker expression")
+            position += 1
+            user_marker = extra_args[position]
+        elif token.startswith("--markexpr="):
+            user_marker = token.split("=", 1)[1]
+        elif token.startswith("-m") and not token.startswith("--") and len(token) > 2:
+            user_marker = token[2:]
+        else:
+            remaining.append(token)
+        position += 1
+    if user_marker:
+        marker = f"({marker}) and ({user_marker})"
+    return marker, remaining
+
+
 def _not_configured(op: str, phase: str, reason: str) -> dict[str, object]:
     return {
         "operator": op,
@@ -2039,6 +2107,7 @@ def run_accuracy(
             **parsed,
         }
 
+    marker, scoped_pytest_args = _accuracy_marker_arguments(marker, extra_pytest_args)
     cmd = [
         sys.executable,
         "-m",
@@ -2056,7 +2125,7 @@ def run_accuracy(
         "-p",
         "no:cacheprovider",
         *_delivery_accuracy_pytest_args(op, delivery_only),
-        *extra_pytest_args,
+        *scoped_pytest_args,
     ]
     returncode, stdout, stderr, duration, timed_out = run_subprocess(
         cmd,
@@ -3002,12 +3071,17 @@ def run_performance(
             "routing yet: add it to GENERIC_BENCHMARK_BACKENDS or "
             "PROBE_ONLY_BACKENDS",
         )
-    # Keep default delivery on test_spmm.py. Only an explicit registered-algorithm
-    # request selects the existing CSR scanner and its CSV option.
+    # HIP benchmarks the current automatic route, including low-storage panels.
+    # CUDA retains its delivery default unless a registered route is requested.
     if op == "spmm_csr" and template and template[0] == "tests/test_spmm.py":
-        if any(arg.split("=", 1)[0] in ("--alg", "--type-combos") for arg in extra_args):
+        if _runner_is_hip() or any(arg.split("=", 1)[0] in ("--alg", "--type-combos") for arg in extra_args):
             template = tuple("tests/test_spmm_csr.py" if arg == "tests/test_spmm.py"
                              else "--csv-csr" if arg == "--csv" else arg for arg in template)
+            if _runner_is_hip() and not any(arg.split("=", 1)[0] == "--alg" for arg in extra_args):
+                extra_args = ["--alg", "auto", *extra_args]
+    if _runner_is_hip() and op in ("spmv_csr", "spmv_coo", "spmv_csc", "spmm_csr", "spmm_coo", "spmm_csc"):
+        if "--perf-metrics" not in extra_args:
+            extra_args = ["--perf-metrics", *extra_args]
     if not template:
         return _not_configured(op, "performance", "no performance command mapping")
 
@@ -4903,7 +4977,7 @@ def main(
         "--start", default=None, help="Start from this operator id when reading YAML."
     )
     parser.add_argument(
-        "--gpus", default="0", help="Comma-separated GPU ids for CUDA_VISIBLE_DEVICES."
+        "--gpus", default="0", help="Comma-separated GPU ids; on HIP these index the parent's visible device allocation."
     )
     if include_accuracy_args:
         parser.add_argument("--mode", default="quick", choices=("quick", "normal"))

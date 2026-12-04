@@ -287,6 +287,8 @@ def _time_cusparse(data, indices, indptr, x, shape, op, warmup, iters):
             data, indices, indptr, x, shape, warmup, iters, op=op
         )
         return ref["ms"]
+    if backend != "cupy_cusparse":
+        return None
     if cp is None or cpx_sparse is None:
         return None
     if data.dtype not in (
@@ -665,8 +667,18 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
     output.parent.mkdir(parents=True, exist_ok=True)
     fields = ["matrix", "value_dtype", "index_dtype", "op", "alg", "ms", "gpu_ms",
               "process_cpu_ms", "process_gpu_ms", "compute_ms", "cusparse_ms",
-              "speedup_vs_vendor", "status", "err", "reason", "metadata"]
+              "speedup_vs_vendor", "status", "err", "reason", "metadata", "m", "n", "nnz",
+              "backend", "vendor_backend", "vendor_status", "vendor_reason"]
+    if args.perf_metrics:
+        from benchmark_utils import SPARSE_METRIC_FIELDS, regular_sparse_metrics
+        fields += SPARSE_METRIC_FIELDS
+        reference_options = dict(reference_gbs=args.reference_bandwidth_gbs,
+            bandwidth_source=args.reference_bandwidth_source, peak_gflops=args.reference_peak_gflops,
+            peak_source=args.reference_peak_source)
+        print("Metrics use full GPU event time and modeled logical accesses, NOT DRAM/HBM counters.")
     print("Explicit native csc scan; prepare outside sampling; existing event sampling policy.")
+    print("Correctness reference is PyTorch (correctness-only); unavailable native vendor baselines have N/A timing and a reason.")
+    reported_vendor_reasons = set()
     print(f"{'Matrix':28} {'dtype':10} {'idx':6} {'op':5} {'Algorithm':34} {'ms':>10} {'CPU':>9} {'ProcGPU':>9} {'Compute':>9} {'Vendor':>9} {'V/Alg':>8} Status")
     with output.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -699,13 +711,19 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
                             except Exception as exc:
                                 vendor_reason = str(exc)
                                 traceback.print_exc()
+                        if vendor_reason and vendor_reason not in reported_vendor_reasons:
+                            print(f"Vendor N/A: {vendor_reason}")
+                            reported_vendor_reasons.add(vendor_reason)
                         names = (fs.list_spmv_csc_algorithms(op=op, dtype=dtype)
                                  if args.alg in ("all", "compare") else args.alg.split(","))
                         print(f"Algorithms {dtype}/{index_dtype}/{op}: {', '.join(names)}")
                         for alg in names:
                             row = dict(matrix=os.path.basename(path) if path else "synthetic", value_dtype=_dtype_name(dtype),
                                        index_dtype=_dtype_name(index_dtype), op=op, alg=alg,
-                                       cusparse_ms=vendor_ms, reason=vendor_reason, process_cpu_ms=0.0)
+                                       cusparse_ms=vendor_ms, reason=vendor_reason, process_cpu_ms=0.0,
+                                       m=int(shape[0]), n=int(shape[1]), nnz=int(data.numel()),
+                                       backend=ast_ops._backend_name(), vendor_backend=ast_ops._expected_vendor_sparse_backend(),
+                                       vendor_status="AVAILABLE" if vendor_ms is not None else "N/A", vendor_reason=vendor_reason)
                             try:
                                 if dtype == torch.float16 and alg in ("auto", "spmv_csc_base"):
                                     fn = lambda: fs.flagsparse_spmv_csc(data, ii, jj, x, shape, op=op)
@@ -721,6 +739,12 @@ def _run_registered_scan(args, value_dtypes, index_dtypes, ops):
                                     speedup_vs_vendor=vendor_ms / gpu_ms if vendor_ms is not None and gpu_ms > 0 else None,
                                     process_gpu_ms=meta.get("process_gpu_ms"), compute_ms=meta.get("compute_ms"),
                                     metadata=json.dumps(meta, default=str))
+                                if args.perf_metrics:
+                                    row.update(regular_sparse_metrics(row, operator="spmv_csc", shape=shape,
+                                        nnz=data.numel(), dtype=dtype, index_dtype=index_dtype, op=op,
+                                        reference_options=reference_options,
+                                        fallback_reason=("legacy mixed path; use --type-combos for native FP16 metrics"
+                                                         if meta.get("execution_path") == "legacy_mixed" else None)))
                             except NotImplementedError as exc:
                                 row.update(status="SKIP", reason=str(exc))
                             except Exception as exc:
@@ -770,6 +794,8 @@ def main():
     args = parser.parse_args()
     if run_type_combo_benchmark("spmv_csc", args, parser):
         return
+    if args.perf_metrics and args.alg is None:
+        args.alg = "auto"
     try:
         value_dtypes = _parse_csv_tokens(args.dtypes, DTYPE_MAP, "--dtypes")
         index_dtypes = _parse_csv_tokens(

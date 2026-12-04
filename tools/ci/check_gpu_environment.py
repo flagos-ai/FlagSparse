@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Validate and record the CUDA runtime expected by GPU CI jobs."""
+"""Validate and record CUDA or HIP/DCU runtime capabilities before GPU tests."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -29,16 +31,20 @@ from typing import Any, Dict, List
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    required = parser.add_mutually_exclusive_group()
+    required.add_argument(
         "--require-cuda",
         action="store_true",
-        help="Fail when torch cannot see a CUDA device.",
+        help="Require a native CUDA PyTorch build and an available device (HIP does not qualify).",
     )
+    required.add_argument("--require-hip", action="store_true", help="Require a HIP/DCU PyTorch build and an available device.")
+    required.add_argument("--require-gpu", action="store_true", help="Require an available CUDA or HIP device, detected automatically.")
+    parser.add_argument("--require-triton", action="store_true", help="Require an importable Triton and a matching active compiler target.")
     parser.add_argument(
         "--min-device-count",
         type=int,
         default=1,
-        help="Minimum CUDA device count required when --require-cuda is set.",
+        help="Minimum visible device count when a GPU runtime is required.",
     )
     parser.add_argument(
         "--metadata",
@@ -83,6 +89,9 @@ def _torch_cuda_metadata() -> Dict[str, Any]:
 
     metadata["torch_version"] = getattr(torch, "__version__", "unknown")
     metadata["torch_cuda_version"] = getattr(torch.version, "cuda", None)
+    metadata["torch_hip_version"] = getattr(torch.version, "hip", None)
+    metadata["backend"] = ("rocm" if metadata["torch_hip_version"] else
+                           "cuda" if metadata["torch_cuda_version"] else "cpu")
     metadata["cuda_available"] = bool(torch.cuda.is_available())
     metadata["cuda_device_count"] = (
         int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
@@ -97,10 +106,48 @@ def _torch_cuda_metadata() -> Dict[str, Any]:
                     "name": torch.cuda.get_device_name(index),
                     "capability": f"{properties.major}.{properties.minor}",
                     "total_memory": int(properties.total_memory),
+                    "gcn_arch_name": getattr(properties, "gcnArchName", None),
+                    "warp_size": getattr(properties, "warp_size", getattr(properties, "warpSize", None)),
+                    "multiprocessor_count": getattr(properties, "multi_processor_count", None),
                 }
             )
     metadata["devices"] = devices
     return metadata
+
+
+def _triton_metadata(available: bool) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    try:
+        import triton
+        result["version"] = getattr(triton, "__version__", "unknown")
+        if available:
+            target = triton.runtime.driver.active.get_current_target()
+            result["target"] = {"backend": target.backend, "arch": str(target.arch),
+                                "warp_size": target.warp_size}
+    except Exception as exc:
+        result["error"] = repr(exc)
+    return result
+
+
+def validation_errors(metadata: Dict[str, Any], args: argparse.Namespace) -> List[str]:
+    errors = []
+    if args.require_cuda or args.require_hip or args.require_gpu:
+        expected = "rocm" if args.require_hip else "cuda" if args.require_cuda else None
+        if not metadata.get("cuda_available"):
+            errors.append("An accelerator is required but torch.cuda.is_available() is false (this API also covers HIP).")
+        if expected and metadata.get("backend") != expected:
+            errors.append(f"Expected {expected} runtime, detected {metadata.get('backend', 'unavailable')}.")
+        if int(metadata.get("cuda_device_count", 0)) < args.min_device_count:
+            errors.append(f"Visible device count is below required {args.min_device_count}.")
+    if args.require_triton:
+        triton = metadata.get("triton", {})
+        target = triton.get("target", {})
+        expected_target = {"rocm": "hip", "cuda": "cuda"}.get(metadata.get("backend"))
+        if triton.get("error") or not target:
+            errors.append(f"Triton compiler target unavailable: {triton.get('error', 'no active device')}.")
+        elif expected_target and target.get("backend") != expected_target:
+            errors.append(f"Triton target {target.get('backend')!r} does not match runtime {metadata.get('backend')!r}.")
+    return errors
 
 
 def _write_metadata(path: Path, metadata: Dict[str, Any]) -> None:
@@ -114,34 +161,29 @@ def main() -> int:
         "platform": platform.platform(),
         "python": sys.version,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "nvidia_smi": _nvidia_smi(),
+        "visible_devices": {key: os.environ.get(key) for key in
+                            ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")},
     }
     metadata.update(_torch_cuda_metadata())
+    metadata["triton"] = _triton_metadata(bool(metadata.get("cuda_available")))
+    if metadata.get("backend") != "rocm":
+        metadata["nvidia_smi"] = _nvidia_smi()
+    for package in ("hip-python", "flagtree"):
+        try:
+            metadata[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            metadata[package] = None
+    errors = validation_errors(metadata, args)
+    metadata["validation_errors"] = errors
 
     if args.metadata:
         _write_metadata(args.metadata, metadata)
 
     print(json.dumps(metadata, indent=2, sort_keys=True))
 
-    if not args.require_cuda:
-        return 0
-
-    if not metadata.get("cuda_available"):
-        print(
-            "CUDA is required but torch.cuda.is_available() is false.", file=sys.stderr
-        )
-        return 1
-
-    device_count = int(metadata.get("cuda_device_count", 0))
-    if device_count < args.min_device_count:
-        print(
-            f"CUDA device count {device_count} is below required "
-            f"{args.min_device_count}.",
-            file=sys.stderr,
-        )
-        return 1
-
-    return 0
+    for error in errors:
+        print(error, file=sys.stderr)
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

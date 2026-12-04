@@ -76,6 +76,7 @@ ops:
   - id: spmv_csr
     description: |
       Computes sparse matrix-vector multiplication for a CSR matrix.
+      HIP auto uses runtime wave32/64 row heuristics; measured gfx936 profiles stay architecture-scoped. See docs/DCU_HIP_SPMX.md; new heuristics await device validation.
       Seven explicit algorithms support six value dtypes and non/trans/conj.
       Transpose CSR construction is performed and timed in every run.
       New dtype/op combinations require hardware validation.
@@ -101,6 +102,7 @@ ops:
       Explicit csr_row_scalar_strip and csr_row_static_tile: six floating/complex dtypes, non only; independent short-row candidates, no runtime plan; half/bfloat16 support same-type or FP32 output; hardware unverified.
       Explicit csr_transpose_sharded_atomic: six floating/complex dtypes, trans/conj only; native CSR output shards with compute-precision atomics; hardware unverified.
       Explicit csr_storage_layout_reduce: CUDA, FlagTree 0.7 layout API; adjacent storage elements per lane, six dtypes/four half combinations, all ops; hardware unverified.
+      Explicit csr_owner_state_stream_atomic / csr_rowboundary_stream_reduce: pure Triton program-wide owner state / row-boundary histogram and segmented reduction; six dtypes/four half combinations, all ops; CSR FP32 computes FP64; no Raw compiler or global execution plan; hardware unverified.
       Explicit csr_warp_private_reduce / csr_cursor_stream_atomic: CUDA, FlagTree 0.6/0.7 Raw CUDA API and its compiler required; independent warp rows / warp-local owner reuse and compute-precision atomics; six dtypes/four half combinations, all ops; hardware unverified.
     for:
       - flagsparse_spmv_csr
@@ -124,6 +126,7 @@ ops:
       Computes sparse matrix-vector multiplication for a COO matrix.
       Explicit coo_stream_prefetch_mixed: FP16/BF16 inputs, FP32 compute, same-type/FP32 output; hardware unverified.
       Explicit coo_runclass_atomic: per-NNZ-tile single-owner/no-adjacent/segmented selection; six numeric types, non/trans/conj; hardware unverified.
+      Explicit coo_owner_state_stream_atomic: pure Triton program-wide owner state and flush-before-replace segmented atomic; unsorted native COO, six dtypes/four half combinations, non/trans/conj; FP32 computes FP32; no Raw compiler or sorting; hardware unverified.
       Explicit coo_owner_stream_atomic: CUDA, FlagTree 0.6/0.7 Raw CUDA API and its compiler required; per-lane owner persistence, warp-wide flush on owner/valid changes, no sorting; six dtypes/four half combinations, non/trans/conj; hardware unverified.
     for:
       - flagsparse_spmv_coo
@@ -220,9 +223,11 @@ ops:
 
   - id: spmm_csr
     description: |
+      HIP auto keeps FP16/BF16 storage native for non-transposed inputs using csr_row_panel/csr_row_kparallel with FP32 accumulation; wave-aware launch heuristics await device validation.
       Computes sparse matrix-dense matrix multiplication for a CSR matrix.
       Explicit csr_panel_staged_mixed: FP16/BF16 inputs, FP32 compute, same-type/FP32 output; hardware unverified.
       Explicit csr_nnz_segment_panel_atomic: six floating/complex dtypes, all opA/opB, four half mixed combinations; component atomic required; hardware unverified.
+      Explicit csr_shared_multipanel: non-Raw FlagTree explicit layout, unique panel-zero sparse producer and synchronous shared exchange, register/shared controls; six dtypes/four half combinations, all opA/opB and legal strides; version/target capability checked, hardware unverified.
     for:
       - flagsparse_spmm_csr
       - get_spmm_csr_algorithm_spec

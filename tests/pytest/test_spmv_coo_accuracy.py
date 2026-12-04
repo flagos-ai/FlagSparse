@@ -406,12 +406,16 @@ def test_spmv_coo_runclass_fallback_and_isolation(policy, monkeypatch):
     monkeypatch.setattr(module, "_coo_sorted_runs", forbidden)
     original = module._launch_coo_extension
     calls = []
+
+    class InjectedIndexCompatibilityError(RuntimeError):
+        """Only the injected launch failure satisfies the strict-policy check."""
+
     def inject(a, r, c, starts, rhs, shape, alg, cfg, conj=False, compute_dtype=None, out=None):
         calls.append((r.dtype, alg, dict(cfg), compute_dtype))
         assert starts is None and alg == "coo_runclass_atomic"
         assert "blocks_per_program" not in cfg
         if r.dtype == torch.int64:
-            raise RuntimeError("int64 indices unsupported (injected compatibility failure)")
+            raise InjectedIndexCompatibilityError("int64 indices unsupported (injected compatibility failure)")
         return original(a, r, c, starts, rhs, shape, alg, cfg, conj, compute_dtype, out)
     monkeypatch.setattr(module, "_launch_coo_extension", inject)
     try:
@@ -421,7 +425,7 @@ def test_spmv_coo_runclass_fallback_and_isolation(policy, monkeypatch):
             alg="coo_segmented_stream_atomic", config={"blocks_per_program": 4},
             index_fallback_policy=policy)
         if policy == "strict":
-            with pytest.raises(RuntimeError, match="int64 indices unsupported"):
+            with pytest.raises(InjectedIndexCompatibilityError, match="int64 indices unsupported"):
                 module.flagsparse_spmv_coo_run(prepared, x, alg="coo_runclass_atomic", out=out)
             assert len(calls) == 1
             return
@@ -848,6 +852,7 @@ def _check_coo_owner_portfolio(dtype, output_dtype, op, flush_mode, monkeypatch,
                          ids=["f32", "f64", "c64", "c128"])
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
 @pytest.mark.parametrize("flush_mode", ["change", "chunk"])
+@pytest.mark.tle_raw
 def test_spmv_coo_portfolio_regular(dtype, op, flush_mode, monkeypatch, record_property):
     _check_coo_owner_portfolio(dtype, dtype, op, flush_mode, monkeypatch, record_property)
 
@@ -859,6 +864,7 @@ def test_spmv_coo_portfolio_regular(dtype, op, flush_mode, monkeypatch, record_p
 ], ids=["f16_f16", "f16_f32", "bf16_bf16", "bf16_f32"])
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
 @pytest.mark.parametrize("flush_mode", ["change", "chunk"])
+@pytest.mark.tle_raw
 def test_spmv_coo_portfolio_mixed(dtype, output_dtype, op, flush_mode, monkeypatch, record_property):
     _check_coo_owner_portfolio(dtype, output_dtype, op, flush_mode, monkeypatch, record_property)
 
@@ -868,6 +874,7 @@ def test_spmv_coo_portfolio_mixed(dtype, output_dtype, op, flush_mode, monkeypat
                          ids=["regular_f32", "mixed_f16_f32"])
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
 @pytest.mark.parametrize("shape,count", [((9, 11), 0), ((0, 0), 0), ((0, 11), 0), ((9, 0), 0), ((9, 11), 1025)])
+@pytest.mark.tle_raw
 def test_spmv_coo_portfolio_empty_and_warp_tail(op, shape, count, dtype, output_dtype):
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
     device = accelerator_device()
@@ -891,6 +898,7 @@ def test_spmv_coo_portfolio_empty_and_warp_tail(op, shape, count, dtype, output_
 @pytest.mark.spmv_coo
 @pytest.mark.parametrize("policy", ["auto", "strict"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["f16", "bf16"])
+@pytest.mark.tle_raw
 def test_spmv_coo_portfolio_mixed_fallback_and_contract(policy, dtype, monkeypatch):
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
     device = accelerator_device()
@@ -902,11 +910,14 @@ def test_spmv_coo_portfolio_mixed_fallback_and_contract(policy, dtype, monkeypat
     original_launch = spmv_coo_mod._launch_coo_owner_stream
     calls = []
 
+    class InjectedIndexCompatibilityError(RuntimeError):
+        """Distinguish the injected index error from missing Raw capabilities."""
+
     def inject(raw_function, data, r, c, x, shape, cfg, conj=False, compute_dtype=None, out=None):
         calls.append((r.dtype, dict(cfg), compute_dtype))
         assert "blocks_per_program" not in cfg
         if r.dtype == torch.int64:
-            raise RuntimeError("int64 indices unsupported (injected compatibility failure)")
+            raise InjectedIndexCompatibilityError("int64 indices unsupported (injected compatibility failure)")
         return original_launch(raw_function, data, r, c, x, shape, cfg, conj, compute_dtype, out)
 
     monkeypatch.setattr(spmv_coo_mod, "_launch_coo_owner_stream", inject)
@@ -915,7 +926,7 @@ def test_spmv_coo_portfolio_mixed_fallback_and_contract(policy, dtype, monkeypat
             alg="coo_segmented_stream_atomic", config={"blocks_per_program": 4},
             index_fallback_policy=policy)
         if policy == "strict":
-            with pytest.raises(RuntimeError, match="int64 indices unsupported"):
+            with pytest.raises(InjectedIndexCompatibilityError, match="int64 indices unsupported"):
                 spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, alg="coo_owner_stream_atomic", out=out)
             assert len(calls) == 1
             return
@@ -938,3 +949,253 @@ def test_spmv_coo_portfolio_mixed_fallback_and_contract(policy, dtype, monkeypat
         spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, alg="coo_owner_stream_atomic", out=out, out_dtype=dtype)
     with pytest.raises(ValueError, match="overlap"):
         spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, alg="coo_owner_stream_atomic", out=values[:1])
+
+
+_NONRAW_OWNER_TYPES = [
+    pytest.param(torch.float16, torch.float16, id="nonraw_owner-mixed-f16-f16"),
+    pytest.param(torch.float16, torch.float32, id="nonraw_owner-mixed-f16-f32"),
+    pytest.param(torch.bfloat16, torch.bfloat16, id="nonraw_owner-mixed-bf16-bf16"),
+    pytest.param(torch.bfloat16, torch.float32, id="nonraw_owner-mixed-bf16-f32"),
+    pytest.param(torch.float32, torch.float32, id="nonraw_owner-regular-f32"),
+    pytest.param(torch.float64, torch.float64, id="nonraw_owner-regular-f64"),
+    pytest.param(torch.complex64, torch.complex64, id="nonraw_owner-regular-c64"),
+    pytest.param(torch.complex128, torch.complex128, id="nonraw_owner-regular-c128"),
+]
+
+
+def _prepare_nonraw_owner(values, row, col, shape, **kwargs):
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    try:
+        return spmv_coo_mod.prepare_spmv_coo(values, row, col, shape,
+            alg="coo_owner_state_stream_atomic", **kwargs)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.parametrize("dtype,output_dtype", _NONRAW_OWNER_TYPES)
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+@pytest.mark.parametrize("flush_mode", ["change", "chunk"])
+def test_spmv_coo_nonraw_owner_native(dtype, output_dtype, op, flush_mode, monkeypatch, record_property):
+    from tests.pytest.param_shapes import QUICK_MODE
+    device = accelerator_device()
+    # Stable state crosses programs, one lane changes, then nonmonotone A/B/A.
+    # The final partial chunk must flush the previously valid lanes first.
+    owners = torch.cat((torch.full((512,), 3, dtype=torch.int64),
+                        torch.tensor([3] * 63 + [7]), torch.full((192,), 3, dtype=torch.int64),
+                        torch.tensor([3, 7, 3, 0, 7, 3, 1] * 31 + [3, 7, 3])))
+    others = torch.arange(owners.numel(), dtype=torch.int64) * 7 % 13
+    rows, cols = (owners, others) if op == "non" else (others, owners)
+    shape = (9, 13) if op == "non" else (13, 9)
+    values = (torch.arange(owners.numel(), dtype=torch.float64) % 9 - 4) / 32
+    if dtype.is_complex:
+        values = torch.complex(values, values.flip(0) / 2)
+    values = values.to(dtype)
+    golden_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    dense = torch.zeros(shape, dtype=golden_dtype)
+    dense.index_put_((rows, cols), values.to(golden_dtype), accumulate=True)
+    dense = dense if op == "non" else dense.T.conj() if op == "conj" else dense.T
+    rhs_cpu = (torch.arange(13, dtype=torch.float64) % 7 - 3) / 8
+    if dtype.is_complex:
+        rhs_cpu = torch.complex(rhs_cpu, rhs_cpu.flip(0) / 2)
+    rhs_cpu = rhs_cpu.to(dtype)
+    expected = (dense @ rhs_cpu.to(golden_dtype)).to(output_dtype)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("nonraw owner state entered sorting, Raw or an old computation")
+    for name in ("_coo_sorted_runs", "_prepare_coo_owner_raw", "_launch_coo_owner_stream", "_launch_coo_extension"):
+        monkeypatch.setattr(spmv_coo_mod, name, forbidden)
+    index_pairs = [(torch.int64, torch.int32)] if QUICK_MODE else [
+        (torch.int32, torch.int32), (torch.int32, torch.int64),
+        (torch.int64, torch.int32), (torch.int64, torch.int64)]
+    configs = [(64, 4)] if QUICK_MODE else [(32, 8), (64, 4), (128, 2), (64, 1)]
+    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    for block_nnz, blocks in configs:
+        cfg = dict(block_nnz=block_nnz, blocks_per_program=blocks, flush_mode=flush_mode)
+        for row_dtype, col_dtype in index_pairs:
+            args = values.to(device), rows.to(device=device, dtype=row_dtype), cols.to(device=device, dtype=col_dtype)
+            rhs_backing = torch.full((39,), 100, device=device, dtype=dtype)
+            rhs = rhs_backing[::3]
+            rhs.copy_(rhs_cpu.to(device))
+            backing = torch.full((27,), float("nan"), dtype=output_dtype, device=device)
+            out = backing[::3]
+            originals = [tensor.clone() for tensor in (*args, rhs_backing)]
+            prepared = _prepare_nonraw_owner(*args, shape, op=op, config=cfg)
+            for timing in (False, True):
+                out.fill_(float("nan"))
+                result, meta = spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs,
+                    out=out, return_meta=True, timing=timing)
+                assert result is out
+                rtol, atol = close_tolerances(output_dtype)
+                torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+                assert meta["implementation_path"] == "triton_owner_state_stream"
+                assert meta["uses_tle_raw"] is False and prepared.raw_function is None
+                assert meta["compute_dtype"] == str(compute_dtype)
+                assert meta["flush_mode"] == flush_mode and meta["blocks_per_program"] == blocks
+                assert meta["ms"] == meta["gpu_ms"] + meta["process_cpu_ms"]
+            direct = spmv_coo_mod.flagsparse_spmv_coo(*args, rhs, shape, op=op,
+                alg="coo_owner_state_stream_atomic", config=cfg, out_dtype=output_dtype)
+            torch.testing.assert_close(direct.cpu(), expected, rtol=rtol, atol=atol)
+            assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
+            for current, original in zip((*args, rhs_backing), originals):
+                torch.testing.assert_close(current, original, rtol=0, atol=0)
+    for key, value in dict(algorithm="coo_owner_state_stream_atomic", a_dtype=str(dtype),
+                           rhs_dtype=str(dtype), output_dtype=str(output_dtype),
+                           compute_dtype=str(compute_dtype), opA=op, opB="non").items():
+        record_property(key, value)
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.parametrize("dtype,output_dtype", _NONRAW_OWNER_TYPES)
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_coo_nonraw_owner_empty_config(dtype, output_dtype, op):
+    device = accelerator_device()
+    for shape, count in (((0, 0), 0), ((0, 7), 0), ((9, 0), 0), ((9, 7), 0), ((9, 7), 65)):
+        values = torch.ones(count, dtype=dtype, device=device)
+        indices = torch.zeros(count, dtype=torch.int64, device=device)
+        inner, outer = (shape[1], shape[0]) if op == "non" else shape
+        rhs = torch.ones(inner, dtype=dtype, device=device)
+        backing = torch.full((outer * 2,), float("nan"), dtype=output_dtype, device=device)
+        out = backing[::2]
+        plan = _prepare_nonraw_owner(values, indices, indices, shape, op=op)
+        actual = spmv_coo_mod.flagsparse_spmv_coo_run(plan, rhs, out=out)
+        expected = torch.zeros(outer, dtype=output_dtype)
+        if count:
+            expected[0] = count
+        assert actual is out
+        torch.testing.assert_close(actual.cpu(), expected)
+        assert torch.isnan(backing[1::2]).all()
+    for invalid in ({"block_nnz": 16}, {"block_nnz": True}, {"blocks_per_program": 3},
+                    {"num_stages": 2}, {"num_warps": 0}, {"owner_reuse": True},
+                    {"nnz_per_warp": 256}, {"flush_mode": "invalid"}):
+        with pytest.raises(ValueError):
+            _prepare_nonraw_owner(values, indices, indices, shape, op=op, config=invalid)
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["nonraw_owner-mixed-f16", "nonraw_owner-mixed-bf16"])
+@pytest.mark.parametrize("policy", ["auto", "strict"])
+def test_spmv_coo_nonraw_owner_fallback_out(dtype, policy, monkeypatch):
+    device = accelerator_device()
+    values = torch.tensor([1, .00390625], dtype=dtype, device=device)
+    indices = torch.zeros(2, dtype=torch.int64, device=device)
+    rhs = torch.tensor([1.0078125], dtype=dtype, device=device)
+    out = torch.full((3,), float("nan"), dtype=torch.float32, device=device)[::3]
+    cfg = dict(block_nnz=32, blocks_per_program=8, flush_mode="chunk")
+    prepared = _prepare_nonraw_owner(values, indices, indices, (1, 1), config=cfg,
+                                     index_fallback_policy=policy)
+    original = spmv_coo_mod._launch_coo_owner_state
+    calls = []
+
+    class InjectedIndexCompatibilityError(RuntimeError):
+        pass
+
+    def launch(data, row, col, x, shape, config, conj=False, compute_dtype=None, out=None):
+        calls.append((row.dtype, col.dtype, dict(config), compute_dtype, out))
+        if row.dtype == torch.int64:
+            raise InjectedIndexCompatibilityError("int64 indices unsupported (injected compatibility failure)")
+        return original(data, row, col, x, shape, config, conj, compute_dtype, out)
+    monkeypatch.setattr(spmv_coo_mod, "_launch_coo_owner_state", launch)
+    if policy == "strict":
+        with pytest.raises(InjectedIndexCompatibilityError, match="int64 indices unsupported"):
+            spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, out=out)
+        assert len(calls) == 1
+        return
+    result, meta = spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, out=out, return_meta=True)
+    assert result is out and meta["fallback_reason"]
+    assert [call[0] for call in calls] == [torch.int64, torch.int32]
+    assert all(call[3] == torch.float32 and call[4] is out for call in calls)
+    assert all(all(call[2][key] == value for key, value in cfg.items()) for call in calls)
+    expected = (values.cpu().double().sum() * rhs.cpu().double()).float()
+    assert not torch.equal(expected, expected.to(dtype).float())
+    torch.testing.assert_close(result.cpu(), expected, rtol=close_tolerances(torch.float32)[0], atol=close_tolerances(torch.float32)[1])
+    with pytest.raises(ValueError, match="op|prepared"):
+        spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, op="trans")
+    with pytest.raises(ValueError, match="conflicts"):
+        spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, out=out, out_dtype=dtype)
+    with pytest.raises(ValueError, match="overlap"):
+        spmv_coo_mod.flagsparse_spmv_coo_run(prepared, rhs, out=values[:1])
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.parametrize("dtype,output_dtype", [
+    pytest.param(torch.bfloat16, torch.float32, id="nonraw_owner-mixed-bf16-f32"),
+    pytest.param(torch.complex128, torch.complex128, id="nonraw_owner-regular-c128"),
+])
+@pytest.mark.parametrize("flush_mode,flushes", [("change", 1), ("chunk", 4)])
+def test_spmv_coo_nonraw_owner_diagnostics(dtype, output_dtype, flush_mode, flushes):
+    from flagsparse.sparse_operations import _spmv_csr_kernels as hooks
+    device = accelerator_device()
+    values = torch.ones(256, dtype=dtype, device=device)
+    indices = torch.zeros(256, dtype=torch.int32, device=device)
+    rhs = torch.ones(1, dtype=dtype, device=device)
+    plan = _prepare_nonraw_owner(values, indices, indices, (1, 1), config={"flush_mode": flush_mode})
+    collected = []
+    with hooks._portfolio_diagnostics(counter_hook=lambda counters, label: collected.append((counters, label))):
+        counted = spmv_coo_mod.flagsparse_spmv_coo_run(plan, rhs, out_dtype=output_dtype)
+    plain = spmv_coo_mod.flagsparse_spmv_coo_run(plan, rhs, out_dtype=output_dtype)
+    torch.testing.assert_close(counted, plain, rtol=0, atol=0)
+    assert len(collected) == 1 and collected[0][1] == "coo_owner_state_stream_atomic"
+    assert collected[0][0].shape == (1, 6)
+    assert collected[0][0].cpu().sum(0).tolist() == [0, 4, flushes, flushes, flushes * (2 if dtype.is_complex else 1), 0]
+    assert hooks._portfolio_counter_hook is None
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.parametrize("dtype,view_kind", [
+    pytest.param(torch.float32, "negative", id="nonraw_owner-regular-f32-negative-out"),
+    pytest.param(torch.float64, "negative", id="nonraw_owner-regular-f64-negative-out"),
+    pytest.param(torch.complex64, "conjugate", id="nonraw_owner-regular-c64-conjugate-out"),
+    pytest.param(torch.complex128, "conjugate", id="nonraw_owner-regular-c128-conjugate-out"),
+])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_coo_nonraw_owner_lazy_output(dtype, view_kind, op, monkeypatch):
+    device = accelerator_device()
+    row_cpu = torch.tensor([2, 0, 2, 1, 0], dtype=torch.int64)
+    col_cpu = torch.tensor([1, 2, 1, 0, 1], dtype=torch.int64)
+    values_cpu = torch.tensor([1, -.5, 2, .25, -1], dtype=dtype)
+    rhs_cpu = torch.tensor([1, 2, -3], dtype=dtype)
+    if dtype.is_complex:
+        values_cpu += torch.tensor([.5j, 1j, -.25j, 2j, -.5j], dtype=dtype)
+        rhs_cpu += torch.tensor([.5j, -.5j, .25j], dtype=dtype)
+    values = values_cpu.to(device)
+    row, col = row_cpu.to(device), col_cpu.to(device)
+    rhs_backing = torch.full((6,), 77, dtype=dtype, device=device)
+    rhs_backing[::2].copy_(rhs_cpu.to(device))
+    # _neg_view is already used by the repository's lazy-input regressions.
+    rhs = (torch._neg_view(rhs_backing[::2]) if view_kind == "negative"
+           else rhs_backing[::2].conj())
+    backing = torch.full((6,), float("nan"), dtype=dtype, device=device)
+    out = torch._neg_view(backing[::2]) if view_kind == "negative" else backing[::2].conj()
+    expected_rhs = -rhs_cpu if view_kind == "negative" else rhs_cpu.conj()
+    reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    dense = torch.zeros((3, 3), dtype=reference_dtype)
+    dense.index_put_((row_cpu, col_cpu), values_cpu.to(reference_dtype), accumulate=True)
+    dense = dense if op == "non" else dense.T if op == "trans" else dense.mH
+    expected = (dense @ expected_rhs.to(reference_dtype)).to(dtype)
+    originals = [tensor.clone() for tensor in (values, row, col, rhs_backing)]
+    prepared = _prepare_nonraw_owner(values, row, col, (3, 3), op=op)
+    original = spmv_coo_mod._launch_coo_owner_state
+    calls = []
+
+    def inspect_output(data, row, col, x, shape, config, conj=False, compute_dtype=None, out=None):
+        assert not x.is_conj() and not x.is_neg()
+        assert out is None  # logical output views cannot be atomic destinations
+        calls.append(compute_dtype)
+        return original(data, row, col, x, shape, config, conj, compute_dtype, out)
+
+    monkeypatch.setattr(spmv_coo_mod, "_launch_coo_owner_state", inspect_output)
+    for timing in (False, True):
+        result, meta = spmv_coo_mod.flagsparse_spmv_coo_run(
+            prepared, rhs, out=out, return_meta=True, timing=timing)
+        assert result is out and meta["output_buffer"] == "compute_buffer"
+        rtol, atol = close_tolerances(dtype)
+        torch.testing.assert_close(result.resolve_conj().resolve_neg().cpu(), expected, rtol=rtol, atol=atol)
+    assert calls and all(compute_dtype == dtype for compute_dtype in calls)
+    assert out.is_neg() == (view_kind == "negative")
+    assert out.is_conj() == (view_kind == "conjugate")
+    assert rhs.is_neg() == (view_kind == "negative")
+    assert rhs.is_conj() == (view_kind == "conjugate")
+    assert torch.isnan(backing[1::2]).all()
+    for tensor, before in zip((values, row, col, rhs_backing), originals):
+        torch.testing.assert_close(tensor, before, rtol=0, atol=0)

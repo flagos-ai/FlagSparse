@@ -3,7 +3,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 
-IMPLEMENTATION_VERSION = 9
+IMPLEMENTATION_VERSION = 10
 NEW_ALGORITHMS = ("row_tile", "row_vector", "row_split_reduce", "row_adaptive_split", "row_subgroup_stream", "csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_rowgroup_stream_reduce")
 TARGETED_ALGORITHMS = ("csr_row_refill_reduce", "csr_transpose_sharded_atomic")
 NEW_ALGORITHMS += TARGETED_ALGORITHMS
@@ -28,6 +28,8 @@ NEW_ALGORITHMS += ABC_ALGORITHMS
 PORTFOLIO_ALGORITHMS = ("csr_storage_layout_reduce", "csr_warp_private_reduce", "csr_cursor_stream_atomic")
 PORTFOLIO_RAW_ALGORITHMS = ("csr_warp_private_reduce", "csr_cursor_stream_atomic", "coo_owner_stream_atomic")
 NEW_ALGORITHMS += PORTFOLIO_ALGORITHMS
+NONRAW_ALGORITHMS = ("csr_owner_state_stream_atomic", "csr_rowboundary_stream_reduce")
+NEW_ALGORITHMS += NONRAW_ALGORITHMS
 LEGACY_ALGORITHMS = ("legacy_rowpar", "legacy_segbin", "legacy_bucket_vector")
 ALGORITHMS = LEGACY_ALGORITHMS + NEW_ALGORITHMS
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -239,11 +241,65 @@ def compute_dtype(alg, dtype):
     return name
 
 
+def nonraw_config_candidates(alg):
+    if alg == "csr_owner_state_stream_atomic":
+        return dict(block_nnz=(32, 64, 128), blocks_per_program=(1, 2, 4, 8),
+                    owner_reuse=(False, True), flush_mode=("change", "chunk"))
+    return dict(rows_per_program=(8, 16, 32), block_nnz=(64, 128, 256))
+
+
+def resolve_nonraw_config(alg, caps, config=None):
+    if (caps.backend not in ("cuda", "rocm") or caps.subgroup_width not in (32, 64)
+            or not caps.int64 or not caps.reduction or not caps.scan
+            or type(caps.max_threads_per_block) is not int or caps.max_threads_per_block <= 0):
+        raise BackendCapabilityUnavailable(f"{alg}: native index/reduction/scan/launch capabilities unknown")
+    warps = tuple(w for w in (1, 2, 4, 8) if w * caps.subgroup_width <= caps.max_threads_per_block)
+    if not warps:
+        raise BackendCapabilityUnavailable(f"{alg}: no legal native launch")
+    cfg = (dict(block_nnz=64, blocks_per_program=4, owner_reuse=True, flush_mode="change")
+           if alg == "csr_owner_state_stream_atomic" else dict(rows_per_program=8, block_nnz=128))
+    cfg.update(num_warps=max((w for w in warps if w <= 2), default=min(warps)), num_stages=1)
+    supplied = {} if config is None else config
+    if not isinstance(supplied, dict):
+        raise TypeError("non-Raw CSR configuration must be a dictionary")
+    if set(supplied) - set(cfg):
+        raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
+    cfg.update(supplied)
+    for key, value in cfg.items():
+        if key == "owner_reuse":
+            if type(value) is not bool:
+                raise ValueError("owner_reuse must be boolean")
+        elif key != "flush_mode" and type(value) is not int:
+            raise ValueError(f"{key} must be an integer")
+    for key, choices in nonraw_config_candidates(alg).items():
+        if cfg[key] not in choices:
+            raise ValueError(f"invalid {alg} {key}: {cfg[key]}")
+    if cfg["num_warps"] not in warps or cfg["num_stages"] != 1:
+        raise ValueError("invalid non-Raw CSR launch")
+    return cfg, "explicit" if supplied else "nonraw-conservative-v1"
+
+
 def algorithm_spec(alg):
     name = normalize_alg(alg)
     if name == "auto":
         raise ValueError("auto is a selection policy, not a concrete algorithm")
     new = name in NEW_ALGORITHMS
+    if name in NONRAW_ALGORITHMS:
+        atomic = name == "csr_owner_state_stream_atomic"
+        return dict(
+            name=name, implementation_version=1, ops=("non", "trans", "conj"),
+            value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"),
+            indptr_dtypes=("int32", "int64"), backends=("cuda", "rocm"),
+            runtime_process=True, runtime_process_ops=("trans", "conj"),
+            transpose_strategy="per_run_csr_rebuild", cross_call_plan_cache=False,
+            capability_requirements=("int64", "reduction", "scan") +
+                (("atomic_by_compute_dtype",) if atomic else ("histogram_lowering",)),
+            compute_dtype="input_dependent",
+            compute_dtype_by_input={dt: compute_dtype(name, dt) for dt in VALUE_DTYPES},
+            half_output_dtypes={dt: (dt, "float32") for dt in ("float16", "bfloat16")},
+            config_candidates=nonraw_config_candidates(name), uses_tle=False, uses_tle_raw=False,
+            execution_kernel="owner_state_stream_kernel" if atomic else "rowboundary_stream_kernel",
+            validation="hardware_unverified")
     if name in PORTFOLIO_ALGORITHMS:
         return dict(
             name=name, implementation_version=1, ops=("non", "trans", "conj"),
@@ -257,6 +313,7 @@ def algorithm_spec(alg):
             compute_dtype_by_input={dt: compute_dtype(name, dt) for dt in VALUE_DTYPES},
             half_output_dtypes={dt: (dt, "float32") for dt in ("float16", "bfloat16")},
             config_candidates=portfolio_config_candidates(name), uses_tle=True,
+            uses_tle_raw=name in PORTFOLIO_RAW_ALGORITHMS,
             execution_kernel="portfolio_storage_layout_kernel" if name == "csr_storage_layout_reduce" else "portfolio_raw_kernel",
             raw_entry=None if name == "csr_storage_layout_reduce" else "flagsparse_w1_spmv",
             raw_mode=None if name == "csr_storage_layout_reduce" else "csr_warp" if name == "csr_warp_private_reduce" else "csr_stream",
@@ -282,12 +339,15 @@ def algorithm_spec(alg):
             half_output_dtypes={dt: (dt, "float32") for dt in ("float16", "bfloat16")},
             config_candidates=abc_config_candidates(name),
             uses_tle=name in TLE_ALGORITHMS,
+            uses_tle_raw=False,
             compiler_tier="C" if name in ABC_C_ALGORITHMS else "B" if name in ABC_B_ALGORITHMS else "A",
             flagtree_api="0.7" if name in ABC_C_ALGORITHMS else "0.5-common" if name in ABC_B_ALGORITHMS else None,
             validation="hardware_unverified",
         )
     return {
         "name": name,
+        "uses_tle": False,
+        "uses_tle_raw": False,
         "implementation_version": 2 if name == "csr_nnz_local_reduce_atomic" else 1 if name in NON_ONLY_ALGORITHMS + EXPERIMENT_ALGORITHMS else IMPLEMENTATION_VERSION,
         "ops": ("non",) if name in NON_ONLY_ALGORITHMS else ("trans", "conj") if name == "csr_transpose_sharded_atomic" else ("non", "trans", "conj"),
         "value_dtypes": ("float16", "bfloat16") if name in ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed") else VALUE_DTYPES,
@@ -367,9 +427,9 @@ def list_algorithms(op=None, dtype=None, backend=None):
 
 def validate_support(alg, op, dtype, indices_dtype, indptr_dtype, caps):
     spec = algorithm_spec(alg)
-    if alg in ("csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_merge_classified_atomic") and not caps.scan:
+    if alg in ("csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_merge_classified_atomic") + NONRAW_ALGORITHMS and not caps.scan:
         raise BackendCapabilityUnavailable("rowgroup reduction requires scan capability")
-    if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_cursor_stream_atomic") + LONGROW_ALGORITHMS + ABC_ATOMIC_ALGORITHMS:
+    if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_cursor_stream_atomic", "csr_owner_state_stream_atomic") + LONGROW_ALGORITHMS + ABC_ATOMIC_ALGORITHMS:
         feature = "fp64_atomic" if compute_dtype(alg, dtype) in ("float64", "complex128") else "fp32_atomic"
         if getattr(caps, feature) is not True:
             raise BackendCapabilityUnavailable(f"{alg} requires known {feature} capability")
@@ -439,6 +499,57 @@ ARCH_PROFILES = {
         "row_tile": {"rows_per_program": 64, "num_warps": 1},
     },
 }
+
+
+def has_gfx936_profile(caps):
+    """A measured wave64 profile must not leak to other HIP architectures."""
+    return (caps.backend == "rocm" and caps.target == "hip"
+            and caps.arch.split(":", 1)[0] == "gfx936" and caps.subgroup_width == 64)
+
+
+def select_auto_algorithm(caps, *, mean_row_nnz, transpose, legacy_default,
+                          explicit_config=False):
+    """Shape-only HIP policy; generic wave profiles still need device tuning.
+
+    Wide rows get a single-wave row reduction, avoiding the cross-wave
+    reduction and the shared loop bound of a multirow tile.  Keep the measured
+    gfx936 selection and transpose route unchanged.  An explicit config uses
+    the established row_tile route so that its meaning is not shape dependent.
+    """
+    if caps.backend != "rocm":
+        return legacy_default
+    if (caps.target == "hip" and caps.subgroup_width in (32, 64)
+            and not has_gfx936_profile(caps) and not explicit_config
+            and not transpose and mean_row_nnz >= caps.subgroup_width):
+        return "row_vector"
+    return "row_tile"
+
+
+def hip_row_tile_uses_int32_positions(*, rows, nnz, max_row_nnz, indptr_dtype,
+                                     rows_per_program, lanes_per_row):
+    """Prove signed position arithmetic safe, including masked tile tails.
+
+    This does not downcast user indices.  int64 row pointers retain an int64
+    kernel path; int32 pointers may use int32 induction for every value dtype.
+    """
+    limit = (1 << 31) - 1
+    # All rows share the tile's longest loop. A short row starting near NNZ
+    # still computes masked offsets through that longest row's entire length.
+    return (dtype_name(indptr_dtype) == "int32" and rows >= 0 and nnz >= 0 and max_row_nnz >= 0
+            and rows + rows_per_program <= limit
+            and nnz + max_row_nnz + lanes_per_row <= limit)
+
+
+def hip_row_tile_fixed_steps(caps, *, dtype, max_row_nnz, mean_row_nnz, lanes_per_row):
+    """Share the measured gfx936 loop bound with direct benchmark launches."""
+    if not has_gfx936_profile(caps):
+        return 0
+    name = dtype_name(dtype)
+    if ((name == "float32" and max_row_nnz <= 32
+            and (max_row_nnz <= lanes_per_row or max_row_nnz > 24))
+            or (name == "float64" and mean_row_nnz > 7 and max_row_nnz <= 32)):
+        return (max_row_nnz + lanes_per_row - 1) // lanes_per_row
+    return 0
 
 
 def _merge(base, overrides):
@@ -620,6 +731,9 @@ def fused_static_queue_capacity(rows, nnz, config, dtype):
 
 
 def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_nnz=0):
+    if alg in NONRAW_ALGORITHMS:
+        actual, source = resolve_nonraw_config(alg, caps, config)
+        return (actual, source, []) if return_rejections else (actual, source)
     if alg in PORTFOLIO_ALGORITHMS:
         actual, source = resolve_portfolio_config(alg, caps, config)
         return (actual, source, []) if return_rejections else (actual, source)
@@ -942,7 +1056,10 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
             f"no verified CSR SpMV profile for {caps.backend}/{caps.arch}"
         )
     candidates = []
-    profile = ARCH_PROFILES.get((caps.backend, caps.arch))
+    profile = ARCH_PROFILES.get((caps.backend, caps.arch.split(":", 1)[0]))
+    if (caps.backend == "rocm" and caps.arch.split(":", 1)[0] == "gfx936"
+            and not has_gfx936_profile(caps)):
+        profile = None
     if alg == "csr_subgroup_pair_mixed":
         profile = {alg: profile[alg]} if profile and alg in profile else None
     if profile is not None:
@@ -985,6 +1102,27 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
                       if mean_row_nnz < bound), 64)
         stream["lanes_per_row"] = min(lanes, caps.subgroup_width)
         stream["rows_per_program"] = stream["num_warps"] * caps.subgroup_width // stream["lanes_per_row"]
+    if caps.backend == "rocm" and caps.target == "hip" and not has_gfx936_profile(caps):
+        if alg == "row_tile":
+            # Pack complete waves of short rows.  Wider average rows receive
+            # wider subgroups, reducing loop iterations without a CUDA warp32
+            # assumption.  Leave gfx936's measured row grouping untouched.
+            tile = resolved["row_tile"]
+            # Keep at least the established eight accumulation lanes: using
+            # two/four from only the mean can lengthen an outlier row's FP32
+            # dependency chain beyond the existing native-accumulation policy.
+            lanes = next((v for bound, v in ((16, 8), (32, 16), (64, 32))
+                          if mean_row_nnz < bound), 64)
+            tile["lanes_per_row"] = min(lanes, caps.subgroup_width)
+            tile["rows_per_program"] = tile["num_warps"] * caps.subgroup_width // tile["lanes_per_row"]
+            source += f":wave{caps.subgroup_width}-row-tile-v1"
+        elif alg == "row_vector":
+            # A whole row belongs to one wave; its tl.sum needs no inter-wave
+            # LDS exchange.  Each lane keeps two NNZ positions as before on
+            # wave64, while wave32 uses a correspondingly smaller tile.
+            resolved["row_vector"].update(block_nnz=2 * caps.subgroup_width, num_warps=1)
+            source += f":wave{caps.subgroup_width}-row-vector-v1"
+        _validate_config(resolved, caps)
     if config is not None:
         _merge(resolved, config)
         _validate_config(resolved, caps)

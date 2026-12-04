@@ -25,6 +25,7 @@ from tests import reference_utils
 
 
 from tests.pytest.param_shapes import (
+    QUICK_MODE,
     MNK_SHAPES,
     SPMM_FLOAT_DTYPES,
     SPMM_FLOAT_DTYPE_IDS,
@@ -42,6 +43,246 @@ from tests.pytest.accuracy_utils import (
 pytestmark = pytest.mark.skipif(not accelerator_available(), reason=ACCELERATOR_REQUIRED)
 
 _SYNTHETIC_VALUE_SCALE = 0.125
+
+
+_NONRAW_MULTIPANEL_TYPES = [
+    pytest.param(torch.float32, torch.float32, id="regular-f32"),
+    pytest.param(torch.float64, torch.float64, id="regular-f64"),
+    pytest.param(torch.complex64, torch.complex64, id="regular-c64"),
+    pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
+    pytest.param(torch.float16, torch.float16, id="mixed-f16-f16"),
+    pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
+    pytest.param(torch.bfloat16, torch.bfloat16, id="mixed-bf16-bf16"),
+    pytest.param(torch.bfloat16, torch.float32, id="mixed-bf16-f32"),
+]
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.parametrize("dtype,output_dtype", _NONRAW_MULTIPANEL_TYPES)
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+@pytest.mark.parametrize("op_b", ["non", "trans", "conj"])
+@pytest.mark.parametrize("staging", ["register", "shared"])
+@pytest.mark.parametrize("index_dtype,pointer_dtype", [(torch.int64, torch.int32)] if QUICK_MODE else
+                         [(i, p) for i in (torch.int32, torch.int64) for p in (torch.int32, torch.int64)])
+@pytest.mark.parametrize("rhs_layout", ["strided"] if QUICK_MODE else ["row", "col", "strided"])
+def test_spmm_csr_nonraw_multipanel(dtype, output_dtype, op, op_b, staging, index_dtype, pointer_dtype,
+                                   rhs_layout, record_property):
+    """Multi-overwrite shared exchange, all public type/op paths and strided output."""
+    import importlib
+    from tests.pytest.conftest import QUICK_MODE
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    runtime = importlib.import_module("flagsparse.sparse_operations._spmm_csr_runtime")
+    compute_dtype = torch.float64 if dtype in (torch.float64, torch.complex128) else torch.float32
+    for key, value in dict(algorithm="csr_shared_multipanel", a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           output_dtype=str(output_dtype), compute_dtype=str(compute_dtype),
+                           opA=op, opB=op_b, staging=staging, rhs_layout=rhs_layout,
+                           index_dtype=str(index_dtype), indptr_dtype=str(pointer_dtype)).items():
+        record_property(key, value)
+    device = accelerator_device()
+    try:
+        caps = runtime.backend_caps(device)
+        width = caps.subgroup_width
+        cfg, _ = runtime.policy.resolve_config("csr_shared_multipanel", str(dtype).removeprefix("torch."),
+                                               65, "row", caps, {"staging": staging}, op=op)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    lengths = torch.tensor([0, 1, width - 1, width, width + 1, 3 * width + 1, 0], dtype=torch.int64)
+    ptr = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
+    offsets = torch.arange(int(ptr[-1]))
+    cols = (offsets * 13) % 71
+    real = ((offsets % 11).double() - 5) / 32
+    values = (torch.complex(real, real.flip(0) / 3) if dtype.is_complex else real).to(dtype)
+    reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    dense = torch.zeros((7, 71), dtype=reference_dtype)
+    dense.index_put_((torch.repeat_interleave(torch.arange(7), lengths), cols), values.to(reference_dtype), accumulate=True)
+    n = 65 if QUICK_MODE else 129
+    inner = 71 if op == "non" else 7
+    rhs_real = ((torch.arange(inner * n).reshape(inner, n) % 17).double() - 8) / 16
+    effective = (torch.complex(rhs_real, rhs_real.flip(0) / 5) if dtype.is_complex else rhs_real).to(dtype)
+    matrix = dense if op == "non" else dense.T.conj() if op == "conj" else dense.T
+    expected = (matrix @ effective.to(reference_dtype)).to(output_dtype)
+    effective = effective.to(device)
+    # A sliced RHS tests real strides; op_b is applied exactly once by the public run.
+    if rhs_layout == "strided":
+        backing_b = torch.empty((inner, 2 * n), dtype=dtype, device=device)
+        backing_b[:, ::2] = effective
+        rhs = backing_b[:, ::2]
+    else:
+        rhs = effective if rhs_layout == "row" else effective.T.contiguous().T
+    rhs = rhs if op_b == "non" else rhs.T.conj().resolve_conj() if op_b == "conj" else rhs.T
+    data = values.to(device)
+    index = cols.to(device=device, dtype=index_dtype)
+    pointer = ptr.to(device=device, dtype=pointer_dtype)
+    original = (data.clone(), index.clone(), pointer.clone(), rhs.clone())
+    try:
+        prepared = module.prepare_spmm_csr_route(data, index, pointer, (7, 71), op=op,
+                                               alg="csr_shared_multipanel", config=cfg)
+        out_backing = torch.full((expected.shape[0], 2 * n), float("nan"), dtype=output_dtype, device=device)
+        out = out_backing[:, ::2]
+        for _ in range(2 if QUICK_MODE else 5):
+            out.fill_(float("nan"))
+            result, meta = module.flagsparse_spmm_csr_run(prepared, rhs, op_b=op_b, out=out,
+                                                         out_dtype=output_dtype, return_meta=True)
+            assert result is out
+            rtol, atol = close_tolerances(output_dtype)
+            torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+        assert meta["staging"] == staging and meta["uses_tle_raw"] is False
+        assert meta["hardware_validation"] == "unverified"
+        assert meta["barriers_per_chunk"] == (2 if staging == "shared" else 0)
+        assert torch.isnan(out_backing[:, 1::2]).all()
+        direct = module.flagsparse_spmm_csr(data, index, pointer, rhs, (7, 71), op=op, op_b=op_b,
+                                            out_dtype=output_dtype, alg="csr_shared_multipanel", config=cfg)
+        torch.testing.assert_close(direct, result, rtol=rtol, atol=atol)
+        with pytest.raises(ValueError, match="op"):
+            module.flagsparse_spmm_csr_run(prepared, rhs, op_b=op_b, op="trans" if op == "non" else "non")
+        # A valid two-dimensional output that shares A storage must be rejected.
+        alias_storage = torch.empty(max(data.numel(), result.numel()), dtype=dtype, device=device)
+        alias_data = alias_storage[:data.numel()]
+        alias_data.copy_(data)
+        alias_prepared = module.prepare_spmm_csr_route(alias_data, index, pointer, (7, 71), op=op,
+                                                     alg="csr_shared_multipanel", config=cfg)
+        alias_out = alias_storage[:result.numel()].reshape(result.shape)
+        with pytest.raises(ValueError, match="overlap|alias"):
+            module.flagsparse_spmm_csr_run(alias_prepared, rhs, op_b=op_b, out=alias_out)
+        with pytest.raises(ValueError, match="staging"):
+            module.flagsparse_spmm_csr_run(prepared, rhs, op_b=op_b, config={**cfg, "staging": "async"})
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    for actual, saved in zip((data, index, pointer, rhs), original):
+        torch.testing.assert_close(actual, saved, rtol=0, atol=0)
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.parametrize("n", [0, 1, 7, 16, 31, 32, 33, 64, 65] + ([] if QUICK_MODE else [128, 256]))
+@pytest.mark.parametrize("panels,staging", [(1, "shared"), (2, "shared"), (2, "register")] +
+                         ([] if QUICK_MODE else [(4, "shared"), (4, "register")]))
+def test_spmm_csr_nonraw_multipanel_regular_boundaries(n, panels, staging, record_property):
+    import importlib
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    for key, value in dict(algorithm="csr_shared_multipanel", a_dtype="torch.float32", rhs_dtype="torch.float32",
+                           output_dtype="torch.float32", compute_dtype="torch.float32", opA="non", opB="non",
+                           panels=panels, staging=staging).items():
+        record_property(key, value)
+    device = accelerator_device()
+    values = torch.tensor([1., -0.5, 0.25], device=device)
+    index = torch.tensor([0, 2, 0], dtype=torch.int32, device=device)
+    pointer = torch.tensor([0, 0, 3, 3], dtype=torch.int64, device=device)
+    rhs = torch.arange(4 * n, dtype=torch.float32, device=device).reshape(4, n).T.contiguous().T / 16
+    expected = torch.zeros((3, n), device=device)
+    expected[1] = 1.25 * rhs[0] - 0.5 * rhs[2]
+    try:
+        out = module.flagsparse_spmm_csr(values, index, pointer, rhs, (3, 4), alg="csr_shared_multipanel",
+                                        config=dict(panels=panels, staging=staging), dense_layout="col")
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.parametrize("dtype,output_dtype", [(torch.complex128, torch.complex128), (torch.float16, torch.float32)],
+                         ids=["regular-c128", "mixed-f16-f32"])
+@pytest.mark.parametrize("staging", ["shared", "register"])
+def test_spmm_csr_nonraw_multipanel_config_shapes(dtype, output_dtype, staging, record_property):
+    import importlib
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    runtime = importlib.import_module("flagsparse.sparse_operations._spmm_csr_runtime")
+    device = accelerator_device()
+    width = runtime.backend_caps(device).subgroup_width
+    compute_dtype = torch.float64 if dtype in (torch.float64, torch.complex128) else torch.float32
+    for key, value in dict(algorithm="csr_shared_multipanel", a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           output_dtype=str(output_dtype), compute_dtype=str(compute_dtype),
+                           opA="non", opB="non", staging=staging).items():
+        record_property(key, value)
+    try:
+        # Every supported larger-block dimension and accumulator-chain extreme
+        # is exercised with multiple overwrites and an output-panel tail.
+        configurations = ((2, 1, 1, 1),) if QUICK_MODE else ((2, 1, 1, 1), (1, 2, 2, 1), (1, 4, 2, 4))
+        for rows, panels, factor, accumulators in configurations:
+            n, count = 2 * width + 1, 5 * width + 1
+            av, bv = (0.125 + 0.0625j, 0.25 - 0.125j) if dtype.is_complex else (0.125, 0.25)
+            data = torch.full((count + 1,), av, dtype=dtype, device=device)
+            index = torch.zeros(count + 1, dtype=torch.int32, device=device)
+            pointer = torch.tensor([0, 0, count, count + 1], dtype=torch.int64, device=device)
+            rhs = torch.full((n, 5), bv, dtype=dtype, device=device).T
+            backing = torch.full((3, 2 * n), float("nan"), dtype=output_dtype, device=device)
+            out = backing[:, ::2]
+            cfg = dict(tile_rows=rows, panels=panels, block_k=factor * width, block_n=factor * width,
+                       panel_accumulators=accumulators, staging=staging)
+            result = module.flagsparse_spmm_csr(data, index, pointer, rhs, (3, 5), out=out,
+                                                alg="csr_shared_multipanel", config=cfg)
+            expected = torch.tensor([0, count, 1], dtype=torch.float64)[:, None] * (av * bv)
+            expected = expected.expand(3, n).to(output_dtype)
+            rtol, atol = close_tolerances(output_dtype)
+            torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+            assert result is out and torch.isnan(backing[:, 1::2]).all()
+        for m, inner in ((0, 0), (0, 7), (3, 0), (3, 7)):
+            data = torch.empty(0, dtype=dtype, device=device)
+            index = torch.empty(0, dtype=torch.int32, device=device)
+            pointer = torch.zeros(m + 1, dtype=torch.int64, device=device)
+            rhs = torch.ones((inner, 7), dtype=dtype, device=device)
+            result = module.flagsparse_spmm_csr(data, index, pointer, rhs, (m, inner), out_dtype=output_dtype,
+                                                alg="csr_shared_multipanel", config={"staging": staging})
+            torch.testing.assert_close(result, torch.zeros((m, 7), dtype=output_dtype, device=device))
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.parametrize("dtype,output_dtype,view_kind", [
+    (torch.complex64, torch.complex64, "conjugate"),
+    (torch.complex128, torch.complex128, "negative_conjugate"),
+    (torch.float32, torch.float32, "negative"),
+    (torch.float16, torch.float32, "negative"),
+], ids=["regular-c64-conj", "regular-c128-neg-conj", "regular-f32-neg", "mixed-f16-f32-neg"])
+@pytest.mark.parametrize("staging", ["shared", "register"])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmm_csr_nonraw_multipanel_lazy_out(dtype, output_dtype, view_kind, staging, op, record_property):
+    import importlib
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    device = accelerator_device()
+    reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    values = torch.tensor([0.25, -0.5, 0.125, 0.75], dtype=reference_dtype)
+    if dtype.is_complex:
+        values += torch.tensor([0.125j, 0.25j, -0.125j, 0.5j], dtype=reference_dtype)
+    cols = torch.tensor([0, 3, 1, 3], dtype=torch.int32)
+    ptr = torch.tensor([0, 2, 2, 4], dtype=torch.int64)
+    matrix = torch.zeros((3, 4), dtype=reference_dtype)
+    matrix[0, cols[:2].long()] = values[:2]
+    matrix[2, cols[2:].long()] = values[2:]
+    matrix = matrix if op == "non" else matrix.T.conj() if op == "conj" else matrix.T
+    inner, outer, n = matrix.shape[1], matrix.shape[0], 7
+    rhs = (torch.arange(inner * n, dtype=torch.float64).reshape(inner, n) / 16).to(dtype)
+    expected = (matrix @ rhs.to(reference_dtype)).to(output_dtype)
+    backing = torch.full((outer, 2 * n), float("nan"), dtype=output_dtype, device=device)
+    out = backing[:, ::2]
+    if "conjugate" in view_kind:
+        out = out.conj()
+    if "negative" in view_kind:
+        out = torch._neg_view(out)
+    compute_dtype = torch.float64 if dtype in (torch.float64, torch.complex128) else torch.float32
+    for key, value in dict(algorithm="csr_shared_multipanel", a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           output_dtype=str(output_dtype), compute_dtype=str(compute_dtype),
+                           opA=op, opB="non", staging=staging, output_view=view_kind).items():
+        record_property(key, value)
+    try:
+        prepared = module.prepare_spmm_csr_route(values.to(device=device, dtype=dtype), cols.to(device), ptr.to(device),
+            (3, 4), op=op, alg="csr_shared_multipanel", config={"staging": staging})
+        result, meta = module.flagsparse_spmm_csr_run(prepared, rhs.to(device), out=out, return_meta=True)
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    assert result is out
+    assert result.is_conj() == ("conjugate" in view_kind)
+    assert result.is_neg() == ("negative" in view_kind)
+    assert meta["output_buffer"] == "temporary_for_lazy_out"
+    assert meta["output_conversion"] == "copy_to_logical_view"
+    assert meta["workspace_peak_bytes"] == result.numel() * result.element_size()
+    rtol, atol = close_tolerances(output_dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    assert torch.isnan(backing[:, 1::2]).all()
 
 
 @pytest.mark.spmm_csr
@@ -864,3 +1105,139 @@ def test_spmm_csr_registered_lazy_sparse_values(alg, dtype, op, view_kind, recor
     for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
                            output_dtype=str(output_dtype), opA=op, opB="non").items():
         record_property(key, value)
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.skipif(common._backend_name() != "rocm", reason="HIP GPU required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("output_wide", [False, True])
+@pytest.mark.parametrize("op_b", ["trans"] if QUICK_MODE else ["non", "trans", "conj"])
+@pytest.mark.parametrize("index_dtype,pointer_dtype", [(torch.int64, torch.int32)] if QUICK_MODE else
+                         [(i, p) for i in (torch.int32, torch.int64) for p in (torch.int32, torch.int64)])
+@pytest.mark.parametrize("longest,n,layout", [(64, 33, "row"), (65, 65, "row"), (7, 7, "col"),
+                                            (3, 32, "strided"), (0, 0, "row")])
+def test_hip_spmm_auto_native_storage(dtype, output_wide, op_b, index_dtype, pointer_dtype, longest, n, layout):
+    import importlib
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    runtime = importlib.import_module("flagsparse.sparse_operations._spmm_csr_runtime")
+    device = accelerator_device()
+    if runtime.backend_caps(device).subgroup_width not in (32, 64):
+        pytest.skip("native HIP auto requires a reported wave32/wave64 target")
+    m, k = 5, 79
+    lengths = torch.tensor([0, min(longest, 1), longest, min(longest, 3), 0], dtype=torch.int64)
+    ptr = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
+    pos = torch.arange(int(ptr[-1]))
+    cols = (pos * 13) % k
+    values = ((pos.remainder(11).double() - 5) / 32).to(dtype)
+    dense = torch.zeros((m, k), dtype=torch.float64)
+    dense.index_put_((torch.repeat_interleave(torch.arange(m), lengths), cols), values.double(), accumulate=True)
+    rhs = ((torch.arange(k * n).reshape(k, n).remainder(17).double() - 8) / 16).to(dtype)
+    output_dtype = torch.float32 if output_wide else dtype
+    expected = (dense @ rhs.double()).to(output_dtype)
+    rhs = rhs.to(device)
+    if layout == "col":
+        rhs = rhs.T.contiguous().T
+    elif layout == "strided":
+        backing = torch.empty((k, 2 * n), device=device, dtype=dtype)
+        backing[:, ::2] = rhs
+        rhs = backing[:, ::2]
+    data, indices, indptr = values.to(device), cols.to(device=device, dtype=index_dtype), ptr.to(device=device, dtype=pointer_dtype)
+    supplied_rhs = rhs if op_b == "non" else rhs.T
+    prepared = module.prepare_spmm_csr_route(data, indices, indptr, (m, k), alg="auto")
+    backing_out = torch.full((m, 2 * n), float("nan"), dtype=output_dtype, device=device)
+    out = backing_out[:, ::2]
+    rtol, atol = close_tolerances(output_dtype)
+    result, meta = module.flagsparse_spmm_csr_run(prepared, supplied_rhs, op_b=op_b, out=out, out_dtype=output_dtype, return_meta=True, timing=True)
+    assert result is out
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    assert torch.isnan(backing_out[:, 1::2]).all()
+    assert meta["alg"] == ("csr_row_panel" if layout == "row" and n >= 8 and longest <= 64 else "csr_row_kparallel")
+    assert meta["auto_selection"] == "hip_native_storage"
+    assert meta["conversion_mode"] == "native" and meta["compute_dtype"] == "float32"
+    assert meta["input_conversion"] == "on_load"
+    # Public default and explicit auto must agree, including the wide output.
+    for alg in (None, "auto"):
+        direct = module.flagsparse_spmm_csr(data, indices, indptr, supplied_rhs, (m, k), op_b=op_b, alg=alg, out_dtype=output_dtype)
+        torch.testing.assert_close(direct.cpu(), expected, rtol=rtol, atol=atol)
+    # A prepared route must read the current values rather than a converted cache.
+    data.mul_(2)
+    updated = module.flagsparse_spmm_csr_run(prepared, rhs, out_dtype=output_dtype)
+    torch.testing.assert_close(updated.cpu(), (dense.mul(2) @ rhs.cpu().double()).to(output_dtype), rtol=rtol, atol=atol)
+    with pytest.raises(ValueError, match="op"):
+        module.flagsparse_spmm_csr_run(prepared, rhs, op="trans")
+    with pytest.raises(ValueError, match="B.shape"):
+        module.flagsparse_spmm_csr_run(prepared, rhs[:k - 1])
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.skipif(common._backend_name() != "rocm", reason="HIP GPU required")
+@pytest.mark.parametrize("algorithm", ["csr_row_panel", "csr_row_kparallel"])
+def test_hip_spmm_native_logical_output_view(algorithm):
+    import importlib
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    device = accelerator_device()
+    data = torch.tensor([0.5, -0.25], dtype=torch.float16, device=device)
+    index = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    ptr = torch.tensor([0, 2], dtype=torch.int64, device=device)
+    rhs = torch.ones((2, 33), dtype=torch.float16, device=device)
+    storage = torch.empty((1, 33), dtype=torch.float32, device=device)
+    out = torch._neg_view(storage)
+    result, meta = module.flagsparse_spmm_csr(data, index, ptr, rhs, (1, 2), alg=algorithm,
+                                             out=out, return_meta=True)
+    assert result is out
+    torch.testing.assert_close(result.cpu(), torch.full((1, 33), 0.25))
+    torch.testing.assert_close(storage.cpu(), torch.full((1, 33), -0.25))
+    assert meta["output_conversion"] == "copy_to_logical_view"
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.skipif(common._backend_name() != "rocm", reason="HIP GPU required")
+@pytest.mark.parametrize("op", ["trans", "conj"])
+def test_hip_spmm_auto_transpose_preserves_legacy_route(op):
+    import importlib
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    device = accelerator_device()
+    data = torch.tensor([0.5, -0.25, 0.125], dtype=torch.float16, device=device)
+    indices = torch.tensor([0, 2, 1], dtype=torch.int64, device=device)
+    indptr = torch.tensor([0, 2, 3], dtype=torch.int32, device=device)
+    rhs = torch.ones((2, 9), dtype=torch.float16, device=device)
+    result, meta = module.flagsparse_spmm_csr(data, indices, indptr, rhs, (2, 3), op=op,
+                                             alg="auto", out_dtype=torch.float32, return_meta=True)
+    expected = torch.tensor([0.5, 0.125, -0.25])[:, None].expand(3, 9)
+    torch.testing.assert_close(result.cpu(), expected)
+    assert meta["alg"] == "csr_base"
+
+
+@pytest.mark.spmm_csr
+@pytest.mark.skipif(common._backend_name() != "rocm", reason="HIP GPU required")
+@pytest.mark.parametrize("timing", [False, True])
+def test_hip_spmm_registered_run_uses_tensor_device(timing):
+    import importlib
+    if common._ACCEL.device_count() < 2:
+        pytest.skip("two visible HIP GPUs required")
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    previous = common._ACCEL.current_device()
+    target = 1 if previous == 0 else 0
+    device = torch.device("cuda", target)
+    data = torch.tensor([0.5, -0.25], dtype=torch.float16, device=device)
+    index = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    ptr = torch.tensor([0, 2], dtype=torch.int64, device=device)
+    rhs = torch.ones((2, 33), dtype=torch.float16, device=device)
+    prepared = module.prepare_spmm_csr_route(data, index, ptr, (1, 2), alg="auto")
+    assert common._ACCEL.current_device() == previous
+    stream = common._ACCEL.Stream(device=device)
+    with common._ACCEL.stream(stream):
+        # Preserve the target stream as that device's current stream while
+        # switching current device back to a different GPU.
+        with common._ACCEL.device(previous):
+            result, elapsed, meta = module.flagsparse_spmm_csr_run(
+                prepared, rhs, out_dtype=torch.float32, timing=timing,
+                return_time=True, return_meta=True)
+            assert common._ACCEL.current_device() == previous
+    stream.synchronize()
+    assert result.device == device and elapsed >= 0 and meta["gpu_ms"] >= 0
+    assert meta["backend_caps"]["backend"] == "rocm"
+    assert meta["alg"] == "csr_row_panel"
+    if timing:
+        assert meta["phase_diagnostics"] == "separately_measured"
+    torch.testing.assert_close(result.cpu(), torch.full((1, 33), 0.25))

@@ -27,9 +27,9 @@ ctypes over the generic API, so no CuPy build is needed (CuPy wraps none of thes
 Descriptors are created once in ``prepare``; ``run`` issues only the library call,
 so the timed window holds the same work as FlagSparse's run step.
 
-Only CUDA: on other backends ``skip_reason()`` names why, and the benchmark writes
-an empty ``cusparse_ms`` -- the row then has no vendor baseline, which is what
-``tools/baseline_bound.py`` is for.
+The registered SpMV/SpMM adapters use the detected CUDA or HIP backend. Other
+historical entry points remain CUDA-only. Unsupported native combinations write
+an empty vendor time and a reason; no promoted or converted substitute is timed.
 """
 
 import ctypes
@@ -400,6 +400,27 @@ _HIP_INDEX = {torch.int32: 2, torch.int64: 3}
 _HIP_ORDER = {"col": 1, "row": 2}
 
 
+def hipsparse_precision_reason(a_dtype, rhs_dtype, out_dtype, compute_dtype):
+    """Reject impossible low-precision contracts; candidates still need a probe.
+
+    HIP/hipSPARSE releases and DCU distributions expose different subsets. The
+    current generic API documents matching FP16/BF16 inputs with FP32 compute,
+    and either matching or FP32 output. This is NOT an availability table:
+    descriptor creation, bufferSize, preprocess and first execution in the
+    isolated worker remain authoritative for the installed library.
+    https://rocm.docs.amd.com/projects/hipSPARSE/en/latest/reference/generic.html
+    """
+    names = tuple(str(dtype).removeprefix("torch.") for dtype in
+                  (a_dtype, rhs_dtype, out_dtype, compute_dtype))
+    a, rhs, out, compute = names
+    low = ("float16", "bfloat16")
+    if any(dtype in low for dtype in names):
+        if a not in low or rhs != a or out not in (a, "float32") or compute != "float32":
+            return ("hipSPARSE low-precision candidate requires matching FP16/BF16 inputs, "
+                    "FP32 compute, and matching or FP32 output; requested " + "/".join(names))
+    return None
+
+
 def _native_operations(op_a, op_b, a_dtype, rhs_dtype):
     """Real conjugate-transpose is transpose; complex conjugation is preserved."""
     if op_a not in _OP or op_b not in _OP:
@@ -432,6 +453,10 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
     if fmt not in ("csr", "coo", "csc"):
         raise ValueError(f"unsupported native baseline format: {fmt}")
     prefix = "hipsparse" if hip else "cusparse"
+    if hip:
+        reason = hipsparse_precision_reason(arrays[0].dtype, rhs.dtype, out.dtype, compute_dtype)
+        if reason:
+            raise NotImplementedError(reason)
     names = ([ctypes.util.find_library("hipsparse"), "libhipsparse.so", "hipsparse.dll"]
              if hip else [ctypes.util.find_library("cusparse"), "libcusparse.so.12", "libcusparse.so"])
     library = None
@@ -444,6 +469,9 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
             errors.append(str(exc))
     if library is None:
         raise NotImplementedError(f"{prefix} library unavailable: {'; '.join(errors)}")
+    capability = dict(vendor_backend=prefix, vendor_format=fmt,
+                      vendor_library_name=str(getattr(library, "_name", "unknown")),
+                      vendor_capability_source="installed_library_native_probe")
 
     def function(suffix, signature=None):
         try:
@@ -455,11 +483,18 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
         return fn
 
     def check(status, operation):
-        if status == 10:  # HIPSPARSE/CUSPARSE_STATUS_NOT_SUPPORTED
-            raise NotImplementedError(f"{prefix}{operation}: native combination not supported (status 10)")
-        if status:
-            raise RuntimeError(f"{prefix}{operation} failed (status {status}, {fmt}, "
-                               f"{arrays[0].dtype}/{rhs.dtype}/{out.dtype}, {op_a}/{op_b})")
+        capability.update(vendor_status_code=int(status), vendor_probe_stage=operation)
+        if status == 10 or (hip and status in (4, 8)):
+            # HIP: ARCH_MISMATCH, MATRIX_TYPE_NOT_SUPPORTED, NOT_SUPPORTED.
+            # INVALID_VALUE, allocation and execution errors remain failures.
+            error = NotImplementedError(f"{prefix}{operation}: native combination not supported (status {status})")
+        elif status:
+            error = RuntimeError(f"{prefix}{operation} failed (status {status}, {fmt}, "
+                                 f"{arrays[0].dtype}/{rhs.dtype}/{out.dtype}, {op_a}/{op_b})")
+        else:
+            return
+        error.vendor_metadata = dict(capability)
+        raise error
 
     types = _HIP_TYPES if hip else _CUDA_TYPES
     operations = _HIP_OP if hip else _OP
@@ -497,6 +532,7 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
             check(set_stream(handle, _P(torch.cuda.current_stream(rhs.device).cuda_stream)), "SetStream")
             version = _I()
             check(function("GetVersion", [_P, ctypes.POINTER(_I)])(handle, ctypes.byref(version)), "GetVersion")
+            capability["vendor_version"] = version.value
             values, first, second = arrays
             if first.dtype not in index_types or second.dtype not in index_types:
                 raise ValueError("native sparse baseline requires int32/int64 indices")
@@ -547,8 +583,12 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
                              vendor_operation_mapping=("real_conjugate_transpose_equals_transpose"
                                                        if (actual_a, actual_b) != (op_a, op_b) else "identity"),
                              compute_dtype=str(compute_dtype))
+        plan.metadata.update(capability)
         return plan
-    except BaseException:
+    except BaseException as exc:
+        # Keep the installed version and exact failing stage even when the
+        # native library rejects a dtype before a plan can be constructed.
+        exc.vendor_metadata = dict(capability)
         for release, descriptor in reversed(destroy):
             release(descriptor)
         raise
@@ -738,7 +778,12 @@ def _isolated_benchmark_worker(request, response):
     # Only load the private request written by the parent invocation.
     payload = torch.load(request, map_location="cpu", weights_only=False)
     plan = None
-    result = {}
+    result = dict(vendor_backend="hipsparse" if payload["backend"] == "rocm" else "cusparse",
+                  vendor_format=payload["fmt"], vendor_compute_dtype="float32",
+                  vendor_a_dtype=str(payload["arrays"][0].dtype),
+                  vendor_rhs_dtype=str(payload["rhs"].dtype),
+                  vendor_output_dtype=str(payload["output_dtype"]),
+                  vendor_capability_source="installed_library_native_probe")
     stage = "device_setup"
     try:
         torch.cuda.set_device(payload["device_index"])
@@ -819,8 +864,10 @@ def _isolated_benchmark_worker(request, response):
         result.update(vendor_status="PASS" if passed else "FAIL", vendor_ms=elapsed,
                       vendor_reason="" if passed else "correctness/initial-state check failed")
     except NotImplementedError as exc:
+        result.update(getattr(exc, "vendor_metadata", {}))
         result.update(vendor_status="SKIP", vendor_reason=str(exc), vendor_error_stage=stage)
     except Exception as exc:
+        result.update(getattr(exc, "vendor_metadata", {}))
         traceback.print_exc()
         result.update(vendor_status="ERROR", vendor_reason=str(exc), vendor_error_stage=stage)
     finally:

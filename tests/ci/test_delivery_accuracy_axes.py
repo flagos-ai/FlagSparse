@@ -178,6 +178,27 @@ def test_run_accuracy_puts_the_filter_before_user_pytest_args(monkeypatch, tmp_p
     assert "-k" not in seen["cmd"] and "--user-flag" in seen["cmd"]
 
 
+def test_raw_exclusion_intersects_operator_marker_in_actual_accuracy_command(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run_subprocess(cmd, **kwargs):
+        seen["cmd"] = list(cmd)
+        return 0, "", "", 0.0, False
+
+    monkeypatch.setattr(runner, "run_subprocess", fake_run_subprocess)
+    runner.run_accuracy(project_root=tmp_path, op="spmv_csr", gpu_id=0, marker="spmv_csr",
+        mode="quick", op_dir=tmp_path, timeout=1,
+        extra_pytest_args=["-m", "not tle_raw", "-k", "nonraw and mixed", "-x"])
+    args = seen["cmd"]
+    # One -m selects the Python module pytest; only the second is a pytest option.
+    marker_index = args.index("-m", args.index("pytest") + 1)
+    assert args[marker_index + 1] == "(spmv_csr) and (not tle_raw)"
+    assert args[marker_index + 2:].count("-m") == 0
+    assert args[args.index("-k") + 1] == "nonraw and mixed" and args[-1] == "-x"
+    assert runner._accuracy_marker_arguments("spmv_csr", ["-x"]) == ("spmv_csr", ["-x"])
+    assert runner._accuracy_marker_arguments("spmm_csr", ["--markexpr=not tle_raw"])[0] == "(spmm_csr) and (not tle_raw)"
+
+
 EXTERNAL_SKIP = "Skipped: external matrix regression directory not configured"
 BUCKET_SKIP = "Skipped: legacy bucket requires int32 column indices"
 RETIRED_SKIP = "Skipped: new CSR algorithms have no verified profile for this backend"

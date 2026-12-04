@@ -596,7 +596,7 @@ class ConfigPolicy(unittest.TestCase):
         limited = policy.BackendCaps("rocm", "test", "hip", 64, 64, True, True, True)
         config, source = policy.resolve_config("row_tile", limited)
         self.assertEqual(config["row_split_reduce"]["reduce_num_warps"], 1)
-        self.assertEqual(source, "rocm:resource-conservative-v1")
+        self.assertEqual(source, "rocm:resource-conservative-v1:wave64-row-tile-v1")
         with self.assertRaises(ValueError):
             policy.resolve_config("row_tile", limited, {"row_vector": {"num_warps": 2}})
 
@@ -636,7 +636,7 @@ def runtime_namespace():
             )
             self.config_rejections = []
             self.data = types.SimpleNamespace(
-                dtype="float32", device="cuda", is_conj=lambda: False
+                dtype="float32", device="cuda", is_conj=lambda: False, numel=lambda: 7
             )
             self.kernel_indices = types.SimpleNamespace(dtype="int64")
             self.kernel_indptr = types.SimpleNamespace(dtype="int32")
@@ -661,12 +661,18 @@ def runtime_namespace():
     kernels = types.SimpleNamespace(
         build_plan=Mock(side_effect=lambda *args: object()),
         compute=Mock(side_effect=lambda p, x, y, *args: y),
+        uses_native_rocm_fp32_accumulation=Mock(return_value=False),
     )
     package._spmv_csr_kernels = kernels
     sys.modules[package.__name__] = package
+    mixed = types.ModuleType(package.__name__ + ".mixed_spmx")
+    mixed.validate_registered_output_alias = Mock()
+    mixed.resolve_registered_types = lambda a_dtype, rhs_dtype, **kwargs: {"output_dtype": a_dtype}
+    sys.modules[mixed.__name__] = mixed
     env = {
         "__package__": package.__name__,
         "_csr_config": policy,
+        "_mixed_spmx": mixed,
         "copy": copy,
         "deepcopy": deepcopy,
         "asdict": asdict,
@@ -675,9 +681,7 @@ def runtime_namespace():
         "torch": types.SimpleNamespace(empty=Mock(return_value=object())),
         "_ACCEL": types.SimpleNamespace(Event=Event, synchronize=lambda: None),
         "_spmv_device_context": lambda device: nullcontext(),
-        "_validate_spmv_x": lambda x, p: types.SimpleNamespace(
-            resolve_conj=lambda: types.SimpleNamespace(contiguous=lambda: x)
-        ),
+        "_validate_spmv_x": lambda x, p: x,
         "_spmv_check_output": lambda *a: None,
         "get_spmv_csr_algorithm_spec": policy.algorithm_spec,
         "_normalize_spmv_op": lambda op, transpose=False: (
@@ -700,13 +704,21 @@ def runtime_namespace():
     return env, Prepared(), kernels
 
 
+def runtime_tensor():
+    """Minimal tensor surface used by the current prepared/mixed type contract."""
+    tensor = types.SimpleNamespace(dtype="float32", device="cuda")
+    tensor.resolve_conj = lambda: tensor
+    tensor.contiguous = lambda: tensor
+    return tensor
+
+
 class RuntimePolicy(unittest.TestCase):
     def test_each_run_builds_plan_and_diagnostics_are_separate(self):
         env, p, kernels = runtime_namespace()
         run = env["flagsparse_spmv_csr_run"]
-        _, plain = run(p, object(), return_meta=True)
+        _, plain = run(p, runtime_tensor(), return_meta=True)
         self.assertEqual(kernels.build_plan.call_count, 1)
-        _, detailed = run(p, object(), return_meta=True, timing=True)
+        _, detailed = run(p, runtime_tensor(), return_meta=True, timing=True)
         self.assertEqual(kernels.build_plan.call_count, 3)
         self.assertEqual(kernels.compute.call_count, 3)
         self.assertEqual(plain["ms"], detailed["ms"])
@@ -724,7 +736,7 @@ class RuntimePolicy(unittest.TestCase):
         p.alg = p.alg_requested = "row_tile"
         out = object()
         result, meta = env["flagsparse_spmv_csr_run"](
-            p, object(), out=out, return_meta=True, timing=True
+            p, runtime_tensor(), out=out, return_meta=True, timing=True
         )
         self.assertIs(result, out)
         kernels.build_plan.assert_not_called()
@@ -738,7 +750,7 @@ class RuntimePolicy(unittest.TestCase):
             {"config": {"short_row_threshold": 16}},
         ):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
-                env["flagsparse_spmv_csr_run"](p, object(), **kw)
+                env["flagsparse_spmv_csr_run"](p, runtime_tensor(), **kw)
         for kw in (
             {"alg": "row_tile", "use_opt": True},
             {"use_opt": False},
@@ -746,13 +758,13 @@ class RuntimePolicy(unittest.TestCase):
             {"shape": (9, 9)},
         ):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
-                env["flagsparse_spmv_csr"](prepared=p, x=object(), **kw)
+                env["flagsparse_spmv_csr"](prepared=p, x=runtime_tensor(), **kw)
 
     def test_unrelated_errors_are_never_retried(self):
         env, p, kernels = runtime_namespace()
         kernels.compute.side_effect = RuntimeError("out of memory")
         with self.assertRaisesRegex(RuntimeError, "out of memory"):
-            env["flagsparse_spmv_csr_run"](p, object())
+            env["flagsparse_spmv_csr_run"](p, runtime_tensor())
         self.assertEqual(kernels.compute.call_count, 1)
 
 
@@ -814,10 +826,13 @@ class RocmFp32AccumulationPolicy(unittest.TestCase):
     def test_production_and_benchmark_share_the_predicate(self):
         kernels = (SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8")
         bench = (SOURCE / "_spmv_csr_benchmark.py").read_text(encoding="utf-8")
-        self.assertIn(
-            "native_rocm_fp32 = uses_native_rocm_fp32_accumulation(prepared)",
-            kernels,
-        )
+        tree = ast.parse(kernels)
+        compute = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute")
+        predicate = next(n.value for n in compute.body if isinstance(n, ast.Assign)
+                         and any(isinstance(t, ast.Name) and t.id == "native_rocm_fp32" for t in n.targets))
+        # row_subgroup_stream intentionally keeps its documented FP64 policy.
+        self.assertEqual(ast.unparse(predicate),
+                         "alg != 'row_subgroup_stream' and uses_native_rocm_fp32_accumulation(prepared)")
         self.assertIn("kernels.uses_native_rocm_fp32_accumulation(prepared)", bench)
         self.assertNotIn("max_row_nnz <= 8192", kernels)
         self.assertNotIn("tl.float32 if prepared.data.dtype == torch.float32", bench)
@@ -950,6 +965,10 @@ def test_migrated_policies_validate_capabilities_and_workspace():
         with unittest.TestCase().assertRaises(ValueError):
             csr.resolve_config(algorithm, "float16", 33, "row", caps, override)
     for alg in csr.NEW_ALGORITHMS:
+        if alg == "csr_shared_multipanel":
+            # This independently tested shared/register route has no global
+            # split descriptor workspace and a separate reviewed package gate.
+            continue
         cfg, info = csr.resolve_config(alg, "float16" if alg in ("csr_nnz_panel_reduce", "csr_panel_staged_mixed") else "complex128", 33, "col", caps)
         assert info["backend_caps"]["backend"] == "rocm"
         assert cfg["workspace_bytes"] == 256 * 1024 * 1024
@@ -2270,8 +2289,263 @@ def test_portfolio_raw_wrapper_launch_and_dialect_contract():
     assert all({key.arg for key in call.keywords} == {"output_indices"} for call in calls_07)
     assert {tuple(ast.literal_eval(call.keywords[0].value)) for call in calls_07} == {(4,), (4, 5)}
     assert not call_06.keywords
+    # FlagTree 0.6/0.7 raw.call invokes func.make_llvm directly. CodeGenerator
+    # passes builtin arguments unchanged, so a constexpr parameter must be
+    # unwrapped explicitly; the official global-handle example has no wrapper.
+    assert all(ast.unparse(call.args[0]) == "FUNCTION.value"
+               for call in [*calls_07, call_06])
     prepare = functions["prepare_w1_raw"]
     dialect_calls = [n for n in ast.walk(prepare) if isinstance(n, ast.Call)
                      and ast.unparse(n.func) == "raw.dialect"]
     assert len(dialect_calls) == 2
     assert sorted("extern_func_name" in {k.arg for k in call.keywords} for call in dialect_calls) == [False, True]
+    # A constexpr-bound Raw handle is not visited as a global source
+    # dependency. Give ASTSource.hash the existing cache_key protocol instead
+    # of falling back to CUDAJITFunction's process-local object address.
+    identity = next(n.value for n in ast.walk(prepare) if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "compile_identity" for t in n.targets))
+    assert {k.arg for k in identity.keywords} >= {
+        "source_sha256", "flagtree_version", "triton_version", "compiler_path",
+        "compiler_version", "compiler_flags", "entry", "raw_family",
+    }
+    assert any(isinstance(n, ast.Assign) and any(
+        isinstance(t, ast.Attribute) and ast.unparse(t) == "function.cache_key" for t in n.targets
+    ) for n in ast.walk(prepare))
+    assert "raw_cache_key=function.cache_key" in ast.unparse(prepare)
+
+
+def test_portfolio_benchmark_only_skips_explicit_capability_errors():
+    tree = ast.parse((ROOT / "tests/test_spmv_csr.py").read_text(encoding="utf-8"))
+    handler = next(n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)
+                   and n.type is not None and ast.unparse(n.type) == "NotImplementedError")
+    block = compile(ast.Module(body=handler.body, type_ignores=[]), "benchmark-error-handler", "exec")
+    for algorithm, error, status in (
+        ("csr_warp_private_reduce", policy.BackendCapabilityUnavailable("missing clang"), "SKIP"),
+        ("csr_warp_private_reduce", NotImplementedError("Raw lowering failed"), "ERROR"),
+        ("row_vector", NotImplementedError("legacy unsupported combination"), "SKIP"),
+    ):
+        trace = Mock()
+        namespace = dict(alg=algorithm, exc=error, row={}, failures=0,
+                         csr_policy=policy, traceback=trace)
+        exec(block, namespace)
+        assert namespace["row"] == dict(status=status, reason=str(error))
+        assert namespace["failures"] == int(status == "ERROR")
+        assert trace.print_exc.call_count == int(status == "ERROR")
+
+
+def test_coo_injected_index_error_does_not_capture_missing_capability_or_compile_error():
+    """Strict fallback checks must not turn a missing compiler into a regex FAIL."""
+    tree = ast.parse((ROOT / "tests/pytest/test_spmv_coo_accuracy.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    check = unittest.TestCase()
+    for name in ("test_spmv_coo_runclass_fallback_and_isolation",
+                 "test_spmv_coo_portfolio_mixed_fallback_and_contract"):
+        function = functions[name]
+        declaration = next(n for n in function.body if isinstance(n, ast.ClassDef)
+                           and n.name == "InjectedIndexCompatibilityError")
+        namespace = {}
+        exec(compile(ast.Module(body=[declaration], type_ignores=[]), name, "exec"), namespace)
+        expected = namespace[declaration.name]
+        # Check the actual type chosen by the GPU test's assertion, without
+        # importing its GPU module or constructing tensors.
+        assertion = next(n for n in ast.walk(function) if isinstance(n, ast.Call)
+                         and ast.unparse(n.func) == "pytest.raises"
+                         and any(k.arg == "match" and isinstance(k.value, ast.Constant)
+                                 and k.value.value == "int64 indices unsupported" for k in n.keywords))
+        assert isinstance(assertion.args[0], ast.Name) and assertion.args[0].id == declaration.name
+        assert issubclass(expected, RuntimeError)
+        assert policy.is_index_compatibility_error(expected("int64 indices unsupported (injected)"))
+        for fault in (policy.BackendCapabilityUnavailable("TLE raw CUDA requires clang >= 20"),
+                      RuntimeError("Raw CUDA compilation failed")):
+            with check.assertRaises(type(fault)) as caught:
+                with check.assertRaisesRegex(expected, "int64 indices unsupported"):
+                    raise fault
+            assert caught.exception is fault
+
+
+def test_nonraw_csr_specs_precision_and_strict_configuration():
+    from dataclasses import replace
+    caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
+                              scan=True, fp32_atomic=True, fp64_atomic=True)
+    owner, boundary = policy.NONRAW_ALGORITHMS
+    defaults = {
+        owner: dict(block_nnz=64, blocks_per_program=4, owner_reuse=True, flush_mode="change",
+                    num_warps=2, num_stages=1),
+        boundary: dict(rows_per_program=8, block_nnz=128, num_warps=2, num_stages=1),
+    }
+    check = unittest.TestCase()
+    for alg in policy.ALGORITHMS:
+        assert policy.algorithm_spec(alg)["uses_tle_raw"] == (alg in policy.PORTFOLIO_RAW_ALGORITHMS)
+    for alg in (owner, boundary):
+        spec = policy.algorithm_spec(alg)
+        assert alg in policy.NEW_ALGORITHMS
+        assert spec["ops"] == ("non", "trans", "conj")
+        assert spec["value_dtypes"] == policy.VALUE_DTYPES
+        assert spec["index_dtypes"] == spec["indptr_dtypes"] == ("int32", "int64")
+        assert spec["backends"] == ("cuda", "rocm")
+        assert not spec["uses_tle"] and not spec["uses_tle_raw"]
+        assert not spec["cross_call_plan_cache"]
+        assert spec["transpose_strategy"] == "per_run_csr_rebuild"
+        assert spec["validation"] == "hardware_unverified"
+        assert spec["compute_dtype_by_input"] == dict(float16="float32", bfloat16="float32",
+            float32="float64", float64="float64", complex64="complex64", complex128="complex128")
+        assert spec["half_output_dtypes"] == {dt: (dt, "float32") for dt in ("float16", "bfloat16")}
+        cfg, source, rejected = policy.resolve_config(alg, caps, return_rejections=True)
+        assert cfg == defaults[alg] and source == "nonraw-conservative-v1" and rejected == []
+        for key, choices in spec["config_candidates"].items():
+            for choice in choices:
+                supplied = {key: choice}
+                resolved, source = policy.resolve_config(alg, caps, supplied)
+                assert resolved == dict(defaults[alg], **supplied) and source == "explicit"
+                assert supplied == {key: choice}
+        for backend, width in (("cuda", 32), ("rocm", 64)):
+            target = replace(caps, backend=backend, subgroup_width=width)
+            for dtype in policy.VALUE_DTYPES:
+                for op in spec["ops"]:
+                    for indices, indptr in (("int32", "int32"), ("int64", "int32"),
+                                             ("int32", "int64"), ("int64", "int64")):
+                        policy.validate_support(alg, op, dtype, indices, indptr, target)
+            assert policy.resolve_config(alg, target)[0] == defaults[alg]
+        for feature in ("int64", "reduction", "scan"):
+            missing = replace(caps, **{feature: None})
+            with check.assertRaises(policy.BackendCapabilityUnavailable):
+                policy.resolve_config(alg, missing)
+            with check.assertRaises(policy.BackendCapabilityUnavailable):
+                policy.validate_support(alg, "non", "float16", "int32", "int32", missing)
+        for dtype in ("float32", "float64", "complex128"):
+            with check.assertRaises(policy.BackendCapabilityUnavailable):
+                policy.validate_support(alg, "non", dtype, "int32", "int64", replace(caps, fp64=False))
+        for invalid in ({"block_nnz": True}, {"block_nnz": 48}, {"num_warps": 3},
+                        {"num_warps": False}, {"num_stages": 2}, {"unrelated_field": 1},
+                        {"workspace_limit_bytes": 0}, {"layout_mode": "compiler"}):
+            with check.assertRaises(ValueError):
+                policy.resolve_config(alg, caps, invalid)
+        for invalid in ([], "", 0):
+            with check.assertRaises(TypeError):
+                policy.resolve_config(alg, caps, invalid)
+        small = replace(caps, subgroup_width=64, max_threads_per_block=64)
+        assert policy.resolve_config(alg, small)[0]["num_warps"] == 1
+        with check.assertRaises(ValueError):
+            policy.resolve_config(alg, small, {"num_warps": 2})
+        for missing in (replace(caps, backend="cpu"), replace(caps, subgroup_width=0),
+                        replace(caps, max_threads_per_block=0)):
+            with check.assertRaises(policy.BackendCapabilityUnavailable):
+                policy.resolve_config(alg, missing)
+    for dtype, feature in (("float16", "fp32_atomic"), ("bfloat16", "fp32_atomic"),
+                           ("complex64", "fp32_atomic"), ("float32", "fp64_atomic"),
+                           ("float64", "fp64_atomic"), ("complex128", "fp64_atomic")):
+        with check.assertRaises(policy.BackendCapabilityUnavailable):
+            policy.validate_support(owner, "non", dtype, "int64", "int32", replace(caps, **{feature: None}))
+        policy.validate_support(boundary, "non", dtype, "int64", "int32",
+                                replace(caps, fp32_atomic=None, fp64_atomic=None))
+    for invalid in ({"owner_reuse": 1}, {"blocks_per_program": True}, {"blocks_per_program": 3},
+                    {"flush_mode": "never"}, {"rows_per_program": 8}):
+        with check.assertRaises(ValueError):
+            policy.resolve_config(owner, caps, invalid)
+    for invalid in ({"rows_per_program": True}, {"rows_per_program": 4}, {"block_nnz": 32},
+                    {"owner_reuse": True}, {"blocks_per_program": 4}, {"flush_mode": "change"}):
+        with check.assertRaises(ValueError):
+            policy.resolve_config(boundary, caps, invalid)
+
+
+def test_nonraw_csr_query_and_native_dispatch_do_not_prepare_raw():
+    tree = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    getter = functions["get_spmv_csr_algorithm_spec"]
+    namespace = {"_csr_config": policy}
+    exec(compile(ast.Module(body=[getter], type_ignores=[]), "nonraw-spec-query", "exec"), namespace)
+    with patch.object(policy, "portfolio_tle_reason", side_effect=AssertionError("Raw probe")), \
+         patch.object(policy, "abc_tle_reason", side_effect=AssertionError("TLE probe")):
+        for alg in policy.NONRAW_ALGORITHMS:
+            assert not namespace[getter.name](alg)["uses_tle_raw"]
+    declared = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "SPMV_CSR_NEW_ALGORITHMS" for t in n.targets))
+    assert set(policy.NONRAW_ALGORITHMS) <= set(ast.literal_eval(declared))
+    dispatch = functions["_execute_spmv_route"]
+    native = next(n for n in ast.walk(dispatch) if isinstance(n, ast.If)
+                  and ast.unparse(n.test) == "alg in _csr_config.NONRAW_ALGORITHMS")
+    assert "run_nonraw_spmv" in ast.unparse(native)
+    kernels = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    gpu = {n.name: n for n in kernels.body if isinstance(n, ast.FunctionDef)}
+    wrapper = ast.unparse(gpu["run_nonraw_spmv"])
+    assert "owner_state_stream_kernel" in wrapper and "rowboundary_stream_kernel" in wrapper
+    assert not any(name in wrapper for name in ("run_nnz_local_reduce", "run_abc", "run_portfolio",
+                                                 "build_plan", "launch_w1_raw", "prepare_w1_raw"))
+    assert "enable_fp_fusion=False" in wrapper
+    # Scalar host names and histogram masks must never be used as fake TL APIs.
+    heads = gpu["_rowboundary_heads"]
+    histograms = [n for n in ast.walk(heads) if isinstance(n, ast.Call)
+                  and ast.unparse(n.func) == "tl.histogram"]
+    assert len(histograms) == 1
+    assert {k.arg: ast.unparse(k.value) for k in histograms[0].keywords} == {"num_bins": "T", "mask": "active"}
+
+
+def test_nonraw_spmm_multipanel_package_caps_and_storage_contract():
+    from dataclasses import replace
+    from importlib.metadata import PackageNotFoundError
+    csr, _ = _extension_policies()
+    check = unittest.TestCase()
+    alg = "csr_shared_multipanel"
+    spec = csr.algorithm_spec(alg)
+    assert spec["uses_tle"] and not spec["uses_tle_raw"] and spec["validation"] == "unverified"
+    assert spec["value_dtypes"] == csr.DTYPES and spec["ops"] == ("non", "trans", "conj")
+    assert spec["layouts"] == ("row", "col", "strided") and spec["compute_dtype"] == "native_component"
+    assert spec["half_output_dtypes"] == {dt: (dt, "float32") for dt in ("float16", "bfloat16")}
+    base = csr.BackendCaps("cuda", "cuda", "sm80", 32, 1024, (1, 2, 4, 8),
+                           True, True, True, True, True, True, True, shared_memory_per_block=65536)
+    for caps, version in ((base, "0.7.0"),
+                          (replace(base, backend="rocm", target="hip", arch="gfx936", subgroup_width=64),
+                           "0.7.1a1+hcu3.6")):
+        assert csr.multipanel_tle_reason(caps, version) is None
+        assert csr.multipanel_tle_reason(replace(caps, subgroup_width=16), version)
+        assert csr.multipanel_tle_reason(caps, "0.7.0+hcu3.6")
+        assert csr.multipanel_tle_reason(caps, "0.7.0+triton3.6")
+        with patch("importlib.metadata.version", return_value=version):
+            for dtype in csr.DTYPES:
+                for layout in spec["layouts"]:
+                    for op in spec["ops"]:
+                        cfg, info = csr.resolve_config(alg, dtype, 33, layout, caps, op=op)
+                        assert cfg == dict(tile_rows=2, block_k=caps.subgroup_width,
+                            block_n=caps.subgroup_width, panels=2, panel_accumulators=2,
+                            num_warps=4, num_stages=1, staging="shared")
+                        element_bytes = dict(float16=2, bfloat16=2, float32=4, float64=8,
+                                             complex64=8, complex128=16)[dtype]
+                        assert info["shared_bytes"] == 2 * caps.subgroup_width * (element_bytes + 4)
+                        assert info["hardware_validation"] == "unverified" and not info["uses_tle_raw"]
+                        assert "workspace_bytes" not in cfg
+            for rows in (1, 2):
+                for panels in (1, 2, 4):
+                    for staging in ("shared", "register"):
+                        cfg, info = csr.resolve_config(alg, "float16", 1, "strided", caps,
+                            dict(tile_rows=rows, panels=panels, staging=staging))
+                        assert cfg["num_warps"] == rows * panels and info["config_source"] == "explicit"
+                        assert bool(info["shared_bytes"]) == (staging == "shared")
+            unknown_shared = replace(caps, shared_memory_per_block=0)
+            with check.assertRaises(csr.BackendCapabilityUnavailable):
+                csr.resolve_config(alg, "float16", 33, "row", unknown_shared)
+            cfg, info = csr.resolve_config(alg, "float16", 33, "row", unknown_shared, {"staging": "register"})
+            assert info["shared_bytes"] == 0 and cfg["staging"] == "register"
+            with check.assertRaises(csr.BackendCapabilityUnavailable):
+                csr.resolve_config(alg, "complex128", 33, "row", replace(caps, shared_memory_per_block=1))
+            for invalid in ({"workspace_bytes": 256}, {"staging": "async"}, {"tile_rows": True},
+                            {"panels": 3}, {"panel_accumulators": 3}, {"block_k": 16},
+                            {"block_n": 16}, {"num_warps": 2}, {"num_stages": 2}):
+                with check.assertRaises(ValueError):
+                    csr.resolve_config(alg, "float16", 33, "row", caps, invalid)
+            for feature in ("int64", "reduction", "fp64"):
+                with check.assertRaises(csr.BackendCapabilityUnavailable):
+                    csr.resolve_config(alg, "complex128", 33, "row", replace(caps, **{feature: None}))
+            for feature in ("stable_sort", "scan"):
+                with check.assertRaises(csr.BackendCapabilityUnavailable):
+                    csr.resolve_config(alg, "float16", 33, "row", replace(caps, **{feature: None}), op="trans")
+    with patch("importlib.metadata.version", side_effect=PackageNotFoundError("flagtree")):
+        assert csr.multipanel_tle_reason(base)
+        with check.assertRaises(csr.BackendCapabilityUnavailable):
+            csr.resolve_config(alg, "float16", 33, "row", base)
+    with patch("importlib.metadata.version", return_value="0.7.0"), \
+         patch.dict(csr.BACKEND_PROFILES, {("cuda", alg): {"panels": 1}}), \
+         patch.dict(csr.ARCH_PROFILES, {("cuda", "sm80", alg): {"panels": 3}}):
+        cfg, info = csr.resolve_config(alg, "float16", 33, "row", base)
+        assert cfg["panels"] == 1 and cfg["num_warps"] == 2 and len(info["config_rejections"]) == 1
+        cfg, info = csr.resolve_config(alg, "float16", 33, "row", base, {"panels": 4})
+        assert cfg["num_warps"] == 8 and info["config_source"] == "explicit"

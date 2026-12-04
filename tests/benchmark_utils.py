@@ -20,10 +20,45 @@ from pathlib import Path
 import torch
 
 
+SPARSE_METRIC_FIELDS = [
+    "metrics_model", "metrics_time_basis", "metrics_gpu_time_basis", "metrics_traffic_kind", "metrics_excludes",
+    "useful_flops", "sparse_input_bytes", "rhs_gather_bytes", "output_write_bytes", "logical_bytes",
+    "arithmetic_intensity", "useful_gflops", "logical_gbs", "gnnz_s", "gpu_useful_gflops",
+    "gpu_logical_gbs", "gpu_gnnz_s", "metrics_reason", "reference_bandwidth_gbs",
+    "reference_bandwidth_source", "reference_peak_gflops", "reference_peak_source",
+    "logical_bw_ratio", "gpu_logical_bw_ratio", "logical_roofline_gflops", "gpu_logical_roofline_ratio",
+]
+
+
+def regular_sparse_metrics(row, *, operator, shape, nnz, dtype, index_dtype,
+                           dense_cols=1, op="non", indptr_dtype=None,
+                           reference_options=None, fallback_reason=None):
+    """Attach comparable logical rates without inventing complex/promoted work.
+
+    Unsupported accounting is independent of correctness: keep the case result
+    and explain missing rates. A promoted legacy case must never look like native
+    FP16 bandwidth. The type-combination runner measures the native route.
+    """
+    from tests.utils import sparse_work_metrics, sparse_reference_metrics
+
+    name = str(dtype).removeprefix("torch.")
+    if fallback_reason or name not in ("float16", "bfloat16", "float32", "float64"):
+        result = dict(metrics_model="not_applicable", metrics_reason=fallback_reason or
+                      "logical-access v1 supports real values only; timings remain available")
+    else:
+        result = sparse_work_metrics(operator=operator, shape=tuple(map(int, shape)), nnz=int(nnz),
+            dense_cols=int(dense_cols), a_dtype=dtype, rhs_dtype=dtype, output_dtype=dtype,
+            index_dtype=index_dtype, indptr_dtype=indptr_dtype or index_dtype, op=op,
+            ms=row.get("ms"), gpu_ms=row.get("gpu_ms"))
+    result.update(sparse_reference_metrics(result, **(reference_options or {})))
+    return result
+
+
 CSR_LOCALITY_FIELDS = ["locality_diagnostic_status", "locality_diagnostic_reason", "locality_diagnostic_path",
                        "locality_summary", "structure_fingerprint", "matrix_fingerprint", "rhs_fingerprint"]
 CSR_EXPERIMENT_FIELDS = ["compiler_tier", "flagtree_api", "flagtree_version", "tle_module_path", "shared_product_bytes_per_cta", "event_count", "events_per_program", "atomic_scope", "local_ordering_scope",
                          "row_order", "compute_timing_scope", "raw_compiler", "raw_compiler_flags",
+                         "raw_compiler_version", "raw_cache_key", "raw_compiled_source_sha256",
                          "raw_source_name", "raw_source_path", "raw_source_sha256", "raw_abi", "raw_arch_flags",
                          "toolchain_validation", "fp_contract", "layout_mode", "elements_per_lane",
                          "nnz_per_warp", "owner_reuse", "flush_mode"]
@@ -128,6 +163,31 @@ def owner_stream_structure(*, owners=None, indptr=None, nnz_per_warp=256, warp_w
                 interpretation="adjacent_runs_only_nonadjacent_equal_owners_are_separate_atomics")
 
 
+def program_owner_stream_structure(*, owners=None, indptr=None, config=None):
+    """Use the same state model at the native kernel's program-wide scope."""
+    cfg = config or {}
+    width, blocks = cfg.get("block_nnz", 64), cfg.get("blocks_per_program", 4)
+    result = owner_stream_structure(owners=owners, indptr=indptr,
+        nnz_per_warp=width * blocks, warp_width=width,
+        flush_mode=cfg.get("flush_mode", "change"), owner_reuse=cfg.get("owner_reuse", True))
+    for old, new in (("nnz_per_warp", "nnz_per_program"), ("warp_width", "block_nnz"),
+                     ("total_warps", "total_programs"), ("sampled_warps", "sampled_programs"),
+                     ("warp_chunks", "program_rounds")):
+        result[new] = result.pop(old)
+    result.update(model="program_owner_stream_v1", blocks_per_program=blocks,
+                  coverage=result["coverage"].replace("warps", "programs"))
+    return result
+
+
+def work_counter_names(label):
+    """Schema for separately instrumented kernels; never infer physical warps."""
+    if label == "csr_rowboundary_stream_reduce":
+        return ("histogram_calls", "valid_row_fragments", "valid_nnz", "valid_rows", "empty_rows", "scan_elements")
+    rounds = ("valid_program_rounds" if label in
+              ("csr_owner_state_stream_atomic", "coo_owner_state_stream_atomic") else "valid_warp_chunks")
+    return ("searches", rounds, "nonempty_flushes", "emitted_runs", "atomic_components", "owner_reuses")
+
+
 def sparse_execution_structure(operator, first, second, shape, *, op="non", op_b="non", alg="",
                                config=None, rhs_shape=(), rhs_stride=(), element_bytes=4, a_bytes=4, index_bytes=4):
     """Bounded extra models shared by the existing six benchmark entry points."""
@@ -141,9 +201,13 @@ def sparse_execution_structure(operator, first, second, shape, *, op="non", op_b
                   alg=alg, metric_scope="software_work_models_not_hardware_counters")
     if fmt == "coo":
         owners = first if op == "non" else second
-        result["owner_stream"] = owner_stream_structure(owners=owners,
-            nnz_per_warp=cfg.get("nnz_per_warp", 256), flush_mode=cfg.get("flush_mode", "change"))
-        result["mapping_status"] = "algorithm_lane_mapping" if alg == "coo_owner_stream_atomic" else "comparison_mapping_not_algorithm_schedule"
+        if alg == "coo_owner_state_stream_atomic":
+            result["owner_stream"] = program_owner_stream_structure(owners=owners, config=cfg)
+            result["mapping_status"] = "algorithm_program_mapping"
+        else:
+            result["owner_stream"] = owner_stream_structure(owners=owners,
+                nnz_per_warp=cfg.get("nnz_per_warp", 256), flush_mode=cfg.get("flush_mode", "change"))
+            result["mapping_status"] = "algorithm_lane_mapping" if alg == "coo_owner_stream_atomic" else "comparison_mapping_not_algorithm_schedule"
     elif fmt == "csr":
         if op != "non":
             result.update(mapping_status="not_modeled", reason="transpose execution pointers are not supplied to this original-input diagnostic")
@@ -152,10 +216,14 @@ def sparse_execution_structure(operator, first, second, shape, *, op="non", op_b
                 rows_per_group=cfg.get("rows_per_group", cfg.get("rows_per_program", 8)),
                 lanes_per_row=cfg.get("lanes_per_row", 8), elements_per_lane=cfg.get("elements_per_lane", 1),
                 long_threshold=cfg.get("long_row_threshold"))
-            result["owner_stream"] = owner_stream_structure(indptr=second,
-                nnz_per_warp=cfg.get("nnz_per_warp", 256), flush_mode=cfg.get("flush_mode", "change"),
-                owner_reuse=cfg.get("owner_reuse", True))
-            result["mapping_status"] = "stream_algorithm_and_comparison_group" if alg == "csr_cursor_stream_atomic" else "explicit_comparison_models_not_hardware_schedule"
+            if alg == "csr_owner_state_stream_atomic":
+                result["owner_stream"] = program_owner_stream_structure(indptr=second, config=cfg)
+                result["mapping_status"] = "algorithm_program_mapping_and_comparison_group"
+            else:
+                result["owner_stream"] = owner_stream_structure(indptr=second,
+                    nnz_per_warp=cfg.get("nnz_per_warp", 256), flush_mode=cfg.get("flush_mode", "change"),
+                    owner_reuse=cfg.get("owner_reuse", True))
+                result["mapping_status"] = "stream_algorithm_and_comparison_group" if alg == "csr_cursor_stream_atomic" else "explicit_comparison_models_not_hardware_schedule"
     elif fmt == "csc":
         result["column_group"] = row_group_iteration_structure(second,
             rows_per_group=cfg.get("columns_per_program", 4), lanes_per_row=cfg.get("lanes_per_column", 8))
@@ -888,7 +956,7 @@ def add_type_combo_arguments(parser, *, spmm=False):
     add_profiler_arguments(parser)
     parser.add_argument("--type-combos", help="A:RHS:output triples, comma-separated")
     if spmm:
-        parser.add_argument("--op-b", default="non", help="non,trans,conj or all (type-combos)")
+        parser.add_argument("--op-b", default="non", help="non,trans,conj or all (type-combos or CSR SpMM)")
     parser.add_argument("--vendor-diagnostic", default=None, help="CSC SpMM: ones_fanin,rectangular")
     parser.add_argument("--diagnostic-lengths", default="128,256,512,1024,2048,4096")
     parser.add_argument("--vendor-alg", default="default", help="CUDA SpMM: default,csr_alg1,csr_alg2,csr_alg3")
@@ -897,19 +965,22 @@ def add_type_combo_arguments(parser, *, spmm=False):
         ("--indptr-dtypes", dict(default=None)),
         ("--config", dict(default=None)),
         ("--fail-fast", dict(action="store_true")),
+        ("--exclude-raw", dict(action="store_true", help="Exclude TLE Raw algorithms; retain non-Raw TLE layouts/shared kernels")),
         ("--synthetic", dict(action="store_true")),
         ("--vendor-timeout", dict(type=float, default=180.0)),
         ("--reference-bandwidth-gbs", dict(type=float, default=None)),
         ("--reference-bandwidth-source", dict(default=None)),
         ("--reference-peak-gflops", dict(type=float, default=None)),
         ("--reference-peak-source", dict(default=None)),
-        ("--perf-metrics", dict(action="store_true", help="Useful real-value throughput and modeled logical bandwidth (type combos or regular SpMV CSR/COO; not hardware counters)")),
+        ("--perf-metrics", dict(action="store_true", help="Useful real-value throughput and modeled logical bandwidth for CSR/COO/CSC SpMV/SpMM; not hardware counters")),
         ("--locality-diagnostics", dict(action="store_true", help="Bounded CPU structure/mapping models outside sampling; requires --perf-metrics and CSV")),
         ("--task-diagnostics", dict(action="store_true", help="CSR SpMV only: separate queue/worker diagnostics, outside performance samples")),
         ("--task-diagnostic-repeats", dict(type=int, default=1, help="Separate diagnostic runs per three-tier case (1..16)")),
     ):
         if option not in parser._option_string_actions:
             parser.add_argument(option, **kwargs)
+    parser.add_argument("--no-perf-metrics", dest="perf_metrics", action="store_false",
+                        default=False, help="Disable modeled metrics, including a runner's backend default")
     for alias, candidates in (
         ("--ops", ("--op",)), ("--dtypes", ("--dtype",)),
         ("--index-dtypes", ("--index-dtype",)),
@@ -943,6 +1014,15 @@ def parse_type_combos(value, argv):
     if not combos or any(combo not in allowed for combo in combos):
         raise ValueError("expected FP16/BF16 matching inputs with same-type or FP32 output")
     return combos
+
+
+def algorithm_exclusion_reason(spec, *, exclude_raw=False, exclude_tle=False):
+    """Filter declarative specs without preparing a kernel or a Raw compiler."""
+    if exclude_raw and spec.get("uses_tle_raw", False):
+        return "excluded TLE Raw"
+    if exclude_tle and spec.get("uses_tle", False):
+        return "excluded TLE"
+    return None
 
 
 def parse_vendor_options(operator, args):
@@ -996,14 +1076,14 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     if any(value is not None for value in reference_options.values()) and not args.perf_metrics:
         parser.error("reference bandwidth/peak options require --perf-metrics")
     if not args.type_combos:
-        if getattr(args, "perf_metrics", False) and operator not in ("spmv_csr", "spmv_coo"):
-            parser.error("--perf-metrics requires --type-combos except regular SpMV CSR/COO")
+        # All six regular CSR/COO/CSC paths expose the same model. For legacy
+        # COO entry points, metrics select the registered default route.
         if operator == "spmv_coo" and getattr(args, "perf_metrics", False) and not getattr(args, "alg", None):
-            parser.error("regular COO --perf-metrics requires --alg (registered benchmark path)")
-        if getattr(args, "op_b", "non") != "non":
-            parser.error("--op-b currently requires --type-combos")
-        if isinstance(getattr(args, "dense_cols", None), str):
-            parser.error("a --dense-cols list currently requires --type-combos")
+            args.alg = "auto"
+        if getattr(args, "op_b", "non") != "non" and operator != "spmm_csr":
+            parser.error("--op-b requires --type-combos except CSR SpMM")
+        if isinstance(getattr(args, "dense_cols", None), str) and operator != "spmm_csr":
+            parser.error("a --dense-cols list requires --type-combos except CSR SpMM")
         return False
     from flagsparse.sparse_operations._common import _backend_name
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
@@ -1061,6 +1141,16 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
         raise RuntimeError("an accelerator is required for type-combination benchmarks")
     module = importlib.import_module("flagsparse.sparse_operations." + operator)
     query = getattr(module, "list_" + operator + "_algorithms")
+    get_spec = getattr(module, "get_" + operator + "_algorithm_spec")
+    algorithm_specs = {name: get_spec(name) for name in query()}
+    exclusions = {name: reason for name, spec in algorithm_specs.items()
+                  if (reason := algorithm_exclusion_reason(spec,
+                      exclude_raw=getattr(args, "exclude_raw", False),
+                      exclude_tle=getattr(args, "exclude_tle", False))) is not None}
+    if requested not in ("auto", "all", "compare"):
+        conflicts = {name: exclusions[name] for name in requested.split(",") if name in exclusions}
+        if conflicts:
+            parser.error(f"explicit algorithms conflict with exclusion flags: {conflicts}")
     prepare = getattr(module, "prepare_" + operator + ("_route" if matrix else ""))
     run = getattr(module, "flagsparse_" + operator + "_run")
     backend, device = _backend_name(), accelerator_device()
@@ -1084,6 +1174,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
             environment.update(source_commit="unknown", source_dirty=None, source_info_reason=str(exc))
         try:
             environment["device_name"] = ACCEL.get_device_name(device)
+            properties = ACCEL.get_device_properties(device)
+            environment["device_arch"] = str(getattr(properties, "gcnArchName", "") or
+                (f"sm_{properties.major}{properties.minor}" if backend == "cuda" else "unknown"))
+            environment["subgroup_width"] = getattr(properties, "warp_size", None)
         except (AttributeError, TypeError, RuntimeError) as exc:
             environment.update(device_name=str(device), device_info_reason=str(exc))
     csv_path = option("csv_" + fmt, "csv")
@@ -1103,7 +1197,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
               "vendor_diagnostic_path", "vendor_diagnostics", "vendor_library_name", "vendor_library_path",
               "vendor_library_sha256", "vendor_library_identity_reason", "vendor_algorithm_id",
               "vendor_format", "vendor_a_dtype", "vendor_rhs_dtype", "vendor_output_dtype",
-              "vendor_alpha", "vendor_beta", "reference", "rtol", "atol"]
+              "vendor_alpha", "vendor_beta", "vendor_capability_source", "vendor_probe_stage", "vendor_status_code",
+              "reference", "rtol", "atol", "exclude_raw"]
     if operator == "spmv_csr":
         fields += ["output_reused", "event_time_boundary", "output_allocation_policy", "consumer_fused_ms", "consumer_timing_scope", "task_diagnostic_status", "task_diagnostic_reason",
                    "task_diagnostic_path", "task_diagnostic_runs", "task_queue_order_variants", "timing_samples", "wall_samples"]
@@ -1115,11 +1210,12 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     if args.locality_diagnostics:
         fields += CSR_LOCALITY_FIELDS
     if metrics_enabled:
+        fields += SPARSE_METRIC_FIELDS
         fields += ["metrics_model", "metrics_time_basis", "useful_flops", "sparse_input_bytes",
                    "rhs_gather_bytes", "output_write_bytes", "logical_bytes", "arithmetic_intensity",
                    "useful_gflops", "logical_gbs", "gnnz_s", "gpu_useful_gflops", "gpu_logical_gbs", "metrics_reason",
                    "sample_count", "sample_kept", "sample_min_ms", "sample_median_ms", "sample_max_ms", "sample_cv",
-                   "matrix_fingerprint", "rhs_fingerprint", "input_seed", "device_name", "device_info_reason",
+                   "matrix_fingerprint", "rhs_fingerprint", "input_seed", "device_name", "device_arch", "subgroup_width", "device_info_reason",
                    "torch_version", "triton_version", "python_version", "hip_version", "cuda_version",
                    "source_commit", "source_dirty", "source_info_reason",
                    "prepared_run_ms", "prepared_run_time_basis", "prepared_useful_gflops", "prepared_logical_gbs",
@@ -1260,16 +1356,11 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                     rhs = rhs.contiguous() if layout == "row" else rhs.T.contiguous().T
                 supported = query(op=op, dtype=dtype, rhs_dtype=rhs_dtype, out_dtype=output_dtype,
                                   backend=backend, **({"layout": layout} if matrix else {}))
-                excluded_tle = {}
-                if operator == "spmv_csr":
-                    for name in query():
-                        spec = module.get_spmv_csr_algorithm_spec(name)
-                        reason = spec.get("unavailable_reason")
-                        if getattr(args, "exclude_tle", False) and spec.get("uses_tle"):
-                            reason = "excluded TLE"
-                        if reason:
-                            excluded_tle[name] = reason
-                    supported = tuple(name for name in supported if name not in excluded_tle)
+                excluded_tle = dict(exclusions)
+                for name, spec in algorithm_specs.items():
+                    if spec.get("unavailable_reason"):
+                        excluded_tle.setdefault(name, spec["unavailable_reason"])
+                supported = tuple(name for name in supported if name not in excluded_tle)
                 selected = list(supported) if requested in ("all", "compare") else requested.split(",")
                 if requested in ("all", "compare"):
                     print(f"[compare] {combo} {op}/{op_b} {layout}: {', '.join(selected) or '(none)'}")
@@ -1296,7 +1387,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                    source_nonfinite=source_nonfinite, source_max_abs=source_max_abs,
                                    diagnostic_case=diagnostic, flagsparse_measurement_reused=False,
                                    reference="cpu_fp64_quantized_inputs", rtol=close_tolerances(output_dtype)[0],
-                                   atol=close_tolerances(output_dtype)[1])
+                                   atol=close_tolerances(output_dtype)[1],
+                                   exclude_raw=bool(getattr(args, "exclude_raw", False)))
                         if metrics_enabled:
                             row.update(environment, matrix_fingerprint=matrix_fingerprint, rhs_fingerprint=rhs_fingerprint)
                             if coo_structure is not None:
@@ -1511,8 +1603,8 @@ def validate_profiler_arguments(operator, args, parser):
     if not getattr(args, "profile", None):
         return
     supported = ("spmv_csr", "spmv_coo", "spmv_csc", "spmm_csr", "spmm_coo", "spmm_csc")
-    if operator not in supported or (operator not in ("spmv_csr", "spmv_coo") and not getattr(args, "type_combos", None)):
-        parser.error("--profile requires --type-combos, except regular SpMV CSR/COO")
+    if operator not in supported or (operator not in ("spmv_csr", "spmv_coo", "spmm_csr") and not getattr(args, "type_combos", None)):
+        parser.error("--profile requires --type-combos, except regular SpMV CSR/COO and SpMM CSR")
     alg = (getattr(args, "alg", None) or "").strip().lower()
     if not alg or alg in ("auto", "all", "compare") or "," in alg:
         parser.error("--profile requires one explicit algorithm, not auto/all/compare")
@@ -2041,9 +2133,9 @@ def _profile_worker(payload_path):
         if stages:
             diagnostics.update(stage_status="collected", stage_reason="", stages=sorted(stages))
         if counters:
-            names = ("searches", "valid_warp_chunks", "nonempty_flushes", "emitted_runs", "atomic_components", "owner_reuses")
             work = []
             for label, tensor in counters:
+                names = work_counter_names(label)
                 values = tensor.detach().cpu()
                 if values.numel() % len(names):
                     raise RuntimeError(f"unexpected {label} work-counter schema: {tuple(values.shape)}")

@@ -95,6 +95,85 @@ def test_migrated_algorithms_use_existing_accuracy_files_and_markers():
         assert f"def test_{op}_migrated_empty" in source
 
 
+def test_nonraw_candidates_remain_in_existing_delivery_and_raw_is_separate():
+    candidates = {
+        "spmv_csr": ("csr_owner_state_stream_atomic", "csr_rowboundary_stream_reduce"),
+        "spmv_coo": ("coo_owner_state_stream_atomic",),
+        "spmm_csr": ("csr_shared_multipanel",),
+    }
+    for op, names in candidates.items():
+        accuracy = PROJECT_ROOT / "tests" / "pytest" / f"test_{op}_accuracy.py"
+        assert list((PROJECT_ROOT / "tests").rglob(accuracy.name)) == [accuracy]
+        source = _read(accuracy)
+        assert f"@pytest.mark.{op}" in source and f"def test_{op}_nonraw" in source
+        assert all(name in source for name in names)
+        benchmark = _read(PROJECT_ROOT / "tests" / f"test_{op}.py")
+        assert "exclude_raw" in benchmark and "run_type_combo_benchmark" in benchmark
+    assert "tle_raw:" in _read(PROJECT_ROOT / "pytest.ini")
+    for op in ("spmv_csr", "spmv_coo"):
+        source = _read(PROJECT_ROOT / "tests" / "pytest" / f"test_{op}_accuracy.py")
+        assert "pytest.mark.tle_raw" in source
+
+
+def test_spmm_best_summary_keeps_accuracy_fail_timings_and_operation_axes():
+    import ast
+    import math
+    tree = ast.parse(_read(PROJECT_ROOT / "tests/test_spmm_csr.py"))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_best_rows")
+    scope = {"math": math}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "spmm-best-policy", "exec"), scope)
+    common = dict(matrix="fixture", dtype="float32", index_dtype="int32", op="non", op_b="non",
+                  layout="row", dense_cols=32, gpu_ms=1.0, torch_vs_alg_speedup=2.0,
+                  cusparse_vs_alg_speedup=3.0)
+    rows = [dict(common, alg="accurate", status="PASS", ms=2.0),
+            dict(common, alg="numerical_fail", status="FAIL", ms=1.0),
+            dict(common, alg="execution_error", status="FAIL", ms=None),
+            dict(common, alg="wall_execution_error", status="FAIL", ms=0.1, execution_error=True),
+            dict(common, alg="invalid_time", status="FAIL", ms=float("nan")),
+            dict(common, alg="other_op_b", status="PASS", ms=3.0, op_b="trans"),
+            dict(common, alg="other_pointer_type", status="PASS", ms=0.5, indptr_dtype="int64")]
+    result = scope["_best_rows"](rows)
+    assert len(result) == 3
+    selected = next(row for row in result if row["op_b"] == "non" and row["indptr_dtype"] == "int32")
+    assert selected["best_alg"] == "numerical_fail" and selected["best_status"] == "FAIL"
+    assert selected["best_ms"] == 1.0
+
+
+def test_spmm_regular_pointer_types_reach_case_and_preserve_legacy_defaults():
+    import ast
+    import itertools
+
+    tree = ast.parse(_read(PROJECT_ROOT / "tests/test_spmm_csr.py"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    scope = {"itertools": itertools}
+    exec(compile(ast.Module(body=[functions["_index_pairs"]], type_ignores=[]),
+                 "spmm-index-policy", "exec"), scope)
+    names = ["int32", "int64"]
+    assert scope["_index_pairs"](names, None) == [("int32", "int32"), ("int64", "int64")]
+    assert scope["_index_pairs"](names, names) == list(itertools.product(names, repeat=2))
+    calls = [n for n in ast.walk(functions["main"]) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name) and n.func.id == "run_one_case"]
+    assert calls and all(any(k.arg == "indptr_dtype_name" for k in call.keywords) for call in calls)
+    case = ast.unparse(functions["run_one_case"])
+    assert "indptr.to(INDEX_DTYPE_MAP[indptr_dtype_name])" in case
+    assert "row['indptr_dtype'] = indptr_dtype_name" in case
+
+
+def test_spmm_regular_execution_errors_are_not_algorithm_name_based_skips():
+    import ast
+
+    tree = ast.parse(_read(PROJECT_ROOT / "tests/test_spmm_csr.py"))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_one_case")
+    handlers = [n for n in ast.walk(function) if isinstance(n, ast.ExceptHandler)
+                and "failed_row" in ast.unparse(n)]
+    assert len(handlers) == 1
+    handler = ast.unparse(handlers[0])
+    assert "(fs.SpmmCsrAlgorithmUnavailable, BackendCapabilityUnavailable)" in handler
+    assert "failed_row['execution_error'] = True" in handler
+    assert "traceback.print_exc()" in handler
+    assert "if alg in" not in handler
+
+
 def test_independent_mixed_cases_use_existing_gpu_delivery_files():
     candidates = {
         "spmv_csr": "csr_subgroup_pair_mixed",

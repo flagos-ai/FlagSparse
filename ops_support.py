@@ -108,12 +108,15 @@ class SourceModule:
         return self.shared.get(name)
 
     def _eval(self, node: ast.AST) -> Any:
-        if isinstance(node, ast.Tuple):
-            return tuple(self._flatten(el) for el in node.elts)
-        if isinstance(node, ast.List):
-            return tuple(self._flatten(el) for el in node.elts)
-        if isinstance(node, ast.Set):
-            return tuple(self._flatten(el) for el in node.elts)
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            values = []
+            for element in node.elts:
+                value = self._eval(element)
+                if isinstance(element, ast.Starred):
+                    values.extend(self._as_tuple(value))
+                else:
+                    values.append(value)
+            return tuple(values)
         if isinstance(node, ast.Dict):
             return {
                 self._eval(k): self._eval(v)
@@ -313,7 +316,11 @@ def registry(modules: dict[str, SourceModule]) -> tuple[ApiSpec, ...]:
                 indices=DEFAULT_INDEX_DTYPES,
                 ops=(modules["_spmx_column_config"].get("CSC_ALGORITHMS")[name]
                      if fmt == "CSC" else ("non", "trans", "conj")),
-                notes="explicit native extension; half/bfloat16: FP32 compute, same-type or FP32 output; main preparation contract; hardware validation pending",
+                notes=("non-Raw FlagTree layout/shared multipanel; register/shared controls, six dtypes/four half combinations; target/API capability checked; hardware unverified"
+                       if name == "csr_shared_multipanel" else
+                       "pure Triton COO program-wide owner state, unsorted and native component compute; six dtypes/four half combinations; hardware unverified"
+                       if name == "coo_owner_state_stream_atomic" else
+                       "explicit native extension; half/bfloat16: FP32 compute, same-type or FP32 output; main preparation contract; hardware validation pending"),
             )
             for operator, fmt, source, constant in (
                 ("spmm", "CSR", "_spmm_csr_config", "NEW_ALGORITHMS"),
@@ -366,7 +373,9 @@ def registry(modules: dict[str, SourceModule]) -> tuple[ApiSpec, ...]:
                 index_const="SUPPORTED_INDEX_DTYPES",
                 ops=(("non",) if algorithm in ("csr_row_scalar_strip", "csr_row_static_tile", "csr_row_scalar_bound", "csr_row_scalar_tail_reduce", "csr_longrow_queue_atomic", "csr_longrow_grid_atomic", "csr_short_rowqueue_vector", "csr_short_rowqueue_strided_vector", "csr_longrow_cooperative_reduce", "csr_three_tier_queue_reduce", "csr_three_tier_bounded_reduce", "csr_three_tier_ticket_reduce", "csr_three_tier_fused_static_reduce") else
                      ("trans", "conj") if algorithm == "csr_transpose_sharded_atomic" else spmv_ops),
-                notes=("CUDA only; FlagTree 0.7 explicit storage layout; six dtypes/four half combinations; hardware unverified"
+                notes=("pure Triton CSR program-wide owner state / boundary histogram scan; six dtypes/four half combinations, CSR FP32 computes FP64; no Raw compiler; hardware unverified"
+                       if algorithm in ("csr_owner_state_stream_atomic", "csr_rowboundary_stream_reduce") else
+                       "CUDA only; FlagTree 0.7 explicit storage layout; six dtypes/four half combinations; hardware unverified"
                        if algorithm == "csr_storage_layout_reduce" else
                        "CUDA only; FlagTree 0.6/0.7 Raw CUDA and matching compiler required; independent warp/private or owner-cursor stream; six dtypes/four half combinations; hardware unverified"
                        if algorithm in ("csr_warp_private_reduce", "csr_cursor_stream_atomic") else
@@ -699,7 +708,7 @@ def rows_for_spec(
         status = "UNVERIFIED"
         notes.append("new CSR SpMV route requires backend-specific hardware validation")
 
-    if spec.route in ('csr_nnz_segment_panel_atomic', 'csr_subgroup_pair_mixed', 'csr_panel_staged_mixed', 'coo_stream_prefetch_mixed', 'coo_stream_panel_prefetch_mixed', 'csc_subgroup_pair_mixed', 'csc_panel_staged_mixed') and status == "SUPPORTED":
+    if spec.route in ('csr_shared_multipanel', 'coo_owner_state_stream_atomic', 'csr_nnz_segment_panel_atomic', 'csr_subgroup_pair_mixed', 'csr_panel_staged_mixed', 'coo_stream_prefetch_mixed', 'coo_stream_panel_prefetch_mixed', 'csc_subgroup_pair_mixed', 'csc_panel_staged_mixed') and status == "SUPPORTED":
         status = "UNVERIFIED"
 
     ops = spec.ops

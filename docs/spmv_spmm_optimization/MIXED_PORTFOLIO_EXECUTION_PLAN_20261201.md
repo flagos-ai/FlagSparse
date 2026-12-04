@@ -1,5 +1,7 @@
 # Mixed多方向优化实施计划：独立算法、机制诊断与泛化验收
 
+> 2026-12-03执行顺序调整：以[排除Raw后的复盘与路线](SPMV_NONRAW_PORTFOLIO_REVIEW_20261203.md)为当前规划。下文W0/W1保留既有实现记录，不要求先解决Clang才能开展纯Triton/非Raw TLE；D1已获得首批准确性PASS，三个Raw仍受工具链阻断。本次仅更新文档，不变更算子、测试或默认路由。
+
 日期：2026-12-01。目标：`FlagSparse-main/zyq_sparse`。状态：**W0诊断与W1四个候选已源码接入，硬件编译、准确性和性能均待验证；W2/W3仍为计划**。依据为[十方向总规划](MIXED_GM_TLE06_TLE07_PORTFOLIO_20261201.md)和[12.01数据分析](../../../test_mixed_data/12.01data/analysis/REPORT.md)。本地未运行算子、pytest或离线编译，不将源码接入称为实机支持。
 
 ## 1. 本次交付范围与约束
@@ -223,3 +225,11 @@ Raw ABI按官方固定源码核查：0.6使用[`0.6.0+triton3.6`](https://github
 基线与静态验收记录在本日期的[analysis目录](../../../test_mixed_data/12.01data/analysis/)。本次不新增顶层算法API，不修改统一runner默认交付选择；原GPU benchmark的compare会枚举可用新候选，原marker会收集新增accuracy。主数据仍先落CSV再运行独立profiler。精度FAIL与有效性能分别记录。
 
 下一批优先同时推进：D2协作长行分工的独立原型、D5原生CSC trans/conj、D4多面板真实复用与E4实际peer映射诊断。D3先做编译机制实验；E3/E5需同步或复用证据后推进，保持十项台账，不因为本批四项已接入就删除其他方向。
+
+### portfolio_183044 首批正确性反馈与修复
+
+本批 quick/normal 均为：CSR regular 14 PASS/30 SKIP，CSR mixed 20 PASS/42 SKIP；COO regular 39 SKIP，COO mixed 40 SKIP/1 FAIL。通过项属于 D1；三个 Raw 候选在准备阶段因找不到 Clang ≥20 阻断，尚无 Raw 编译或数值验收结论。COO FAIL 是 strict 回退测试误捕获能力异常后的消息匹配失败，不是数值错误。
+
+修复采用局部改动：注入索引异常使用专用异常类；Raw constexpr 句柄用 `.value` 解包后传给 `raw.call`；容器包装脚本透传显式 `CLANG` 并在容器内检查可执行文件；新 CSR benchmark 仅将明确能力异常记为 SKIP，内部 `NotImplementedError` 保留 ERROR/traceback。Raw 句柄补齐基于源码、编译器版本和参数的稳定 `cache_key`，沿用编译器已有缓存协议，不新增算子缓存。旧算法计算体、默认配置和计时边界不变。
+
+本批结果不能作为进入 Raw 性能测试的依据。须先补齐容器可见的 Clang ≥20，确认三个 Raw 候选实际执行而非 SKIP，再重跑 quick/normal。升级 FlagTree Python 包本身不证明具备外部 CUDA Raw 编译器。详细证据见日期目录 `portfolio_183044/ROOT_CAUSE_AND_FIX.md`；源码静态修复与硬件复测分别记录。

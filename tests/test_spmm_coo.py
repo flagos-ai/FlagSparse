@@ -848,6 +848,8 @@ def run_one_alg_case(
     progress=False,
     input_arrays=None,
     config=None,
+    perf_metrics=False,
+    reference_options=None,
 ):
     matrix_name = os.path.basename(path)
 
@@ -1040,6 +1042,11 @@ def run_one_alg_case(
         if timing:
             row_out["process_gpu_ms"] = result["process_gpu_ms"]
             row_out["compute_ms"] = result["compute_ms"]
+        if perf_metrics:
+            from benchmark_utils import regular_sparse_metrics
+            row_out.update(regular_sparse_metrics(row_out, operator="spmm_coo", shape=shape,
+                nnz=data.numel(), dtype=dtype, index_dtype=index_dtype,
+                dense_cols=dense_cols, op=op, reference_options=reference_options))
         rows.append(row_out)
         if diagnose:
             diag = {
@@ -2364,12 +2371,17 @@ def run_all_dtypes_export_csv(
     alg_names=None,
     diagnose=False,
     config=None,
+    perf_metrics=False,
+    reference_options=None,
 ):
     alg_names = _parse_algs(None, route=route) if alg_names is None else alg_names
     csv_path = _normalize_csv_path(csv_path)
     rows = []
     diag_rows = []
     fieldnames = list(PERF_FIELDS)
+    if perf_metrics:
+        from benchmark_utils import SPARSE_METRIC_FIELDS
+        fieldnames += SPARSE_METRIC_FIELDS
     if timing:
         fieldnames += TIMING_FIELDS
     best_path = csv_path[:-4] + ".best.csv"
@@ -2409,6 +2421,8 @@ def run_all_dtypes_export_csv(
                             diagnose,
                             progress=True,
                             config=config,
+                            perf_metrics=perf_metrics,
+                            reference_options=reference_options,
                         )
                         rows.extend(case_rows)
                         diag_rows.extend(case_diag_rows)
@@ -3121,6 +3135,13 @@ def main():
     args = parser.parse_args()
     if run_type_combo_benchmark("spmm_coo", args, parser):
         return
+    reference_options = dict(reference_gbs=args.reference_bandwidth_gbs,
+        bandwidth_source=args.reference_bandwidth_source, peak_gflops=args.reference_peak_gflops,
+        peak_source=args.reference_peak_source)
+    if args.perf_metrics:
+        if args.alg is None:
+            args.alg = "auto"
+        print("Metrics use full GPU event time and modeled logical accesses, NOT DRAM/HBM counters.")
     config = None
     if args.config is not None:
         try:
@@ -3154,29 +3175,41 @@ def main():
 
     if args.synthetic and args.alg is not None:
         device = accelerator_device()
-        data = torch.tensor([1, -2, 3, 1, 0], dtype=value_dtype, device=device)
-        row = torch.tensor([0, 3, 0, 6, 3], dtype=index_dtype, device=device)
-        col = torch.tensor([1, 2, 1, 4, 0], dtype=index_dtype, device=device)
+        explicit_flags = {token.split("=", 1)[0] for token in sys.argv[1:]}
+        synthetic_dtypes = (_parse_csv_tokens(args.dtypes, dtype_map, "--dtypes")
+                            if "--dtypes" in explicit_flags else [value_dtype])
+        synthetic_indices = (_parse_csv_tokens(args.index_dtypes, index_map, "--index-dtypes")
+                             if "--index-dtypes" in explicit_flags else [index_dtype])
         rows = []
-        for op_name in op_names:
-            for layout_name in layout_names:
-                result, _ = run_one_alg_case(
-                    "synthetic", value_dtype, _dtype_name(index_dtype), index_dtype,
-                    op_name, layout_name, alg_names, args.dense_cols, args.warmup,
-                    args.iters, not args.no_cusparse, args.timing, args.diagnose,
-                    input_arrays=(data, row, col, (7, 5)),
-                    config=config,
-                )
-                rows.extend(result)
-                for item in result:
-                    print(f"{item['alg']} {op_name}/{layout_name}: {item['status']} "
-                          f"ms={item['ms']} vendor={item['cusparse_ms']} "
-                          f"speedup={item.get('cusparse_vs_alg_speedup')} {item.get('reason', '')}")
+        for selected_dtype in synthetic_dtypes:
+            for selected_index in synthetic_indices:
+                data = torch.tensor([1, -2, 3, 1, 0], dtype=selected_dtype, device=device)
+                row = torch.tensor([0, 3, 0, 6, 3], dtype=selected_index, device=device)
+                col = torch.tensor([1, 2, 1, 4, 0], dtype=selected_index, device=device)
+                for op_name in op_names:
+                    for layout_name in layout_names:
+                        result, _ = run_one_alg_case(
+                            "synthetic", selected_dtype, _dtype_name(selected_index), selected_index,
+                            op_name, layout_name, alg_names, args.dense_cols, args.warmup,
+                            args.iters, not args.no_cusparse, args.timing, args.diagnose,
+                            input_arrays=(data, row, col, (7, 5)),
+                            config=config,
+                            perf_metrics=args.perf_metrics,
+                            reference_options=reference_options,
+                        )
+                        rows.extend(result)
+                        for item in result:
+                            print(f"{item['alg']} {_dtype_name(selected_dtype)}/{_dtype_name(selected_index)} "
+                                  f"{op_name}/{layout_name}: {item['status']} "
+                                  f"ms={item['ms']} vendor={item['cusparse_ms']} "
+                                  f"speedup={item.get('cusparse_vs_alg_speedup')} {item.get('reason', '')}")
         if args.csv:
             output = Path(_normalize_csv_path(args.csv))
             output.parent.mkdir(parents=True, exist_ok=True)
             with output.open("w", newline="", encoding="utf-8") as handle:
-                writer = csv.DictWriter(handle, fieldnames=PERF_FIELDS + (TIMING_FIELDS if args.timing else []), extrasaction="ignore")
+                from benchmark_utils import SPARSE_METRIC_FIELDS
+                writer = csv.DictWriter(handle, fieldnames=PERF_FIELDS + (TIMING_FIELDS if args.timing else [])
+                    + (SPARSE_METRIC_FIELDS if args.perf_metrics else []), extrasaction="ignore")
                 writer.writeheader()
                 writer.writerows(rows)
         return
@@ -3259,6 +3292,8 @@ def main():
             alg_names=alg_names,
             diagnose=args.diagnose,
             config=config,
+            perf_metrics=args.perf_metrics,
+            reference_options=reference_options,
         )
         import q4_variant_bench
 
@@ -3338,6 +3373,8 @@ def main():
                     args.timing,
                     args.diagnose,
                     config=config,
+                    perf_metrics=args.perf_metrics,
+                    reference_options=reference_options,
                 )
                 for row in rows:
                     print(
