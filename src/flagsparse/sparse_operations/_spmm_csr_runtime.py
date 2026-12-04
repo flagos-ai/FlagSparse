@@ -42,6 +42,7 @@ def output_has_internal_overlap(out):
 
 
 def backend_caps(device):
+    from ._hcu import compiler_backend
     backend = common._backend_name()
     try:
         with common._ACCEL.device(device) if backend == "rocm" else nullcontext():
@@ -82,6 +83,7 @@ def backend_caps(device):
             True if backend == "rocm" and target_name == "hip" else
             int(getattr(props, "major", 0)) >= 6 if backend == "cuda" and target_name == "cuda" else None)),
         shared_memory_per_block=int(property_value("shared_memory_per_block", "sharedMemPerBlock", default=0) or 0),
+        compiler_backend=compiler_backend(),
     )
 
 

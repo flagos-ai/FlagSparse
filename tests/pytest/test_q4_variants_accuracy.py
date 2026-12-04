@@ -397,3 +397,117 @@ def test_spmv_sell_writes_caller_out(dtype, strided_out):
     _check(out, _wide(A) @ _wide(x.cpu()), dtype)
     if strided_out:
         assert bool((storage[1::2] == -7.0).all())
+
+
+@pytest.mark.spmv_sell
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32,
+                                   torch.float64, torch.complex64, torch.complex128, torch.int8])
+@pytest.mark.parametrize("slice_size", [3, 8, 64])
+def test_spmv_sell_hcu_reads_native_storage(dtype, slice_size, monkeypatch):
+    import importlib
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        pytest.skip("checks the native HCU SELL route")
+    module = importlib.import_module("flagsparse.sparse_operations.spmv_sell")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("HCU SELL must not construct or launch a CSR route")
+    monkeypatch.setattr(module, "_rocm_sell_csr_plan", forbidden)
+    monkeypatch.setattr(module, "_rocm_sell_real_kernel", forbidden)
+    gen = torch.Generator().manual_seed(87)
+    m, k = 37, 19
+    dense, rhs = _sparse(m, k, dtype, gen), _rand((k,), dtype, gen)
+    values, cols, offsets = _dev(*fs.dense_to_sell(dense, slice_size))
+    x = _dev(rhs)[0]
+    output_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else torch.int32 if dtype == torch.int8 else dtype
+    storage = torch.full((2 * m,), -7, dtype=output_dtype, device=x.device)
+    out = storage[::2]
+    result = fs.flagsparse_spmv_sell(values, cols, offsets, x, (m, k), slice_size=slice_size,
+                                   out=out, out_dtype=output_dtype)
+    assert result is out and bool((storage[1::2] == -7).all())
+    _check(result, _wide(dense) @ _wide(rhs), output_dtype)
+
+
+@pytest.mark.parametrize("kind", [
+    pytest.param("spmv_coo", marks=pytest.mark.spmv_coo),
+    pytest.param("spmv_csc", marks=pytest.mark.spmv_csc),
+    pytest.param("spmm_csc", marks=pytest.mark.spmm_csc),
+])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_hcu_coo_csc_keep_native_prepared_arrays(kind, dtype, op, monkeypatch):
+    import importlib
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        pytest.skip("checks HCU native COO/CSC routes")
+    transpose = importlib.import_module("flagsparse.sparse_operations._spmv_csr_transpose")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("HCU COO/CSC must not construct a CSR gather plan")
+    monkeypatch.setattr(transpose, "prepare", forbidden)
+    monkeypatch.setattr(transpose, "make_plan", forbidden)
+    gen = torch.Generator().manual_seed(93)
+    dense = _sparse(9, 7, dtype, gen)
+    logical = _op(dense, op)
+    module = importlib.import_module("flagsparse.sparse_operations." + kind)
+    rhs = _rand((logical.shape[1], 5) if kind == "spmm_csc" else (logical.shape[1],), dtype, gen)
+    if kind == "spmv_coo":
+        data, row, col = _coo(dense)
+        prepared = module.prepare_spmv_coo(data, row, col, dense.shape, op=op, sort_by_row=True)
+        assert prepared.non_csr_plan is None and prepared.transpose_csr_plan is None
+        run = lambda: module.flagsparse_spmv_coo(prepared=prepared, x=_dev(rhs)[0], op=op)
+    elif kind == "spmv_csc":
+        data, indices, indptr = _csc(dense)
+        prepared = module.prepare_spmv_csc(data, indices, indptr, dense.shape, op=op)
+        assert prepared.non_gather_plan is None and prepared.csr_delegate is None
+        run = lambda: module.flagsparse_spmv_csc(prepared=prepared, x=_dev(rhs)[0], op=op)
+    else:
+        data, indices, indptr = _csc(dense)
+        prepared = module.prepare_spmm_csc_route(data, indices, indptr, dense.shape, op=op)
+        assert prepared.rocm_non_gather_plan is None
+        run = lambda: module.flagsparse_spmm_csc_run(prepared, _dev(rhs)[0])
+    _check(run(), _wide(logical) @ _wide(rhs), dtype)
+
+
+@pytest.mark.spmv_csc
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_csc_hcu_half_auto_stays_native(dtype, op, monkeypatch):
+    import importlib
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        pytest.skip("checks HCU native low-precision CSC default")
+    module = importlib.import_module("flagsparse.sparse_operations.spmv_csc")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("HCU half CSC auto must not use the cross-format mixed path")
+    monkeypatch.setattr(module, "_spmv_csc_via_mixed", forbidden)
+    gen = torch.Generator().manual_seed(94)
+    dense = _sparse(9, 7, dtype, gen)
+    logical = _op(dense, op)
+    rhs = _rand((logical.shape[1],), dtype, gen)
+    data, indices, indptr = _csc(dense)
+    result = module.flagsparse_spmv_csc(data, indices, indptr, _dev(rhs)[0], dense.shape,
+                                        op=op, alg="auto", out_dtype=torch.float32)
+    _check(result, _wide(logical) @ _wide(rhs), torch.float32)
+
+
+@pytest.mark.spmv_sell
+@pytest.mark.parametrize("dtype,view", [(torch.float32, "negative"),
+                                       (torch.complex64, "conjugate")])
+def test_spmv_sell_hcu_preserves_logical_views(dtype, view):
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        pytest.skip("checks HCU native SELL logical views")
+    gen = torch.Generator().manual_seed(95)
+    dense, rhs = _sparse(17, 11, dtype, gen), _rand((11,), dtype, gen)
+    values, cols, offsets = _dev(*fs.dense_to_sell(dense, 3))
+    rhs_device = _dev(rhs)[0]
+    backing = torch.empty(17, dtype=dtype, device=rhs_device.device)
+    if view == "negative":
+        values, x, out = torch._neg_view(values), torch._neg_view(rhs_device), torch._neg_view(backing)
+        cols, offsets = torch._neg_view(-cols), torch._neg_view(-offsets)
+        expected = _wide(-dense) @ _wide(-rhs)
+    else:
+        values, x, out = values.conj(), rhs_device.conj(), backing.conj()
+        expected = _wide(dense.conj()) @ _wide(rhs.conj())
+    result = fs.flagsparse_spmv_sell(values, cols, offsets, x, dense.shape, slice_size=3, out=out)
+    assert result is out
+    _check(result.resolve_conj().resolve_neg(), expected, dtype)

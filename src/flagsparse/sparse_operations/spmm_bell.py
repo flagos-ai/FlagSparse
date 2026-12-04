@@ -18,6 +18,7 @@ import ctypes
 from dataclasses import dataclass
 
 from ._common import *
+from ._spmx_column_config import hcu_tile_launch
 
 import triton
 import triton.language as tl
@@ -141,10 +142,13 @@ def _resolve_spmm_bell_launch(prepared, n_dense_cols):
             "device_warp_size": int(backend_info["device_warp_size"]),
         }
     block_n = prepared.block_n if prepared.block_n_override else rocm_launch["block_n"]
+    # This kernel keeps only a BLOCK_N output vector live; sparse block entries
+    # are consumed serially. More waves than this vector needs add idle threads.
+    hcu_launch = hcu_tile_launch(prepared.data.device, block_n)
     return {
         "block_n": int(block_n),
-        "num_warps": int(rocm_launch["num_warps"]),
-        "num_stages": int(rocm_launch["num_stages"]),
+        "num_warps": int(hcu_launch.get("num_warps", rocm_launch["num_warps"])),
+        "num_stages": int(hcu_launch.get("num_stages", rocm_launch["num_stages"])),
         "launch_backend": rocm_launch["backend"],
         "device_warp_size": int(rocm_launch["device_warp_size"]),
     }
@@ -1144,3 +1148,14 @@ def flagsparse_spmm_bell(
         return_meta=return_meta,
         timing=timing,
     )
+
+
+from ._hcu import is_hcu_runtime
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmm_bell_route = _hcu_device_guard(prepare_spmm_bell_route)
+    flagsparse_spmm_bell_run = _hcu_device_guard(flagsparse_spmm_bell_run)
+    flagsparse_spmm_bell = _hcu_device_guard(flagsparse_spmm_bell)

@@ -33,7 +33,7 @@ def _portfolio_compiled(kernel, label):
         _portfolio_compiled_hook(kernel, label)
 
 
-def prepare_w1_raw():
+def prepare_w1_raw(caps=None):
     """Bind the reviewed 0.6/0.7 Raw file API outside the prepared run."""
     from importlib import import_module
     from importlib.metadata import version
@@ -43,6 +43,15 @@ def prepare_w1_raw():
     import shutil
     import subprocess
     from . import _spmv_csr_config as policy
+
+    if caps is not None and caps.backend != "cuda" and not policy.is_hcu_caps(caps):
+        raise policy.BackendCapabilityUnavailable("Raw SpMV requires CUDA warp32 or the reviewed HCU wave64 compiler")
+    if caps is not None and policy.is_hcu_caps(caps):
+        from ._spmv_hcu_raw import prepare_hcu_raw
+        function, environment = prepare_hcu_raw(caps=caps)
+        # Same tensor ABI; the device source and compiler identity are HCU-only.
+        globals()["_portfolio_raw_language"] = import_module("triton.experimental.tle.language.raw")
+        return function, environment
 
     reason = policy.portfolio_tle_reason("csr_warp_private_reduce")
     if reason:
@@ -111,11 +120,14 @@ def prepare_w1_raw():
     return function, environment
 
 
-def prepare_portfolio_layout(config):
+def prepare_portfolio_layout(config, caps=None):
     from importlib import import_module
     from importlib.metadata import version
     from . import _spmv_csr_config as policy
-    reason = policy.portfolio_tle_reason("csr_storage_layout_reduce")
+    if caps is not None and caps.backend != "cuda" and not policy.is_hcu_caps(caps):
+        raise policy.BackendCapabilityUnavailable("explicit TLE layout requires CUDA or the reviewed HCU compiler")
+    hcu = caps is not None and policy.is_hcu_caps(caps)
+    reason = policy.portfolio_tle_reason("csr_storage_layout_reduce", backend="rocm" if hcu else None)
     if reason:
         raise policy.BackendCapabilityUnavailable(reason)
     global _abc_tle
@@ -125,9 +137,10 @@ def prepare_portfolio_layout(config):
     if missing:
         raise RuntimeError(f"declared FlagTree 0.7 layout APIs are missing: {missing}")
     v, e, w = config["lanes_per_row"], config["elements_per_lane"], config["num_warps"]
-    parent = _abc_tle.gpu.BlockEncoding([1, e], [32 // v, v], [w, 1], [1, 0])
+    wave = 64 if hcu else 32
+    parent = _abc_tle.gpu.BlockEncoding([1, e], [wave // v, v], [w, 1], [1, 0])
     layout = (parent, _abc_tle.gpu.SlicedEncoding(1, parent), _abc_tle.gpu.SlicedEncoding(0, parent))
-    return dict(compiler_tier="storage-layout", flagtree_api="0.7-layout",
+    return dict(compiler_tier="storage-layout", flagtree_api="0.7.1a1-hcu-layout" if hcu else "0.7-layout",
         flagtree_version=version("flagtree"), triton_version=triton.__version__,
         tle_module_path=_abc_tle.__file__), layout
 
@@ -187,7 +200,7 @@ def launch_w1_raw(raw_function, data, indices, indptr_or_rows, x, out, *,
             TYPE=types[data.dtype], IBITS=64 if indices.dtype == torch.int64 else 32,
             PBITS=64 if indptr_or_rows.dtype == torch.int64 else 32, YTYPE=types[out.dtype],
             COMPUTE64=c64, COMPLEX=complex_input, MODE=modes[mode],
-            Q=config.get("nnz_per_warp", 32), REUSE=config.get("owner_reuse", False),
+            Q=config.get("nnz_per_warp", getattr(raw_function, "_flagsparse_raw_subgroup_width", 32)), REUSE=config.get("owner_reuse", False),
             FLUSH=config.get("flush_mode") == "chunk", CONJ=bool(conjugate), DIAGNOSTICS=diagnostics,
             num_warps=w, num_stages=1, enable_fp_fusion=False)
     _portfolio_compiled(kernel, mode + (":counters" if diagnostics else ""))
@@ -2725,11 +2738,14 @@ def subgroup_pair_mixed_kernel(A, I, P, X, Y, M, XS, YS,
 _abc_tle = None
 
 
-def prepare_compiler_environment(alg):
+def prepare_compiler_environment(alg, caps=None):
     from . import _spmv_csr_config as policy
     if alg not in policy.TLE_ALGORITHMS:
         return dict(compiler_tier="A", flagtree_api=None)
-    reason = policy.abc_tle_reason(alg)
+    if caps is not None and caps.backend != "cuda" and not policy.is_hcu_caps(caps):
+        raise policy.BackendCapabilityUnavailable("TLE SpMV requires CUDA or the reviewed HCU compiler")
+    hcu = caps is not None and policy.is_hcu_caps(caps)
+    reason = policy.abc_tle_reason(alg, backend="rocm" if hcu else None)
     if reason:
         raise policy.BackendCapabilityUnavailable(reason)
     if ".".join(triton.__version__.split(".")[:2]) != "3.6":
@@ -2741,7 +2757,7 @@ def prepare_compiler_environment(alg):
         # A broken installation is an error, not an unsupported-device skip.
         _abc_tle = import_module("triton.experimental.tle.language")
     required = ("alloc", "local_ptr", "smem")
-    if alg in policy.ABC_C_ALGORITHMS:
+    if alg in policy.ABC_C_ALGORITHMS and not (hcu and alg == "csr_merge_smem_atomic"):
         required += ("set_layout", "BlockEncoding")
     if alg in ("csr_vector_layout_reduce", "csr_static_layout_reduce"):
         required += ("SlicedEncoding",)
@@ -2749,22 +2765,27 @@ def prepare_compiler_environment(alg):
     if missing:
         raise RuntimeError(f"FlagTree {version('flagtree')} lacks declared TLE APIs: {missing}")
     return dict(compiler_tier="C" if alg in policy.ABC_C_ALGORITHMS else "B",
-                flagtree_api=policy.algorithm_spec(alg)["flagtree_api"],
+                flagtree_api="0.7.1a1-hcu-tle" if hcu else policy.algorithm_spec(alg)["flagtree_api"],
                 flagtree_version=version("flagtree"), triton_version=triton.__version__,
                 tle_module_path=_abc_tle.__file__)
 
 
-def prepare_thread_layout(alg, config):
+def prepare_thread_layout(alg, config, caps=None):
     """Parent, row slice and lane slice; immutable metadata for one config."""
     if config.get("layout_mode") != "explicit":
         return None
+    wave = 32
+    if caps is not None:
+        from . import _spmv_csr_config as policy
+        if policy.is_hcu_caps(caps):
+            wave = 64
     if alg == "csr_vector_layout_reduce":
         # Keep a row axis after the reduction. FlagTree 0.7's conversion pass
         # rejects a rank-one parent when building the scalar slice encoding.
-        parent = _abc_tle.gpu.BlockEncoding([1, 1], [1, 32], [1, config["num_warps"]], [1, 0])
+        parent = _abc_tle.gpu.BlockEncoding([1, 1], [1, wave], [1, config["num_warps"]], [1, 0])
     elif alg == "csr_static_layout_reduce":
         v = config["lanes_per_row"]
-        parent = _abc_tle.gpu.BlockEncoding([1, 1], [32 // v, v], [config["num_warps"], 1], [1, 0])
+        parent = _abc_tle.gpu.BlockEncoding([1, 1], [wave // v, v], [config["num_warps"], 1], [1, 0])
     else:
         raise ValueError(f"layout config is not defined for {alg}")
     return (parent, _abc_tle.gpu.SlicedEncoding(1, parent),

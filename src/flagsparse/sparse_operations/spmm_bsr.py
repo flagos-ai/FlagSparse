@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 from . import _common as _common_mod
 from ._common import *
+from ._hcu import is_hcu_runtime
+from ._spmx_column_config import hcu_tile_launch
 
 import triton
 import triton.language as tl
@@ -514,6 +516,8 @@ def prepare_spmm_bsr_route(
     )
     if launch is not None and launch.get("block_nnz") is not None:
         block_nnz_use = min(block_nnz_use, int(launch["block_nnz"]))
+    if is_hcu_runtime() and max_segments is None:
+        block_nnz_use = min(block_nnz_use, triton.next_power_of_2(max(1, max_block_row_nnz)))
     if max_segments is None:
         max_segments_use = max((max_block_row_nnz + block_nnz_use - 1) // block_nnz_use, 1)
         while max_segments_use > 2048 and block_nnz_use < 65536:
@@ -615,6 +619,7 @@ def _triton_spmm_bsr_base_kernel(prepared, B, op_code=None):
     if prepared.nnzb == 0 or n_dense_cols == 0:
         return C
     block_n = _select_block_n(n_dense_cols, dtype, prepared.data.device)
+    launch = hcu_tile_launch(prepared.data.device, prepared.block_nnz * block_n)
     grid = (
         prepared.n_block_rows,
         prepared.block_dim,
@@ -645,6 +650,7 @@ def _triton_spmm_bsr_base_kernel(prepared, B, op_code=None):
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
                     CONJ=op_code == SPMM_BSR_OP_CONJ_TRANS,
+                    **launch,
                 )
             else:
                 _spmm_bsr_non_complex_kernel[grid](
@@ -666,6 +672,7 @@ def _triton_spmm_bsr_base_kernel(prepared, B, op_code=None):
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
                     ACC_DTYPE=tl.float64 if dtype == torch.complex128 else tl.float32,
+                    **launch,
                 )
         else:
             if transposes:
@@ -685,6 +692,7 @@ def _triton_spmm_bsr_base_kernel(prepared, B, op_code=None):
                     BLOCK_N=block_n,
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
+                    **launch,
                 )
             else:
                 _spmm_bsr_non_real_kernel[grid](
@@ -704,6 +712,7 @@ def _triton_spmm_bsr_base_kernel(prepared, B, op_code=None):
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
                     ACC_DTYPE=tl.float64 if dtype == torch.float64 else tl.float32,
+                    **launch,
                 )
     return C
 
@@ -1276,3 +1285,11 @@ def _benchmark_spmm_bsr_sparse_ref(
     result["ms"] = ms
     result["reason"] = None
     return result
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmm_bsr_route = _hcu_device_guard(prepare_spmm_bsr_route)
+    flagsparse_spmm_bsr_run = _hcu_device_guard(flagsparse_spmm_bsr_run)
+    flagsparse_spmm_bsr = _hcu_device_guard(flagsparse_spmm_bsr)

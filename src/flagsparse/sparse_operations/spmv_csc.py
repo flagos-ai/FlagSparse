@@ -15,6 +15,8 @@
 """Native CSC SpMV kernels and public helpers."""
 
 from ._common import *
+from ._hcu import is_hcu_runtime
+from ._spmx_column_config import hcu_tile_launch
 from . import mixed_spmx as _mixed_spmx
 from ._rocm_sparse_cache import TensorPlanCache
 
@@ -151,7 +153,7 @@ class PreparedCscSpmv:
         self.non_gather_plan = None
         if (_normalize_spmv_csc_op(op, transpose=transpose) == SPMV_CSC_OP_NON
                 and ((_SPMV_CSC_CUDA and data.dtype == torch.complex64)
-                     or (_is_rocm_runtime() and not _is_ascend_runtime()
+                     or (_is_rocm_runtime() and not is_hcu_runtime() and not _is_ascend_runtime()
                          and data.dtype in (torch.complex64, torch.float32, torch.float16)))):
             from . import _spmv_csr_transpose
             # CSC(A) is CSR(A.T); transposing this topology gives row owners of A.
@@ -429,6 +431,8 @@ def prepare_spmv_csc(
         block_nnz_use = int(launch["block_nnz"])
         launch_backend = launch["backend"]
         device_warp_size = launch["device_warp_size"]
+    if is_hcu_runtime() and max_segments is None:
+        block_nnz_use = min(block_nnz_use, triton.next_power_of_2(max(1, max_col_nnz)))
     if max_segments is None:
         max_segments_use = max((max_col_nnz + block_nnz_use - 1) // block_nnz_use, 1)
         while max_segments_use > 2048 and block_nnz_use < 65536:
@@ -644,6 +648,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
     y = torch.zeros(out_len, dtype=dtype, device=prepared.data.device)
     if prepared.nnz == 0:
         return y
+    launch = hcu_tile_launch(prepared.data.device, prepared.block_nnz)
     if not trans:
         col_ids = getattr(prepared, "col_ids", None)
         if col_ids is not None:
@@ -662,6 +667,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
                     y_ri,
                     nnz,
                     BLOCK=SPMV_CSC_NNZPAR_BLOCK,
+                    **hcu_tile_launch(prepared.data.device, SPMV_CSC_NNZPAR_BLOCK),
                 )
                 y.copy_(torch.view_as_complex(y_ri.reshape(out_len, 2)))
                 return y
@@ -673,6 +679,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
                 y,
                 nnz,
                 BLOCK=SPMV_CSC_NNZPAR_BLOCK,
+                **hcu_tile_launch(prepared.data.device, SPMV_CSC_NNZPAR_BLOCK),
             )
             return y
         grid = (prepared.n_cols, prepared.max_segments)
@@ -692,6 +699,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
                 0,
                 prepared.n_cols,
                 BLOCK_NNZ=prepared.block_nnz,
+                **launch,
             )
             y.copy_(torch.view_as_complex(y_ri.reshape(out_len, 2)))
             return y
@@ -704,6 +712,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
             1,                       # alpha; beta is a prologue on this route
             prepared.n_cols,
             BLOCK_NNZ=prepared.block_nnz,
+            **launch,
         )
         return y
     grid = (prepared.n_cols,)
@@ -726,6 +735,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
             MAX_SEGMENTS=prepared.max_segments,
             CONJ=(op_code == SPMV_CSC_OP_CONJ_TRANS),
             HAS_BETA=False,
+            **launch,
         )
         y.copy_(torch.view_as_complex(y_ri.reshape(out_len, 2)))
         return y
@@ -741,6 +751,7 @@ def _triton_spmv_csc_kernel(prepared, x, op_code):
         BLOCK_NNZ=prepared.block_nnz,
         MAX_SEGMENTS=prepared.max_segments,
         HAS_BETA=False,
+        **launch,
     )
     return y
 
@@ -921,6 +932,7 @@ def flagsparse_spmv_csc(
     if input_dtype in (torch.float16, torch.bfloat16) and (
         prepared is not None and not isinstance(prepared, PreparedCscRoute)
         or alg in ("base", "spmv_csc_base")
+        or (is_hcu_runtime() and alg in (None, "auto"))
     ):
         if op is not None and transpose is not None and bool(transpose) != _spmv_csc_op_transposes(_normalize_spmv_csc_op(op)):
             raise ValueError("transpose conflicts with op")
@@ -1938,3 +1950,11 @@ def _csc_panel_staged_mixed_kernel(A, I, P, B, C, M, N,
         a0 += a2 + a3
     tl.store(C + row[:, None] * C0 + col[None, :] * C1, a0,
              valid[:, None] & (col[None, :] < N))
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmv_csc = _hcu_device_guard(prepare_spmv_csc)
+    flagsparse_spmv_csc_run = _hcu_device_guard(flagsparse_spmv_csc_run)
+    flagsparse_spmv_csc = _hcu_device_guard(flagsparse_spmv_csc)

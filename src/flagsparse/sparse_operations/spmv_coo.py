@@ -24,6 +24,7 @@ gather routes additionally store row pointers; callers still provide COO arrays.
 """
 
 from ._common import *
+from ._hcu import is_hcu_runtime
 from . import _common as _common_mod
 from . import mixed_spmx as _mixed_spmx
 
@@ -154,7 +155,7 @@ class PreparedCoo:
         self.transpose = _spmv_coo_op_transposes(self.op)
         self.transpose_csr_plan = None
         self.non_csr_plan = None
-        if self.sort_by_row and self.data_trans.dtype in (
+        if not is_hcu_runtime() and self.sort_by_row and self.data_trans.dtype in (
             torch.float32,
             torch.complex64,
         ):
@@ -626,7 +627,7 @@ def prepare_spmv_coo(
             _resolve_coo_config(selected, data.dtype, data.device, config)
         if selected in _COO_OWNER_ALGORITHMS:
             _resolve_coo_config(selected, data.dtype, data.device, config)
-            prepared.raw_function, prepared.compiler_environment = _prepare_coo_owner_raw()
+            prepared.raw_function, prepared.compiler_environment = _prepare_coo_owner_raw(data.device)
         return remember_registered_inputs(prepared, original_inputs)
     if config is not None:
         raise ValueError("config requires an explicit alg")
@@ -1569,12 +1570,17 @@ def _coo_sorted_runs(data, row, col):
     return data, row, col, starts
 
 
-def _prepare_coo_owner_raw():
+def _prepare_coo_owner_raw(device=None):
     from ._spmv_csr_config import BackendCapabilityUnavailable, portfolio_tle_reason
-    reason = portfolio_tle_reason("coo_owner_stream_atomic")
+    hcu = device is not None and is_hcu_runtime()
+    reason = portfolio_tle_reason("coo_owner_stream_atomic", backend="rocm" if hcu else None)
     if reason:
         raise BackendCapabilityUnavailable(reason)
     from ._spmv_csr_kernels import prepare_w1_raw
+    if hcu:
+        from ._spmm_csr_runtime import backend_caps
+        with _common_mod._ACCEL.device(device):
+            return prepare_w1_raw(caps=backend_caps(device))
     return prepare_w1_raw()
 
 
@@ -1717,7 +1723,8 @@ def get_spmv_coo_algorithm_spec(alg):
     if alg in _COO_OWNER_ALGORITHMS:
         spec.update(kernel="portfolio_raw_kernel", raw_entry="flagsparse_w1_spmv", raw_mode="coo_stream",
                     implementation_version=1, compiler_tier="raw-warp",
-                    validation="unverified", supported_backends=("cuda",),
+                    validation="unverified", supported_backends=("cuda", "rocm"),
+                    hip_compiler="hcu:0.7.1a1+hcu3.6:wave64",
                     uses_tle=True, uses_tle_raw=True, flagtree_api="0.6/0.7-raw-cuda",
                     flagtree_families=("0.6", "0.7"),
                     compute_policy="half_fp32_other_native_component",
@@ -1746,10 +1753,13 @@ def list_spmv_coo_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=Non
     return tuple(name for name in SPMV_COO_ALGORITHMS
                  if (dtype is None or dtype in get_spmv_coo_algorithm_spec(name)["supported_dtypes"])
                  and (name not in _COO_OWNER_ALGORITHMS or
-                      backend is None or (backend == "cuda" and portfolio_tle_reason(name) is None)))
+                      backend is None or (backend in ("cuda", "rocm") and portfolio_tle_reason(name, backend=backend) is None)))
 
 
-def _coo_measure_run(execute, return_time, return_meta, timing):
+def _coo_measure_run(execute, return_time, return_meta, timing, device=None):
+    if device is not None and is_hcu_runtime():
+        with _common_mod._ACCEL.device(device):
+            return _coo_measure_run(execute, return_time, return_meta, timing)
     from ._spmm_csr_runtime import Phases
     measured = return_time or return_meta or timing
     if measured:
@@ -1822,8 +1832,13 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
         if prepared.alg == selected and prepared.raw_function is not None:
             raw_function, compiler_environment = prepared.raw_function, prepared.compiler_environment
         else:
-            raw_function, compiler_environment = _prepare_coo_owner_raw()
+            raw_function, compiler_environment = _prepare_coo_owner_raw(data.device)
     state_output = None
+    raw_output = out if out is not None and out.dtype == (
+        torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else None
+    if raw_output is not None and selected in _COO_OWNER_ALGORITHMS and is_hcu_runtime():
+        if raw_output.is_neg() or raw_output.is_conj():
+            raw_output = None
     if selected in _COO_OWNER_STATE_ALGORITHMS and out is not None:
         compute_dtype = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
         # Triton addresses physical storage: lazy output signs/conjugation must
@@ -1857,7 +1872,7 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
                         compute_dtype = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
                         return _launch_coo_owner_stream(raw_function, a, rr, cc, vector, shape, cfg,
                             prepared.op == "conj", compute_dtype=compute_dtype,
-                            out=out if out is not None and out.dtype == compute_dtype else None)
+                            out=raw_output)
                     return _launch_coo_extension(a, rr, cc, ss, vector[:, None], shape,
                                                  selected, cfg, prepared.op == "conj",
                                                  compute_dtype=torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype,
@@ -1905,16 +1920,16 @@ def flagsparse_spmv_coo_run(prepared, x, *, alg=None, config=None, op=None,
                        transpose_strategy="index_roles", implementation_version=spec["implementation_version"],
                        compiler_environment=compiler_environment,
                        nnz_per_warp=cfg.get("nnz_per_warp"), flush_mode=cfg.get("flush_mode"),
-                       implementation_path="triton_owner_state_stream" if selected in _COO_OWNER_STATE_ALGORITHMS else "tle_raw_cuda_owner_stream" if selected in _COO_OWNER_ALGORITHMS else None,
+                       implementation_path="triton_owner_state_stream" if selected in _COO_OWNER_STATE_ALGORITHMS else info.get("implementation_path", "tle_raw_cuda_owner_stream") if selected in _COO_OWNER_ALGORITHMS else None,
                        uses_tle_raw=spec["uses_tle_raw"], block_nnz=cfg.get("block_nnz"),
                        local_reduce=cfg.get("local_reduce"),
                        x_stride=tuple(x.stride()), output_stride=tuple(y.stride()),
                        prefetch_blocks=cfg.get("prefetch_blocks"),
                        input_materialized=(a.data_ptr() != data.data_ptr() or vector.data_ptr() != x.data_ptr()),
-                       output_buffer=("user_out" if state_output is not None else "compute_buffer") if selected in _COO_OWNER_STATE_ALGORITHMS else ("user_out" if out is not None and out.dtype == (torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else "compute_buffer") if selected in (*_COO_RUNCLASS_ALGORITHMS, *_COO_OWNER_ALGORITHMS) else ("user_out" if out is not None and out.dtype == torch.float32 else "compute_buffer"),
+                       output_buffer=("user_out" if raw_output is not None else "compute_buffer") if selected in _COO_OWNER_ALGORITHMS else ("user_out" if state_output is not None else "compute_buffer") if selected in _COO_OWNER_STATE_ALGORITHMS else ("user_out" if out is not None and out.dtype == (torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype) else "compute_buffer") if selected in _COO_RUNCLASS_ALGORITHMS else ("user_out" if out is not None and out.dtype == torch.float32 else "compute_buffer"),
                        blocks_per_program=cfg.get("blocks_per_program", 1),
                        timing_contract_version=2)
-    return _coo_measure_run(execute, return_time, return_meta, timing)
+    return _coo_measure_run(execute, return_time, return_meta, timing, device=data.device)
 
 
 def _coo_index_compatibility_error(exc):
@@ -1969,3 +1984,11 @@ def _coo_prefetch_mixed_kernel(A, Row, Col, B, C, NNZ, N, BS0, BS1, CS0, CS1,
             tl.atomic_add(C + row[:, None] * CS0 + n[None, :] * CS1, real, valid, sem="relaxed")
     if SEGMENT:
         tl.atomic_add(C + owner * CS0 + n * CS1, carry, (owner >= 0) & (n < N), sem="relaxed")
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmv_coo = _hcu_device_guard(prepare_spmv_coo)
+    flagsparse_spmv_coo_run = _hcu_device_guard(flagsparse_spmv_coo_run)
+    flagsparse_spmv_coo = _hcu_device_guard(flagsparse_spmv_coo)

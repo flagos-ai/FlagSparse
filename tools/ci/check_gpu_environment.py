@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.metadata
 import json
 import os
@@ -38,8 +39,11 @@ def _parse_args() -> argparse.Namespace:
         help="Require a native CUDA PyTorch build and an available device (HIP does not qualify).",
     )
     required.add_argument("--require-hip", action="store_true", help="Require a HIP/DCU PyTorch build and an available device.")
+    required.add_argument("--require-hcu", action="store_true", help="Require HIP with the actual FlagTree HCU compiler build.")
     required.add_argument("--require-gpu", action="store_true", help="Require an available CUDA or HIP device, detected automatically.")
     parser.add_argument("--require-triton", action="store_true", help="Require an importable Triton and a matching active compiler target.")
+    parser.add_argument("--require-hcu-tle", action="store_true", help="Require reviewed HCU 0.7.1a1+hcu3.6 SMEM/layout declarations.")
+    parser.add_argument("--require-hcu-raw", action="store_true", help="Also check HCU Raw declarations and DTK compiler/extractor (no kernel compilation).")
     parser.add_argument(
         "--min-device-count",
         type=int,
@@ -120,6 +124,17 @@ def _triton_metadata(available: bool) -> Dict[str, Any]:
     try:
         import triton
         result["version"] = getattr(triton, "__version__", "unknown")
+        result["module_path"] = getattr(triton, "__file__", None)
+        try:
+            result["compiler_backend"] = importlib.import_module("triton._flagtree_backend").FLAGTREE_BACKEND
+        except (ImportError, AttributeError):
+            result["compiler_backend"] = "unknown"
+        if result["compiler_backend"] == "hcu":
+            try:
+                result["tle_primitives"] = list(importlib.import_module(
+                    "triton.backends.hcu.tle_supported").TLE_SUPPORTED_PRIMITIVES)
+            except (ImportError, AttributeError) as exc:
+                result["tle_error"] = repr(exc)
         if available:
             target = triton.runtime.driver.active.get_current_target()
             result["target"] = {"backend": target.backend, "arch": str(target.arch),
@@ -129,17 +144,36 @@ def _triton_metadata(available: bool) -> Dict[str, Any]:
     return result
 
 
+def _hcu_raw_metadata() -> Dict[str, Any]:
+    result: Dict[str, Any] = {"kernel_compilation": "not_run"}
+    try:
+        runtime = importlib.import_module("triton.experimental.tle.raw.hcu.runtime")
+        paths = {"clang": runtime.HIPBackend.path_to_rocm_clang(),
+                 "llvm_extract": runtime._resolve_llvm_tool("llvm-extract")}
+        for name, path in paths.items():
+            proc = subprocess.run([str(path), "--version"], text=True, capture_output=True,
+                                  check=True, timeout=15)
+            result[name] = {"path": str(path), "version": proc.stdout.strip()}
+        result["arch"] = runtime._offload_arch()
+    except Exception as exc:
+        result["error"] = repr(exc)
+    return result
+
+
 def validation_errors(metadata: Dict[str, Any], args: argparse.Namespace) -> List[str]:
     errors = []
-    if args.require_cuda or args.require_hip or args.require_gpu:
-        expected = "rocm" if args.require_hip else "cuda" if args.require_cuda else None
+    raw = getattr(args, "require_hcu_raw", False)
+    tle = getattr(args, "require_hcu_tle", False) or raw
+    hcu = getattr(args, "require_hcu", False) or tle
+    if args.require_cuda or args.require_hip or args.require_gpu or hcu:
+        expected = "rocm" if args.require_hip or hcu else "cuda" if args.require_cuda else None
         if not metadata.get("cuda_available"):
             errors.append("An accelerator is required but torch.cuda.is_available() is false (this API also covers HIP).")
         if expected and metadata.get("backend") != expected:
             errors.append(f"Expected {expected} runtime, detected {metadata.get('backend', 'unavailable')}.")
         if int(metadata.get("cuda_device_count", 0)) < args.min_device_count:
             errors.append(f"Visible device count is below required {args.min_device_count}.")
-    if args.require_triton:
+    if args.require_triton or hcu:
         triton = metadata.get("triton", {})
         target = triton.get("target", {})
         expected_target = {"rocm": "hip", "cuda": "cuda"}.get(metadata.get("backend"))
@@ -147,6 +181,24 @@ def validation_errors(metadata: Dict[str, Any], args: argparse.Namespace) -> Lis
             errors.append(f"Triton compiler target unavailable: {triton.get('error', 'no active device')}.")
         elif expected_target and target.get("backend") != expected_target:
             errors.append(f"Triton target {target.get('backend')!r} does not match runtime {metadata.get('backend')!r}.")
+    if hcu and metadata.get("triton", {}).get("compiler_backend") != "hcu":
+        errors.append("HCU requires triton._flagtree_backend.FLAGTREE_BACKEND == 'hcu'; HIP alone is insufficient.")
+    if tle:
+        triton = metadata.get("triton", {})
+        if metadata.get("flagtree") != "0.7.1a1+hcu3.6":
+            errors.append("HCU TLE requires reviewed flagtree==0.7.1a1+hcu3.6.")
+        if triton.get("target", {}).get("warp_size") != 64:
+            errors.append("Reviewed HCU TLE profiles require wave64.")
+        required = {"gpu.alloc", "gpu.local_ptr", "gpu.set_layout"}
+        if raw:
+            required.add("raw.call")
+        missing = required - set(triton.get("tle_primitives", ()))
+        if missing:
+            errors.append(f"HCU TLE declarations missing: {', '.join(sorted(missing))}.")
+    if raw:
+        tools = metadata.get("hcu_raw", {})
+        if tools.get("error") or not tools.get("clang") or not tools.get("llvm_extract"):
+            errors.append(f"HCU Raw toolchain unavailable: {tools.get('error', 'missing compiler/extractor')}.")
     return errors
 
 
@@ -166,6 +218,8 @@ def main() -> int:
     }
     metadata.update(_torch_cuda_metadata())
     metadata["triton"] = _triton_metadata(bool(metadata.get("cuda_available")))
+    if args.require_hcu_raw and metadata["triton"].get("compiler_backend") == "hcu":
+        metadata["hcu_raw"] = _hcu_raw_metadata()
     if metadata.get("backend") != "rocm":
         metadata["nvidia_smi"] = _nvidia_smi()
     for package in ("hip-python", "flagtree"):

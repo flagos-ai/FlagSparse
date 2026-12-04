@@ -607,6 +607,7 @@ def _spmm_device_wave_info(device, props):
 
 
 def _normalize_spmm_base_device_props(device):
+    from ._hcu import compiler_backend
     props = _ACCEL.get_device_properties(device)
     warp_size, arch = _spmm_device_wave_info(device, props)
     max_threads_per_block = int(getattr(props, "max_threads_per_block", 1024) or 1024)
@@ -619,6 +620,7 @@ def _normalize_spmm_base_device_props(device):
         "is_hip": _is_rocm_runtime(),
         "is_maca": _is_maca_runtime(),
         "arch": arch,
+        "compiler_backend": compiler_backend(),
         "warp_size": max(1, warp_size),
         "max_threads_per_block": max(32, max_threads_per_block),
         "max_threads_per_mp": max(32, max_threads_per_mp),
@@ -641,7 +643,8 @@ def _spmm_thread_cap(device_props):
 
 
 def _spmm_hip_base_launch_overrides(
-    n_dense_cols, max_row_nnz, block_n, block_nnz, num_warps, num_stages, *, device_props=None
+    n_dense_cols, max_row_nnz, block_n, block_nnz, num_warps, num_stages, *, device_props=None,
+    dtype_name="float32",
 ):
     """DCU/ROCm launch shape for the base CSR SpMM path.
 
@@ -653,7 +656,9 @@ def _spmm_hip_base_launch_overrides(
     max_row_nnz = int(max_row_nnz)
     device_props = device_props or {}
     wave = int(device_props.get("warp_size", 64))
-    measured_gfx936 = wave == 64 and str(device_props.get("arch", "")).split(":", 1)[0] == "gfx936"
+    hcu = wave == 64 and device_props.get("compiler_backend") == "hcu"
+    measured_gfx936 = hcu and str(device_props.get("arch", "")).split(":", 1)[0] == "gfx936"
+    registers = {"float64": 2, "complex64": 2, "complex128": 4}.get(dtype_name, 1)
     if block_n is None:
         if n_dense_cols <= 16:
             block_n = 16
@@ -661,6 +666,8 @@ def _spmm_hip_base_launch_overrides(
             block_n = 32
         else:
             block_n = 64
+        if hcu and registers > 1:
+            block_n = min(block_n, 32)
     else:
         block_n = min(int(block_n), 64)
     if block_nnz is None:
@@ -673,6 +680,8 @@ def _spmm_hip_base_launch_overrides(
             if n_dense_cols == 32 and measured_gfx936
             else 32 if n_dense_cols == 32 else (64 if max_row_nnz < 512 else 128)
         )
+        if hcu:
+            block_nnz = min(block_nnz, max(4, 1024 // (registers * block_n)))
     else:
         block_nnz = min(int(block_nnz), 512)
     if num_warps is None:
@@ -725,6 +734,7 @@ def _resolve_spmm_base_triton_launch(
             num_warps,
             num_stages,
             device_props=device_props,
+            dtype_name=str(dtype).removeprefix("torch."),
         )
     launch = _resolve_spmm_alg1_launch_config(
         n_dense_cols,
@@ -1237,6 +1247,10 @@ def _run_alpha_spmm_alg1_tle_route(
         "c_stride": tuple(int(v) for v in C.stride()),
         "output_layout": _dense_layout_name(C),
     }
+    if launch_meta.get("physical_wave_size") == 64:
+        meta.update({key: launch_meta[key] for key in (
+            "execution_path", "launch_version", "uses_tle", "uses_tle_raw", "hardware_validation",
+            "physical_wave_size", "num_warps", "num_stages", "shared_bytes") if key in launch_meta})
     if diagnostics:
         meta["diagnostics"] = {
             "launch_config_scope": "matrix",

@@ -838,7 +838,9 @@ def _check_coo_owner_portfolio(dtype, output_dtype, op, flush_mode, monkeypatch,
             torch.testing.assert_close(direct.cpu(), expected, rtol=rtol, atol=atol)
             assert torch.isnan(output_storage[1::2]).all()
             assert meta["alg_resolved"] == "coo_owner_stream_atomic"
-            assert meta["implementation_path"] == "tle_raw_cuda_owner_stream"
+            expected_path = ("tle_raw_hcu_owner_stream" if (meta.get("compiler_environment") or {}).get("raw_subgroup_width") == 64
+                             else "tle_raw_cuda_owner_stream")
+            assert meta["implementation_path"] == expected_path
             assert meta["nnz_per_warp"] == q and meta["flush_mode"] == flush_mode
             assert meta["compute_dtype"] == str(compute_dtype)
             assert meta["ms"] == meta["gpu_ms"] + meta["process_cpu_ms"]
@@ -1199,3 +1201,123 @@ def test_spmv_coo_nonraw_owner_lazy_output(dtype, view_kind, op, monkeypatch):
     assert torch.isnan(backing[1::2]).all()
     for tensor, before in zip((values, row, col, rhs_backing), originals):
         torch.testing.assert_close(tensor, before, rtol=0, atol=0)
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.tle_raw
+@pytest.mark.parametrize("dtype,view_kind", [
+    pytest.param(torch.float32, "negative", id="hcu_raw-f32-negative-out"),
+    pytest.param(torch.float64, "negative", id="hcu_raw-f64-negative-out"),
+    pytest.param(torch.complex64, "conjugate", id="hcu_raw-c64-conjugate-out"),
+    pytest.param(torch.complex128, "conjugate", id="hcu_raw-c128-conjugate-out"),
+])
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+def test_spmv_coo_hcu_raw_lazy_output(dtype, view_kind, op, monkeypatch):
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    if not is_hcu_runtime():
+        pytest.skip("requires the reviewed HCU Raw compiler")
+    device = accelerator_device()
+    row_cpu = torch.tensor([2, 0, 2, 1, 0], dtype=torch.int64)
+    col_cpu = torch.tensor([1, 2, 1, 0, 1], dtype=torch.int64)
+    values_cpu = torch.tensor([1, -.5, 2, .25, -1], dtype=dtype)
+    rhs_cpu = torch.tensor([1, 2, -3], dtype=dtype)
+    if dtype.is_complex:
+        values_cpu += torch.tensor([.5j, 1j, -.25j, 2j, -.5j], dtype=dtype)
+        rhs_cpu += torch.tensor([.5j, -.5j, .25j], dtype=dtype)
+    values, row, col = values_cpu.to(device), row_cpu.to(device), col_cpu.to(device)
+    rhs_backing = torch.full((6,), 77, dtype=dtype, device=device)
+    rhs_backing[::2].copy_(rhs_cpu.to(device))
+    rhs = (torch._neg_view(rhs_backing[::2]) if view_kind == "negative"
+           else rhs_backing[::2].conj())
+    backing = torch.full((6,), float("nan"), dtype=dtype, device=device)
+    out = torch._neg_view(backing[::2]) if view_kind == "negative" else backing[::2].conj()
+    reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    dense = torch.zeros((3, 3), dtype=reference_dtype)
+    dense.index_put_((row_cpu, col_cpu), values_cpu.to(reference_dtype), accumulate=True)
+    matrix = dense if op == "non" else dense.T if op == "trans" else dense.mH
+    expected_rhs = -rhs_cpu if view_kind == "negative" else rhs_cpu.conj()
+    expected = (matrix @ expected_rhs.to(reference_dtype)).to(dtype)
+    originals = [tensor.clone() for tensor in (values, row, col, rhs_backing)]
+    try:
+        prepared = spmv_coo_mod.prepare_spmv_coo(values, row, col, (3, 3), op=op,
+                                                 alg="coo_owner_stream_atomic")
+    except BackendCapabilityUnavailable as exc:
+        pytest.skip(str(exc))
+    original = spmv_coo_mod._launch_coo_owner_stream
+    calls = []
+
+    def inspect_output(raw, a, r, c, x, shape, config, conj=False, compute_dtype=None, out=None):
+        assert out is None
+        assert not x.is_conj() and not x.is_neg()
+        calls.append(compute_dtype)
+        return original(raw, a, r, c, x, shape, config, conj, compute_dtype, out)
+
+    monkeypatch.setattr(spmv_coo_mod, "_launch_coo_owner_stream", inspect_output)
+    for timing in (False, True):
+        result, meta = spmv_coo_mod.flagsparse_spmv_coo_run(
+            prepared, rhs, out=out, return_meta=True, timing=timing)
+        assert result is out and meta["output_buffer"] == "compute_buffer"
+        assert meta["implementation_path"] == "tle_raw_hcu_owner_stream"
+        rtol, atol = close_tolerances(dtype)
+        torch.testing.assert_close(result.resolve_conj().resolve_neg().cpu(), expected, rtol=rtol, atol=atol)
+    direct = spmv_coo_mod.flagsparse_spmv_coo(values, row, col, rhs, (3, 3), op=op,
+                                             alg="coo_owner_stream_atomic", out=out)
+    assert direct is out
+    torch.testing.assert_close(direct.resolve_conj().resolve_neg().cpu(), expected, rtol=rtol, atol=atol)
+    assert calls and all(compute == dtype for compute in calls)
+    assert out.is_neg() == (view_kind == "negative")
+    assert out.is_conj() == (view_kind == "conjugate")
+    assert torch.isnan(backing[1::2]).all()
+    for tensor, before in zip((values, row, col, rhs_backing), originals):
+        torch.testing.assert_close(tensor, before, rtol=0, atol=0)
+
+
+@pytest.mark.spmv_coo
+@pytest.mark.tle_raw
+@pytest.mark.parametrize("prepared_alg", ["coo_owner_stream_atomic", "coo_segmented_stream_atomic"])
+def test_spmv_coo_hcu_raw_noncurrent_device_and_timing(prepared_alg, monkeypatch):
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
+    if not is_hcu_runtime():
+        pytest.skip("requires the reviewed HCU Raw compiler")
+    accelerator = common._ACCEL
+    if accelerator.device_count() < 2:
+        pytest.skip("requires at least two visible HCU devices")
+    with accelerator.device(0):
+        target = torch.device(accelerator_device().type, 1)
+        values_cpu = torch.tensor([1 + .5j, 2 - .25j, -.5 + 1j], dtype=torch.complex64)
+        row_cpu, col_cpu = torch.tensor([1, 0, 1]), torch.tensor([0, 1, 1])
+        rhs_cpu = torch.tensor([2 - .5j, -1 + .25j], dtype=torch.complex64)
+        values, row, col, rhs = (t.to(target) for t in (values_cpu, row_cpu, col_cpu, rhs_cpu))
+        reference = torch.zeros((2, 2), dtype=torch.complex128)
+        reference.index_put_((row_cpu, col_cpu), values_cpu.to(torch.complex128), accumulate=True)
+        expected = (reference.mH @ rhs_cpu.to(torch.complex128)).to(torch.complex64)
+        try:
+            prepared = spmv_coo_mod.prepare_spmv_coo(values, row, col, (2, 2), op="conj", alg=prepared_alg)
+        except BackendCapabilityUnavailable as exc:
+            pytest.skip(str(exc))
+        assert accelerator.current_device() == 0
+        original = spmv_coo_mod._launch_coo_owner_stream
+        launches = []
+
+        def inspect_device(*args, **kwargs):
+            assert accelerator.current_device() == target.index
+            launches.append(accelerator.current_device())
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(spmv_coo_mod, "_launch_coo_owner_stream", inspect_device)
+        try:
+            result, milliseconds, metadata = spmv_coo_mod.flagsparse_spmv_coo_run(
+                prepared, rhs, alg="coo_owner_stream_atomic",
+                return_time=True, return_meta=True, timing=True)
+        except BackendCapabilityUnavailable as exc:
+            pytest.skip(str(exc))
+        assert accelerator.current_device() == 0
+        assert launches == [target.index, target.index]
+        assert result.device == target
+        assert milliseconds >= 0 and metadata["compute_ms"] >= 0
+        assert metadata["implementation_path"] == "tle_raw_hcu_owner_stream"
+        assert metadata["compiler_environment"]["raw_subgroup_width"] == 64
+        rtol, atol = close_tolerances(torch.complex64)
+        torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)

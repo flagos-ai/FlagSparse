@@ -92,6 +92,22 @@ def test_preflight_missing_runtime_cannot_pass():
     assert checker.validation_errors({}, _requirements(require_hip=True, require_triton=True))
 
 
+def test_hcu_tle_and_raw_preflight_distinguish_compiler_and_toolchain():
+    metadata = dict(backend="rocm", cuda_available=True, cuda_device_count=1,
+                    flagtree="0.7.1a1+hcu3.6",
+                    triton=dict(compiler_backend="hcu", target=dict(backend="hip", warp_size=64),
+                                tle_primitives=["gpu.alloc", "gpu.local_ptr", "gpu.set_layout", "raw.call"]))
+    assert not checker.validation_errors(metadata, _requirements(require_hcu_tle=True))
+    assert checker.validation_errors(metadata, _requirements(require_hcu_raw=True))
+    metadata["hcu_raw"] = dict(clang={"path": "dtk/clang-18"}, llvm_extract={"path": "dtk/llvm-extract"})
+    assert not checker.validation_errors(metadata, _requirements(require_hcu_raw=True))
+    metadata["flagtree"] = "0.7.0+hcu3.6"
+    assert checker.validation_errors(metadata, _requirements(require_hcu_tle=True))
+    metadata["flagtree"] = "0.7.1a1+hcu3.6"
+    metadata["triton"]["compiler_backend"] = "amd"
+    assert checker.validation_errors(metadata, _requirements(require_hcu=True))
+
+
 def test_explicit_dry_run_needs_no_runtime(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["run_backend_tests", "--backend", "dcu", "--dry-run",
                                     "--ops", "spmv_csr,spmm_csr", "--phase", "both"])
@@ -188,4 +204,102 @@ def test_cuda_benchmark_default_is_preserved(monkeypatch, tmp_path):
                            extra_args=[], timeout=30)
     assert Path(calls[0][1]).name == "test_spmm.py"
     assert "--perf-metrics" not in calls[0]
+
+
+@pytest.fixture
+def hip_sbatch_run():
+    """Exercise the shell boundary; Windows opts into Git Bash, not WSL."""
+    import os
+    import shutil
+    import subprocess
+
+    bash = os.environ.get("FLAGSPARSE_TEST_BASH")
+    if not bash and os.name != "nt":
+        bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("Bash unavailable; Windows can set FLAGSPARSE_TEST_BASH to Git Bash")
+    wrapper = backend_runner.ROOT / "tools/run_hip_tests.sbatch"
+
+    def run(*args, repo=backend_runner.ROOT, python=Path(sys.executable), extra_env=None):
+        env = dict(os.environ)
+        for name in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+                     "FLAGSPARSE_REPO", "FLAGSPARSE_SLURM_CUDA_VISIBLE_DEVICES"):
+            env.pop(name, None)
+        env.update(HIP_VISIBLE_DEVICES="3,5", PYTHONUTF8="1")
+        env.update(extra_env or {})
+        return subprocess.run(
+            [bash, wrapper.as_posix(), "--repo", repo.as_posix(),
+             "--python", python.as_posix(), *args],
+            cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", timeout=90,
+        )
+    return run
+
+
+def _hip_sbatch_command(output):
+    import shlex
+
+    line = next(line for line in output.splitlines() if line.startswith("Command:"))
+    return shlex.split(line.removeprefix("Command:"))
+
+
+def test_hip_sbatch_orders_cards_and_renumbers_runner(hip_sbatch_run):
+    result = hip_sbatch_run("--gpus", "1,0", "--dry-run", "--", "--ops", "spmv_csr,spmm_csr",
+                            extra_env={"ROCR_VISIBLE_DEVICES": "GPU-a,GPU-b,GPU-c,GPU-d,GPU-e,GPU-f"})
+    assert result.returncode == 0, result.stderr
+    assert "HIP_VISIBLE_DEVICES=5,3" in result.stdout
+    assert "ROCR_VISIBLE_DEVICES=GPU-a,GPU-b,GPU-c,GPU-d,GPU-e,GPU-f" in result.stdout
+    command = _hip_sbatch_command(result.stdout)
+    assert command[command.index("--gpus") + 1] == "0,1"
+    assert command[command.index("--backend") + 1] == "hip"
+
+
+def test_hip_sbatch_pytest_arguments_are_literal(hip_sbatch_run, tmp_path):
+    marker = tmp_path / "must_not_be_created"
+    expression = f'float32 or $(touch "{marker.as_posix()}")'
+    result = hip_sbatch_run("--gpus", "1", "--entry", "pytest", "--dry-run", "--",
+                            "tests/pytest/test_spmv_csr_accuracy.py", "-k", expression)
+    assert result.returncode == 0, result.stderr
+    command = _hip_sbatch_command(result.stdout)
+    assert command[1:3] == ["-m", "pytest"]
+    assert command[command.index("-k") + 1] == expression
+    assert "--gpus" not in command
+    assert "HIP_VISIBLE_DEVICES=5\n" in result.stdout
+    assert "--junitxml" in command
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("ids", ["", "-1", "0,0", "2"])
+def test_hip_sbatch_rejects_invalid_selection(hip_sbatch_run, ids):
+    result = hip_sbatch_run("--gpus", ids, "--dry-run")
+    assert result.returncode != 0
+    assert "Command:" not in result.stdout
+
+
+@pytest.mark.parametrize("preflight_rc,test_rc", [(17, 0), (0, 23), (0, 0)])
+def test_hip_sbatch_preflight_gate_and_exit_status(hip_sbatch_run, tmp_path, preflight_rc, test_rc):
+    # Mapping is tested above with the real Python helper. Here a small shim
+    # isolates process sequencing and pipeline exit status from any GPU runtime.
+    repo = tmp_path / "repo with spaces"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "run_flagsparse_pytest.py").write_text("", encoding="utf-8")
+    (repo / "tools/run_backend_tests.py").write_text("", encoding="utf-8")
+    calls = tmp_path / "calls.txt"
+    python = tmp_path / "mock-python"
+    python.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == - ]]; then cat >/dev/null; printf "5|0|1\\n"; exit 0; fi\n'
+        'printf "%s\\n" "$1" >> "$CALLS_FILE"\n'
+        'if [[ "$1" == tools/ci/check_gpu_environment.py ]]; then exit "$PREFLIGHT_RC"; fi\n'
+        'exit "$TEST_RC"\n', encoding="utf-8", newline="\n",
+    )
+    python.chmod(0o755)
+    result = hip_sbatch_run("--gpus", "1", "--", "--ops", "spmv_csr", repo=repo, python=python,
+                            extra_env={"CALLS_FILE": calls.as_posix(), "PREFLIGHT_RC": str(preflight_rc),
+                                       "TEST_RC": str(test_rc)})
+    assert result.returncode == (preflight_rc or test_rc), (result.stdout, result.stderr)
+    observed = calls.read_text(encoding="utf-8").splitlines()
+    expected = ["tools/ci/check_gpu_environment.py"]
+    if preflight_rc == 0:
+        expected.append("tools/run_backend_tests.py")
+    assert observed == expected
 

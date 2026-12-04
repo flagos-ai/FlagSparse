@@ -15,6 +15,8 @@
 """Native BSR SpMV kernels and public helpers."""
 
 from ._common import *
+from ._hcu import is_hcu_runtime
+from ._spmx_column_config import hcu_tile_launch
 
 import ctypes
 import triton
@@ -891,6 +893,8 @@ def prepare_spmv_bsr(
         block_nnz_use = int(launch["block_nnz"])
         launch_backend = launch["backend"]
         device_warp_size = launch["device_warp_size"]
+    if is_hcu_runtime() and max_segments is None:
+        block_nnz_use = min(block_nnz_use, triton.next_power_of_2(max(1, max_block_row_nnz)))
     if max_segments is None:
         max_segments_use = max((max_block_row_nnz + block_nnz_use - 1) // block_nnz_use, 1)
         while max_segments_use > 2048 and block_nnz_use < 65536:
@@ -957,6 +961,7 @@ def _triton_spmv_bsr_kernel(prepared, x, op_code):
     y = torch.zeros(out_len, dtype=dtype, device=prepared.data.device)
     if prepared.nnzb == 0:
         return y
+    launch = hcu_tile_launch(prepared.data.device, prepared.block_nnz)
     for seg in range(prepared.max_segments):
         grid = (prepared.n_block_rows, prepared.block_dim)
         if _is_complex_dtype(dtype):
@@ -981,6 +986,7 @@ def _triton_spmv_bsr_kernel(prepared, x, op_code):
                     SEG=seg,
                     CONJ=(op_code == SPMV_BSR_OP_CONJ_TRANS),
                     SEG_FROM_GRID=False,
+                    **launch,
                 )
             else:
                 _spmv_bsr_non_complex_kernel[grid](
@@ -998,6 +1004,7 @@ def _triton_spmv_bsr_kernel(prepared, x, op_code):
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
                     SEG_FROM_GRID=False,
+                    **launch,
                 )
         else:
             if trans:
@@ -1013,6 +1020,7 @@ def _triton_spmv_bsr_kernel(prepared, x, op_code):
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
                     SEG_FROM_GRID=False,
+                    **launch,
                 )
             else:
                 _spmv_bsr_non_real_kernel[grid](
@@ -1029,6 +1037,7 @@ def _triton_spmv_bsr_kernel(prepared, x, op_code):
                     BLOCK_NNZ=prepared.block_nnz,
                     SEG=seg,
                     SEG_FROM_GRID=False,
+                    **launch,
                 )
     return y
 
@@ -1118,6 +1127,7 @@ def _triton_spmv_bsr_blockrow_reduce_kernel(prepared, x, buckets=None):
                 BLOCK_DIM=prepared.block_dim,
                 BLOCK_NNZ=bucket["block_nnz"],
                 DIRECT_STORE=bucket["direct_store"],
+                **hcu_tile_launch(prepared.data.device, bucket["block_nnz"]),
             )
     else:
         for bucket in buckets:
@@ -1136,6 +1146,7 @@ def _triton_spmv_bsr_blockrow_reduce_kernel(prepared, x, buckets=None):
                 BLOCK_DIM=prepared.block_dim,
                 BLOCK_NNZ=bucket["block_nnz"],
                 DIRECT_STORE=bucket["direct_store"],
+                **hcu_tile_launch(prepared.data.device, bucket["block_nnz"]),
             )
     return y
 
@@ -1414,3 +1425,10 @@ def flagsparse_spmv_bsr(
     if return_time:
         return y, op_total_ms
     return y
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmv_bsr = _hcu_device_guard(prepare_spmv_bsr)
+    flagsparse_spmv_bsr = _hcu_device_guard(flagsparse_spmv_bsr)

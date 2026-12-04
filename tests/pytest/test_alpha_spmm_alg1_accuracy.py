@@ -32,6 +32,7 @@ from tests.pytest.accuracy_utils import (
     close_tolerances,
     golden_device,
 )
+from tests.pytest.param_shapes import QUICK_MODE
 
 pytestmark = pytest.mark.skipif(not accelerator_available(), reason=ACCELERATOR_REQUIRED)
 
@@ -191,6 +192,9 @@ def test_alpha_spmm_alg1_tle_opt_launch_heuristics_match_alphasparse(
     expected_warp_size,
     expected_factor,
 ):
+    from flagsparse.sparse_operations import _common as common
+    if common._backend_name() != "cuda":
+        pytest.skip("this test preserves the original CUDA launch policy")
     if not (
         is_alpha_spmm_alg1_tle_opt_available()
         and is_alpha_spmm_alg1_tle_opt2_available()
@@ -254,3 +258,61 @@ def test_alpha_spmm_alg1_tle_opt_family_handles_empty_rows_and_tail_columns(dtyp
         data, indices, indptr, B, (n_rows, n_cols)
     )
     assert torch.allclose(out2, ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.alpha_spmm_alg1
+@pytest.mark.parametrize("route", ["tle", "tle_opt", "tle_opt2"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64] +
+                         ([] if QUICK_MODE else [torch.complex64, torch.complex128]))
+@pytest.mark.parametrize("n", [7, 65] if QUICK_MODE else [0, 1, 7, 33, 64, 65, 129])
+@pytest.mark.parametrize("layout", ["strided"] if QUICK_MODE else ["row", "col", "strided"])
+@pytest.mark.parametrize("index_dtype,pointer_dtype", [(torch.int64, torch.int32)] if QUICK_MODE else
+                         [(i, p) for i in (torch.int32, torch.int64) for p in (torch.int32, torch.int64)])
+def test_alpha_spmm_hcu_explicit_layout(route, dtype, n, layout, index_dtype, pointer_dtype):
+    import importlib
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        pytest.skip("HCU explicit-layout route required")
+    module = importlib.import_module("flagsparse.sparse_operations.alpha_spmm_alg1")
+    reason = module._alpha_tle_unavailable_reason()
+    if reason:
+        pytest.skip(reason)
+    device = accelerator_device()
+    lengths = torch.tensor([0, 1, 63, 64, 65, 193, 0], dtype=torch.int64)
+    ptr = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
+    pos = torch.arange(int(ptr[-1]))
+    cols = pos.remainder(71)
+    real = ((pos % 11).double() - 5) / 32
+    values = (torch.complex(real, real.flip(0) / 3) if dtype.is_complex else real).to(dtype)
+    ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    dense = torch.zeros((7, 71), dtype=ref_dtype)
+    dense.index_put_((torch.repeat_interleave(torch.arange(7), lengths), cols), values.to(ref_dtype), accumulate=True)
+    rhs_real = ((torch.arange(71 * n).reshape(71, n) % 17).double() - 8) / 16
+    rhs = (torch.complex(rhs_real, rhs_real.flip(0) / 5) if dtype.is_complex else rhs_real).to(dtype)
+    expected = (dense @ rhs.to(ref_dtype)).to(dtype)
+    rhs = rhs.to(device)
+    if layout == "col":
+        rhs = rhs.T.contiguous().T
+    elif layout == "strided":
+        backing = torch.empty((71, 2 * n), dtype=dtype, device=device)
+        backing[:, ::2] = rhs
+        rhs = backing[:, ::2]
+    data, indices, pointer = values.to(device), cols.to(device=device, dtype=index_dtype), ptr.to(device=device, dtype=pointer_dtype)
+    prepared = getattr(module, f"prepare_alpha_spmm_alg1_{route}")(data, indices, pointer, (7, 71))
+    run = getattr(module, f"flagsparse_alpha_spmm_alg1_{route}")
+    backing_out = torch.full((7, 2 * n), float("nan"), dtype=dtype, device=device)
+    out = backing_out[:, ::2]
+    rtol, atol = close_tolerances(dtype)
+    for _ in range(3):
+        result, meta = run(prepared=prepared, B=rhs, out=out, return_meta=True)
+        assert result is out
+        torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    assert meta["physical_wave_size"] == 64 and meta["num_stages"] == 1
+    assert meta["execution_path"] == ("native_complex" if dtype.is_complex else "hcu_explicit_lds")
+    assert meta["uses_tle_raw"] is False
+    assert torch.isnan(backing_out[:, 1::2]).all()
+    direct = run(data, indices, pointer, rhs, (7, 71))
+    torch.testing.assert_close(direct.cpu(), expected, rtol=rtol, atol=atol)
+    data.mul_(2)
+    updated = run(prepared=prepared, B=rhs)
+    torch.testing.assert_close(updated.cpu(), (2 * dense @ rhs.cpu().to(ref_dtype)).to(dtype), rtol=rtol, atol=atol)

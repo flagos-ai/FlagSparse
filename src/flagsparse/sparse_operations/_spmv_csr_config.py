@@ -40,10 +40,14 @@ class BackendCapabilityUnavailable(NotImplementedError):
     """Known missing/unknown device capability, distinct from an implementation fault."""
 
 
-def portfolio_tle_reason(alg, *, version=None):
+def portfolio_tle_reason(alg, *, version=None, backend=None):
     """CPU-only distribution gate shared by the native CSR/COO portfolio."""
     if alg not in PORTFOLIO_ALGORITHMS + PORTFOLIO_RAW_ALGORITHMS:
         return None
+    if backend == "rocm":
+        from ._hcu import tle_unavailable_reason
+        required = ("gpu.set_layout",) if alg == "csr_storage_layout_reduce" else ("raw.call",)
+        return tle_unavailable_reason(required, package_version=version)
     if version is None:
         from importlib.metadata import PackageNotFoundError, version as installed_version
         try:
@@ -68,7 +72,8 @@ def portfolio_config_candidates(alg):
 
 
 def resolve_portfolio_config(alg, caps, config=None):
-    if (caps.backend != "cuda" or caps.subgroup_width != 32
+    hcu = is_hcu_caps(caps)
+    if ((not hcu and (caps.backend != "cuda" or caps.subgroup_width != 32))
             or not caps.int64 or not caps.reduction or caps.max_threads_per_block <= 0):
         raise BackendCapabilityUnavailable(f"{alg}: requires native CUDA warp32 and known reduction/index capabilities")
     if alg == "csr_storage_layout_reduce":
@@ -79,7 +84,19 @@ def resolve_portfolio_config(alg, caps, config=None):
     else:
         cfg = dict(nnz_per_warp=256, num_warps=4, num_stages=1,
                    owner_reuse=True, flush_mode="change", workspace_limit_bytes=268435456)
-    legal_warps = [w for w in (2, 4, 8) if w * 32 <= caps.max_threads_per_block]
+    if hcu:
+        # HCU executes 64 lanes per wave. Keep a 128-thread block to bound
+        # register pressure of FP64/complex accumulators and owner searches.
+        cfg["num_warps"] = 2
+        if alg == "csr_storage_layout_reduce":
+            cfg.update(rows_per_group=16, lanes_per_row=8, elements_per_lane=1)
+        elif alg == "csr_warp_private_reduce":
+            # Persistent wave workers scale with this device, not an A800 grid.
+            cu_count = max(1, getattr(caps, "multiprocessor_count", 0))
+            cfg["grid_blocks"] = min((64, 128, 256), key=lambda n: abs(n - 2 * cu_count))
+        else:
+            cfg["nnz_per_warp"] = 256  # Four wave64 iterations per owner tile.
+    legal_warps = [w for w in (2, 4, 8) if w * caps.subgroup_width <= caps.max_threads_per_block]
     if not legal_warps:
         raise BackendCapabilityUnavailable(f"{alg}: no legal launch")
     cfg["num_warps"] = max((w for w in legal_warps if w <= cfg["num_warps"]), default=min(legal_warps))
@@ -102,10 +119,10 @@ def resolve_portfolio_config(alg, caps, config=None):
         raise ValueError("invalid portfolio launch")
     if cfg.get("workspace_limit_bytes", 1) <= 0:
         raise ValueError("workspace_limit_bytes must be positive")
-    return cfg, "explicit" if supplied else "portfolio-conservative-v1"
+    return cfg, "explicit" if supplied else "hcu-wave64-portfolio-v1" if hcu else "portfolio-conservative-v1"
 
 
-def abc_tle_reason(alg, *, version=None):
+def abc_tle_reason(alg, *, version=None, backend=None):
     """Distribution-only gate: no Triton import or device initialization.
 
     B deliberately uses the 0.5 common API on both measured compiler families.
@@ -113,6 +130,11 @@ def abc_tle_reason(alg, *, version=None):
     """
     if alg not in TLE_ALGORITHMS:
         return None
+    if backend == "rocm":
+        from ._hcu import tle_unavailable_reason
+        required = (("gpu.set_layout",) if alg in ("csr_vector_layout_reduce", "csr_static_layout_reduce")
+                    else ("gpu.alloc", "gpu.local_ptr"))
+        return tle_unavailable_reason(required, package_version=version)
     if version is None:
         from importlib.metadata import PackageNotFoundError, version as installed_version
         try:
@@ -144,7 +166,8 @@ def resolve_abc_config(alg, caps, config=None):
     if (caps.backend not in algorithm_spec(alg)["backends"] or not caps.int64 or not caps.reduction
             or caps.subgroup_width not in (32, 64) or caps.max_threads_per_block <= 0):
         raise BackendCapabilityUnavailable(f"{alg}: unknown/unsupported launch capabilities")
-    if alg in TLE_ALGORITHMS and caps.subgroup_width != 32:
+    hcu = is_hcu_caps(caps)
+    if alg in TLE_ALGORITHMS and not hcu and (caps.backend != "cuda" or caps.subgroup_width != 32):
         raise BackendCapabilityUnavailable("reviewed NVIDIA TLE layouts require subgroup width 32")
     if alg == "csr_aligned_vector_reduce":
         cfg = dict(block_nnz=128, alignment_nnz=32)
@@ -160,6 +183,16 @@ def resolve_abc_config(alg, caps, config=None):
     if not warps:
         raise BackendCapabilityUnavailable("no legal ABC launch")
     desired = 2 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce", "csr_static_layout_reduce") else 4
+    if hcu:
+        # Row-vector uses one physical wave; short-row layouts fill two waves.
+        # SMEM producer and consumer remain in a bounded 128-thread CTA.
+        desired = 1 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce") else 2
+        if alg in ABC_B_ALGORITHMS:
+            cfg.update(block_nnz=256, rows_per_group=16, lanes_per_row=8)
+        elif alg == "csr_static_layout_reduce":
+            cfg.update(rows_per_group=16, lanes_per_row=8)
+        elif alg in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
+            cfg["strips_per_program"] = 64
     cfg.update(num_warps=max((w for w in warps if w <= desired), default=min(warps)), num_stages=1)
     if alg in ABC_ATOMIC_ALGORITHMS:
         cfg["workspace_limit_bytes"] = 268435456
@@ -189,7 +222,7 @@ def resolve_abc_config(alg, caps, config=None):
         raise ValueError("lanes_per_row exceeds subgroup width")
     if alg == "csr_aligned_vector_reduce" and cfg["block_nnz"] % cfg["alignment_nnz"]:
         raise ValueError("alignment_nnz must divide block_nnz")
-    return cfg, "explicit" if supplied else "abc-conservative-v1"
+    return cfg, "explicit" if supplied else "hcu-wave64-abc-v1" if hcu else "abc-conservative-v1"
 
 
 @dataclass(frozen=True)
@@ -206,6 +239,34 @@ class BackendCaps:
     fp32_atomic: object = None
     fp64_atomic: object = None
     int32_atomic: object = None
+    compiler_backend: str = "unknown"
+    shared_memory_per_block: int = 0
+    multiprocessor_count: int = 0
+
+
+def is_hcu_caps(caps):
+    return (caps.backend == "rocm" and caps.target == "hip" and caps.subgroup_width == 64
+            and getattr(caps, "compiler_backend", "unknown") == "hcu")
+
+
+def _hcu_default_warps(caps, tile_elements, preferred, legal):
+    if not is_hcu_caps(caps):
+        return max((w for w in legal if w <= preferred), default=min(legal))
+    needed = max(1, (tile_elements + caps.subgroup_width - 1) // caps.subgroup_width)
+    ceiling = min(preferred, needed)
+    return min((w for w in legal if w >= ceiling), default=max(legal))
+
+
+def validate_hcu_tle_resources(alg, config, caps, dtype):
+    if not is_hcu_caps(caps) or alg not in ("csr_rowwindow_smem_reduce", "csr_flat_smem_atomic", "csr_merge_smem_atomic"):
+        return
+    elements = config.get("block_nnz", config.get("strips_per_program", 0) * config.get("events_per_strip", 0))
+    compute = compute_dtype(alg, dtype)
+    width = (8 if compute in ("float64", "complex128") else 4) * (2 if "complex" in compute else 1)
+    required = elements * width
+    if caps.shared_memory_per_block <= 0 or required > caps.shared_memory_per_block:
+        raise BackendCapabilityUnavailable(
+            f"{alg}: HCU LDS requires {required} bytes; reported limit {caps.shared_memory_per_block}")
 
 
 def dtype_name(dtype):
@@ -265,6 +326,12 @@ def resolve_nonraw_config(alg, caps, config=None):
     if set(supplied) - set(cfg):
         raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
     cfg.update(supplied)
+    if is_hcu_caps(caps) and "num_warps" not in supplied:
+        # The default owner state/scan fits one wave64. Rowboundary carries
+        # R*K state, so retain a two-wave reduction for that larger tile.
+        useful = cfg["block_nnz"] if alg == "csr_owner_state_stream_atomic" else cfg["rows_per_program"] * cfg["block_nnz"]
+        desired = min(2, max(1, (useful + 63) // 64))
+        cfg["num_warps"] = max(w for w in warps if w <= desired)
     for key, value in cfg.items():
         if key == "owner_reuse":
             if type(value) is not bool:
@@ -276,7 +343,7 @@ def resolve_nonraw_config(alg, caps, config=None):
             raise ValueError(f"invalid {alg} {key}: {cfg[key]}")
     if cfg["num_warps"] not in warps or cfg["num_stages"] != 1:
         raise ValueError("invalid non-Raw CSR launch")
-    return cfg, "explicit" if supplied else "nonraw-conservative-v1"
+    return cfg, "explicit" if supplied else "hcu-wave64-nonraw-v1" if is_hcu_caps(caps) else "nonraw-conservative-v1"
 
 
 def algorithm_spec(alg):
@@ -304,7 +371,8 @@ def algorithm_spec(alg):
         return dict(
             name=name, implementation_version=1, ops=("non", "trans", "conj"),
             value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"),
-            indptr_dtypes=("int32", "int64"), backends=("cuda",),
+            indptr_dtypes=("int32", "int64"), backends=("cuda", "rocm"),
+            hip_compiler="hcu:0.7.1a1+hcu3.6:wave64",
             runtime_process=True, runtime_process_ops=("trans", "conj"),
             transpose_strategy="per_run_csr_rebuild", cross_call_plan_cache=False,
             capability_requirements=("int64", "reduction") + (("atomic_by_compute_dtype",)
@@ -330,7 +398,8 @@ def algorithm_spec(alg):
             ops=("non", "trans", "conj"),
             value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"),
             indptr_dtypes=("int32", "int64"),
-            backends=("cuda",) if name in TLE_ALGORITHMS else ("cuda", "rocm"),
+            backends=("cuda", "rocm"),
+            hip_compiler="hcu:0.7.1a1+hcu3.6:wave64" if name in TLE_ALGORITHMS else None,
             runtime_process=True, runtime_process_ops=("trans", "conj"),
             transpose_strategy="per_run_csr_rebuild", cross_call_plan_cache=False,
             capability_requirements=("int64", "reduction") + (("atomic_by_compute_dtype",) if atomic else ()) + (("scan",) if name == "csr_merge_classified_atomic" else ()),
@@ -754,6 +823,10 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
         cfg = (dict(window_rows=64, rows_per_group=8, lanes_per_row=8, row_order="length_desc")
                if window else dict(strips_per_program=64, events_per_strip=4, workspace_limit_bytes=268435456))
         desired = 2 if window else 4
+        if is_hcu_caps(caps):
+            # Window rows occupy R*V lanes; merge strips each own a scalar
+            # event cursor. Match those axes, not the CUDA warp count.
+            desired = _hcu_default_warps(caps, 64, desired, warps)
         cfg.update(num_warps=max((w for w in warps if w <= desired), default=min(warps)), num_stages=1)
         supplied = {} if config is None else config
         if not isinstance(supplied, dict):
@@ -824,6 +897,15 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
             raise ValueError("invalid three-tier queue configuration")
         if "medium_grid_blocks" in cfg and not 1 <= cfg["medium_grid_blocks"] <= 1024:
             raise ValueError("medium_grid_blocks must be an integer between 1 and 1024")
+        if is_hcu_caps(caps):
+            # Producer holds R scalar row states, while both medium and long
+            # consumers hold K NNZ values (including ticket/fused variants).
+            # Defaults are 128 elements each: two wave64 groups. Preserve
+            # explicit warp tuning and derive omitted counts from final tiles.
+            if "producer_num_warps" not in supplied:
+                cfg["producer_num_warps"] = _hcu_default_warps(caps, cfg["rows_per_program"], 2, warps)
+            if "num_warps" not in supplied:
+                cfg["num_warps"] = _hcu_default_warps(caps, cfg["block_nnz"], 4, warps)
         source = "three-tier-bounded-conservative-v1" if alg == "csr_three_tier_bounded_reduce" else "three-tier-conservative-v1"
         result = (cfg, "explicit" if supplied else source)
         return result + ([],) if return_rejections else result
@@ -853,6 +935,15 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
                 cfg["num_warps"] not in warps or cfg["producer_num_warps"] not in warps or
                 cfg["num_stages"] != 1 or cfg["workspace_limit_bytes"] <= 0):
             raise ValueError("invalid cooperative queue configuration")
+        if is_hcu_caps(caps):
+            # Producer accumulates R*V elements, consumer reduces K elements.
+            # The default 8*16 producer already fills two HCU waves; retain
+            # that budget rather than shrinking all producer kernels to one.
+            if "producer_num_warps" not in supplied:
+                cfg["producer_num_warps"] = _hcu_default_warps(
+                    caps, cfg["rows_per_program"] * cfg["lanes_per_row"], 2, warps)
+            if "num_warps" not in supplied:
+                cfg["num_warps"] = _hcu_default_warps(caps, cfg["block_nnz"], 4, warps)
         result = (cfg, "explicit" if supplied else "longrow-cooperative-conservative-v1")
         return result + ([],) if return_rejections else result
     if alg == "csr_short_rowqueue_strided_vector":
@@ -874,8 +965,8 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
         if not warps:
             raise BackendCapabilityUnavailable("no legal row-queue launch")
         cfg = dict(rows_per_program=64, short_row_threshold=32, block_nnz=128,
-                   producer_num_warps=max((w for w in warps if w <= 2), default=min(warps)),
-                   num_warps=max((w for w in warps if w <= 4), default=min(warps)),
+                   producer_num_warps=_hcu_default_warps(caps, 64, 2, warps),
+                   num_warps=_hcu_default_warps(caps, 128, 4, warps),
                    num_stages=1, workspace_limit_bytes=268435456)
         supplied = config or {}
         if set(supplied) - set(cfg):
@@ -926,6 +1017,8 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
         scalar = alg in ("csr_row_scalar_strip", "csr_row_scalar_bound") or tail
         cfg = dict(rows_per_program=64 if scalar else 8,
                    num_warps=max((w for w in warps if w <= 2), default=min(warps)), num_stages=1)
+        if is_hcu_caps(caps) and scalar and not tail:
+            cfg["num_warps"] = _hcu_default_warps(caps, 64, 2, warps)
         if not scalar:
             cfg["block_nnz"] = 16
         if tail:
@@ -956,6 +1049,11 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
                    short_block_nnz=32, block_nnz=128, producer_num_warps=warp,
                    num_warps=warp, worker_programs=128, num_stages=1,
                    workspace_limit_bytes=268435456)
+        if is_hcu_caps(caps):
+            # Producer tile has 8*32 values; the consumer has a 128-NNZ
+            # vector. Size each independently on wave64.
+            cfg["producer_num_warps"] = _hcu_default_warps(caps, 256, 4, warps)
+            cfg["num_warps"] = _hcu_default_warps(caps, 128, 4, warps)
         _merge(cfg, config or {})
         if (any(v <= 0 for v in cfg.values()) or cfg["num_stages"] != 1 or
                 cfg["producer_num_warps"] not in warps or cfg["num_warps"] not in warps or
@@ -976,6 +1074,8 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
             raise BackendCapabilityUnavailable("no legal targeted CSR launch")
         refill = alg == "csr_row_refill_reduce"
         preferred = 2 if refill else 4
+        if is_hcu_caps(caps) and not refill:
+            preferred = _hcu_default_warps(caps, 4 * 32, 4, warps)
         warp = max((w for w in warps if w <= preferred), default=min(warps))
         cfg = (dict(rows_per_program=warp * caps.subgroup_width // 8,
                     lanes_per_row=8, window_rows=128, num_warps=warp, num_stages=1)

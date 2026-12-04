@@ -1518,15 +1518,23 @@ def _spmv_backend_caps(device):
         backend == "rocm" and target_name == "hip" and arch.startswith("gfx")
     )
     atomic32 = atomic64 = integer_atomic = None
+    compiler_backend, shared_memory, multiprocessors = "unknown", 0, 0
     if verified:
         from ._spmm_csr_runtime import backend_caps
 
         shared = backend_caps(device)
         atomic32, atomic64 = shared.fp32_atomic, shared.fp64_atomic
         integer_atomic = shared.int32_atomic
+        if backend == "rocm":
+            from ._hcu import compiler_backend as build_backend
+            compiler_backend = build_backend()
+            shared_memory = shared.shared_memory_per_block
+            multiprocessors = int(getattr(props, "multi_processor_count", 0) or 0)
     return _csr_config.BackendCaps(
         backend, arch, target_name, width, max_threads, verified, verified, verified,
         scan=verified, fp32_atomic=atomic32, fp64_atomic=atomic64, int32_atomic=integer_atomic,
+        compiler_backend=compiler_backend, shared_memory_per_block=shared_memory,
+        multiprocessor_count=multiprocessors,
     )
 
 
@@ -1544,8 +1552,8 @@ def list_spmv_csr_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=Non
         except TypeError:
             return ()
     if backend is not None:
-        names = tuple(name for name in names if _csr_config.abc_tle_reason(name) is None
-                      and _csr_config.portfolio_tle_reason(name) is None)
+        names = tuple(name for name in names if _csr_config.abc_tle_reason(name, backend=backend) is None
+                      and _csr_config.portfolio_tle_reason(name, backend=backend) is None)
     return names
 
 
@@ -1585,7 +1593,20 @@ def _configure_spmv_route(prepared, alg, config=None):
         mean_row_nnz=prepared.data.numel() / max(prepared.n_cols if prepared.transpose else prepared.n_rows, 1)
     )
     compiler_environment, thread_layout, raw_function = {}, None, None
-    if resolved in _csr_config.ABC_ALGORITHMS:
+    if _csr_config.is_hcu_caps(caps) and resolved in _csr_config.TLE_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS:
+        from ._spmv_csr_kernels import (prepare_compiler_environment, prepare_thread_layout,
+                                       prepare_portfolio_layout, prepare_w1_raw)
+        _csr_config.validate_hcu_tle_resources(resolved, actual, caps, prepared.data.dtype)
+        # Raw toolchain architecture and TLE layout must use the input device.
+        with _spmv_device_context(prepared.data.device):
+            if resolved in _csr_config.TLE_ALGORITHMS:
+                compiler_environment = prepare_compiler_environment(resolved, caps=caps)
+                thread_layout = prepare_thread_layout(resolved, actual, caps=caps)
+            elif resolved == "csr_storage_layout_reduce":
+                compiler_environment, thread_layout = prepare_portfolio_layout(actual, caps=caps)
+            else:
+                raw_function, compiler_environment = prepare_w1_raw(caps=caps)
+    elif resolved in _csr_config.ABC_ALGORITHMS:
         from ._spmv_csr_kernels import prepare_compiler_environment, prepare_thread_layout
         compiler_environment = prepare_compiler_environment(resolved)
         thread_layout = prepare_thread_layout(resolved, actual)

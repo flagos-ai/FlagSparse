@@ -30,6 +30,8 @@ Complex values run on interleaved real/imag planes; Ascend takes a torch_npu pat
 """
 
 from ._common import *
+from ._hcu import is_hcu_runtime
+from ._spmx_column_config import resolve_hcu_tile_launch
 
 import os
 import time
@@ -325,6 +327,14 @@ def flagsparse_spmv_sell(
         names = ", ".join(str(d).replace("torch.", "") for d in allowed)
         raise TypeError(f"{values.dtype} SELL SpMV can write: {names}")
     acc_dtype = _sell_acc_dtype(values.dtype, out_dtype)
+    hcu = _is_rocm_runtime() and is_hcu_runtime()
+    if hcu:
+        # Native kernels address physical storage; consume the logical values
+        # of lazy negative/conjugate views before taking raw pointers.
+        values = values.resolve_conj().resolve_neg()
+        x = x.resolve_conj().resolve_neg()
+        col_indices = col_indices.resolve_neg()
+        slice_offsets = slice_offsets.resolve_neg()
     values = values.contiguous()
     cols = col_indices.contiguous()
     offsets = slice_offsets.contiguous()
@@ -343,7 +353,9 @@ def flagsparse_spmv_sell(
         # avoids a full-device copy after every launch.
         # A strided ``out`` cannot be handed to the kernels, which index it
         # densely; it is filled by the copy below instead.
-        y = out if out is not None and out.is_contiguous() else torch.empty(
+        direct_out = (out is not None and out.is_contiguous()
+                      and (not hcu or not (out.is_neg() or out.is_conj())))
+        y = out if direct_out else torch.empty(
             n_rows, dtype=out_dtype, device=x.device
         )
         block_r = triton.next_power_of_2(slice_size)
@@ -368,6 +380,28 @@ def flagsparse_spmv_sell(
         warp_override = os.environ.get("FLAGSPARSE_SELL_ROCM_WARPS")
         if _is_rocm_runtime() and warp_override:
             num_warps = max(1, min(8, int(warp_override)))
+        hcu_launch, hcu_complex_launch = {}, {}
+        hcu_slots = 8
+        if hcu:
+            from ._spmm_csr_runtime import backend_caps
+            caps = backend_caps(values.device)
+            # Group existing SELL slices into two waves. The kernel reads the
+            # original slot-major arrays; no CSR plan or value copy is built.
+            if not override:
+                group = max(1, min(8, 2 * caps.subgroup_width // block_r,
+                                   triton.next_power_of_2(max(1, n_slices))))
+            if group & (group - 1):
+                raise ValueError("HCU SELL group must be a power of two")
+            hcu_launch = resolve_hcu_tile_launch(group * block_r, caps.subgroup_width,
+                                                caps.max_threads_per_block, caps.legal_num_warps)
+            if warp_override:
+                if num_warps not in caps.legal_num_warps or num_warps * caps.subgroup_width > caps.max_threads_per_block:
+                    raise ValueError("HCU SELL num_warps exceeds the target launch capabilities")
+                hcu_launch["num_warps"] = num_warps
+            num_warps = hcu_launch.pop("num_warps")
+            hcu_slots = max(1, min(8, 2 * caps.subgroup_width // block_r))
+            hcu_complex_launch = resolve_hcu_tile_launch(hcu_slots * block_r, caps.subgroup_width,
+                                                        caps.max_threads_per_block, caps.legal_num_warps)
         grid = (triton.cdiv(n_slices, group),)
         if n_slices:
             if _is_complex_dtype(values.dtype):
@@ -385,9 +419,10 @@ def flagsparse_spmv_sell(
                 else:
                     _spmv_sell_complex_parallel_kernel[(n_slices,)](
                         *complex_args, SLICE=slice_size, BLOCK_R=block_r,
-                        SLOTS=(8 if _is_rocm_runtime() else 4),
+                        SLOTS=(hcu_slots if hcu else 8 if _is_rocm_runtime() else 4),
+                        **hcu_complex_launch,
                     )
-            elif _is_rocm_runtime() and not _is_complex_dtype(values.dtype):
+            elif _is_rocm_runtime() and not hcu and not _is_complex_dtype(values.dtype):
                 _rocm_sell_real_kernel(
                     values, cols, offsets, x, y, n_rows, slice_size
                 )
@@ -396,6 +431,7 @@ def flagsparse_spmv_sell(
                     y, values, cols, offsets, x, n_rows,
                     SLICE=slice_size, BLOCK_R=block_r, ACC=_TL[acc_dtype], GROUP=group,
                     num_warps=num_warps,
+                    **hcu_launch,
                 )
     if out is not None:
         if y is not out:
@@ -484,3 +520,9 @@ def dense_to_sell(dense, slice_size, index_dtype=torch.int32):
         torch.cat(cols).to(index_dtype) if cols else torch.zeros(0, dtype=index_dtype),
         torch.tensor(offsets, dtype=index_dtype),
     )
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    flagsparse_spmv_sell = _hcu_device_guard(flagsparse_spmv_sell)

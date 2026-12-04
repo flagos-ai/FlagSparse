@@ -55,4 +55,4 @@ Repository = "https://github.com/yourusername/flagsparse"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"flagsparse.sparse_operations" = ["_spmv_tle_cuda.cu"]
+"flagsparse.sparse_operations" = ["_spmv_tle_cuda.cu", "_spmv_tle_hcu.hip"]

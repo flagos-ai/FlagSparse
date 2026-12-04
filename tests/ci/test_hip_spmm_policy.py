@@ -99,6 +99,233 @@ def test_cuda_defaults_remain_conservative():
     assert (cfg["block_k"], cfg["block_n"], cfg["num_warps"]) == (32, 32, 4)
 
 
+@pytest.mark.parametrize("algorithm", [a for a in policy.NEW_ALGORITHMS if a != "csr_shared_multipanel"])
+@pytest.mark.parametrize("dtype", policy.DTYPES)
+@pytest.mark.parametrize("layout", ["row", "col", "strided"])
+@pytest.mark.parametrize("n", [7, 65, 257])
+def test_hcu_native_component_tile_budget(algorithm, dtype, layout, n):
+    if dtype not in policy.algorithm_spec(algorithm)["value_dtypes"]:
+        return
+    device = caps(compiler_backend="hcu", fp32_atomic=True, fp64_atomic=True)
+    cfg, meta = policy.resolve_config(algorithm, dtype, n, layout, device)
+    assert meta["config_source"] == "hcu_wave64_heuristic"
+    assert cfg["num_warps"] == 2 and cfg["num_stages"] == 1
+    if algorithm in ("csr_row_kparallel", "csr_nnz_panel_reduce", "csr_split_nnz_reduce", "csr_adaptive_tile_split"):
+        components = {"float64": 2, "complex64": 2, "complex128": 4}.get(dtype, 1)
+        assert cfg["block_k"] * cfg["block_n"] * components <= 1024
+        if layout != "row":
+            assert cfg["block_n"] <= 8
+
+
+@pytest.mark.parametrize("compiler,width", [("amd", 64), ("unknown", 64), ("hcu", 32)])
+def test_hcu_launch_identity_does_not_capture_ordinary_amd(compiler, width):
+    device = caps(width, compiler_backend=compiler)
+    cfg, meta = policy.resolve_config("csr_row_kparallel", "complex128", 65, "row", device)
+    assert meta["config_source"] == f"hip_wave{width}_heuristic"
+    assert cfg["block_k"] * cfg["block_n"] == 512
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("n", [0, 1, 4, 7, 16, 33, 64, 65, 129, 513])
+@pytest.mark.parametrize("longest", [0, 3, 33, 65, 1025])
+def test_hcu_alpha_lane_and_shared_capacity(dtype, n, longest):
+    device = caps(compiler_backend="hcu", shared_memory_per_block=65536)
+    cfg = policy.hcu_alpha_launch(dtype, n, longest, device)
+    assert cfg["block_rows"] * cfg["lane_columns"] == cfg["num_warps"] * 64
+    assert cfg["block_k"] >= cfg["lane_columns"]
+    assert cfg["shared_bytes"] <= 65536
+    assert cfg["num_stages"] == 1 and cfg["hardware_validation"] == "unverified"
+    assert cfg["block_cols"] <= (64 if dtype == "float64" else 128)
+
+
+def test_hcu_alpha_reduces_waves_for_lds_capacity_and_fails_unknown():
+    device = caps(compiler_backend="hcu", shared_memory_per_block=16384)
+    cfg = policy.hcu_alpha_launch("float64", 4, 64, device)
+    assert cfg["num_warps"] == 1 and cfg["shared_bytes"] <= 16384
+    for invalid in (replace(device, shared_memory_per_block=0), replace(device, compiler_backend="amd")):
+        with pytest.raises(policy.BackendCapabilityUnavailable):
+            policy.hcu_alpha_launch("float64", 4, 64, invalid)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
+@pytest.mark.parametrize("n", [0, 1, 7, 32, 33, 64, 65, 129])
+@pytest.mark.parametrize("longest", [0, 1, 7, 65, 1025])
+def test_hcu_native_alpha_shape_policy_without_tle(dtype, n, longest):
+    # No package version, primitive namespace, or shared-memory capacity needed.
+    cfg = policy.hcu_alpha_native_launch(dtype, n, longest, caps(compiler_backend="hcu"))
+    assert cfg["block_rows"] == 1 and cfg["num_stages"] == 1
+    assert cfg["shared_bytes"] == 0 and cfg["uses_tle"] is False
+    assert cfg["num_warps"] == (2 if dtype == "complex64" and n > 64 else 1)
+    if dtype.startswith("complex"):
+        assert cfg["block_nnz"] <= (32 if dtype == "complex64" else 16)
+        assert cfg["block_nnz"] <= 1 << (max(1, longest) - 1).bit_length()
+    else:
+        assert cfg["warp_size"] <= 64 and cfg["factor"] <= 2
+    assert cfg["block_cols"] >= min(n, 64)
+
+
+def test_hcu_native_alpha_device_context_and_logical_out(monkeypatch):
+    import importlib
+    hcu = importlib.import_module(f"{PACKAGE}._hcu")
+    monkeypatch.setattr(hcu, "is_hcu_runtime", lambda: True)
+    active, calls = [0], []
+    @contextmanager
+    def device(index):
+        before, active[0] = active[0], index
+        try:
+            yield
+        finally:
+            active[0] = before
+    class Out:
+        def is_conj(self):
+            return False
+        def is_neg(self):
+            return True
+        def copy_(self, value):
+            calls.append(("copy", active[0], value))
+    def inner(prepared, rhs, meta, out=None):
+        calls.append(("kernel", active[0], out))
+        return "computed"
+    tree = ast.parse((SOURCE / "alpha_spmm_alg1.py").read_text(encoding="utf-8"))
+    wrapper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run_alpha_spmm_alg1")
+    namespace = dict(__package__=PACKAGE, _is_rocm_runtime=lambda: True,
+                     _ACCEL=types.SimpleNamespace(device=device), _run_alpha_spmm_alg1_impl=inner)
+    exec(compile(ast.Module(body=[wrapper], type_ignores=[]), "alpha_spmm_alg1.py", "exec"), namespace)
+    out = Out()
+    assert namespace["_run_alpha_spmm_alg1"](object(), types.SimpleNamespace(device=1), {}, out=out) is out
+    assert calls == [("kernel", 1, None), ("copy", 1, "computed")] and active == [0]
+
+
+def test_hcu_multipanel_requires_actual_build_and_primitives(monkeypatch):
+    import importlib
+    hcu = importlib.import_module(f"{PACKAGE}._hcu")
+    primitives = ("gpu.alloc", "gpu.local_ptr", "gpu.set_layout")
+    device = caps(compiler_backend="hcu", shared_memory_per_block=65536)
+    assert policy.multipanel_tle_reason(device, "0.7.1a1+hcu3.6", primitives=primitives) is None
+    for bad in (replace(device, compiler_backend="amd"), replace(device, subgroup_width=32)):
+        assert policy.multipanel_tle_reason(bad, "0.7.1a1+hcu3.6", primitives=primitives)
+    assert "set_layout" in policy.multipanel_tle_reason(device, "0.7.1a1+hcu3.6", primitives=primitives[:2])
+    reason = hcu.tle_unavailable_reason
+    monkeypatch.setattr(hcu, "tle_unavailable_reason", lambda required, **kw:
+                        reason(required, **{**kw, "primitives": primitives}))
+    monkeypatch.setattr("importlib.metadata.version", lambda package: "0.7.1a1+hcu3.6")
+    for n, layout, dtype, panels in ((7, "row", "float32", 1), (129, "row", "float32", 2),
+                                    (129, "col", "float32", 1), (129, "row", "complex128", 1)):
+        cfg, meta = policy.resolve_config("csr_shared_multipanel", dtype, n, layout, device)
+        assert cfg["panels"] == panels and cfg["num_warps"] == 2 * panels
+        assert meta["config_source"] == "hcu_wave64_heuristic"
+    explicit, _ = policy.resolve_config("csr_shared_multipanel", "float32", 7, "row", device,
+                                        {"panels": 4, "tile_rows": 1})
+    assert explicit["num_warps"] == 4
+    for legal in ((1,), (2,), (4,), (8,)):
+        cfg, _ = policy.resolve_config("csr_shared_multipanel", "float32", 7, "row",
+                                        replace(device, legal_num_warps=legal))
+        assert cfg["num_warps"] in legal
+
+
+def test_alpha_availability_requires_primitives_not_just_namespace(monkeypatch):
+    import importlib
+    names = {"_alpha_tle_unavailable_reason", "is_alpha_spmm_alg1_tle_available"}
+    tree = ast.parse((SOURCE / "alpha_spmm_alg1.py").read_text(encoding="utf-8"))
+    selected = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
+    namespace = dict(__package__=PACKAGE, tle=types.SimpleNamespace(gpu=types.SimpleNamespace()),
+                     _is_rocm_runtime=lambda: False, _TLE_IMPORT_ERROR=None)
+    exec(compile(selected, "alpha_spmm_alg1.py", "exec"), namespace)
+    available = namespace["is_alpha_spmm_alg1_tle_available"]
+    assert not available()
+    namespace["tle"].gpu = types.SimpleNamespace(alloc=object(), local_ptr=object(), smem=object())
+    assert available()  # Original CUDA kernels do not require explicit layouts.
+    namespace["_is_rocm_runtime"] = lambda: True
+    assert "set_layout" in namespace["_alpha_tle_unavailable_reason"]()
+    namespace["tle"].gpu = types.SimpleNamespace(**{name: object() for name in
+        ("alloc", "local_ptr", "smem", "set_layout", "BlockEncoding", "SlicedEncoding")})
+    current = [caps(compiler_backend="amd", shared_memory_per_block=65536)]
+    runtime = types.ModuleType(f"{PACKAGE}._spmm_csr_runtime")
+    runtime.backend_caps = lambda device: current[0]
+    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
+    namespace["_ACCEL"] = types.SimpleNamespace(current_device=lambda: 0)
+    monkeypatch.setattr("importlib.metadata.version", lambda package: "0.7.1a1+hcu3.6")
+    assert "hcu compiler" in namespace["_alpha_tle_unavailable_reason"]()
+    hcu = importlib.import_module(f"{PACKAGE}._hcu")
+    monkeypatch.setattr(hcu, "import_module", lambda name: types.SimpleNamespace(
+        TLE_SUPPORTED_PRIMITIVES=("gpu.alloc", "gpu.local_ptr")))
+    current[0] = replace(current[0], compiler_backend="hcu")
+    assert "gpu.set_layout" in namespace["_alpha_tle_unavailable_reason"]()
+
+
+def test_hcu_alpha_shared_producer_consumer_contract():
+    tree = ast.parse((SOURCE / "_alpha_spmm_alg1_hcu.py").read_text(encoding="utf-8"))
+    calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    assert calls.count("tl.debug_barrier") == 2
+    assert not any(any(forbidden in name for forbidden in ("inline_asm", "raw.", "pipe", "warp_specialize", "barrier_arrive")) for name in calls)
+    for lanes in (4, 8, 16, 32, 64):
+        for chunk in (lanes, 64):
+            for row in range(128 // lanes):
+                offsets = [j ^ ((row * lanes) % chunk) for j in range(chunk)]
+                assert sorted(offsets) == list(range(chunk))
+
+
+def test_hcu_alpha_global_address_products_are_int64():
+    """Execute the kernel's address expressions with fixed-width scalar values."""
+    class Index:
+        def __init__(self, value, bits=32):
+            self.bits = bits
+            self.value = (int(value) + 2 ** (bits - 1)) % (2 ** bits) - 2 ** (bits - 1)
+        def to(self, bits):
+            return Index(self.value, bits)
+        def __add__(self, other):
+            other = other if isinstance(other, Index) else Index(other, self.bits)
+            return Index(self.value + other.value, max(self.bits, other.bits))
+        def __mul__(self, other):
+            other = other if isinstance(other, Index) else Index(other, self.bits)
+            return Index(self.value * other.value, max(self.bits, other.bits))
+    tree = ast.parse((SOURCE / "_alpha_spmm_alg1_hcu.py").read_text(encoding="utf-8"))
+    kernel = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "alpha_hcu_kernel")
+    assignments = [node for node in kernel.body if isinstance(node, ast.Assign)
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("rows", "cols")]
+    env = dict(tl=types.SimpleNamespace(program_id=lambda axis: Index(500000 if axis == 0 else 20000000), int64=64),
+               R=2, BN=128, r=Index(1), n=Index(7))
+    exec(compile(ast.Module(body=assignments, type_ignores=[]), "hcu_global_address", "exec"), env)
+    assert env["rows"].bits == env["cols"].bits == 64
+    assert env["cols"].value == 20000000 * 128 + 7
+    assert (env["rows"] * 4096).value == 1000001 * 4096
+    loop = next(node for node in kernel.body if isinstance(node, ast.While))
+    assert ast.unparse(loop.test) == "base < longest"
+    assert isinstance(loop.body[-1], ast.AugAssign) and ast.unparse(loop.body[-1]) == "base += K"
+
+
+def test_alpha_prepare_rejects_int64_column_overflow_before_cast():
+    class Value:
+        def __init__(self, value):
+            self.value = value
+        def item(self):
+            return self.value
+    class Tensor:
+        ndim, device, dtype = 1, "cuda:0", "int64"
+        def __init__(self, values):
+            self.values = values
+        def numel(self):
+            return len(self.values)
+        def __getitem__(self, key):
+            return Tensor(self.values[key]) if isinstance(key, slice) else Value(self.values[key])
+        def __lt__(self, other):
+            return [a < b for a, b in zip(self.values, other.values)]
+        def min(self):
+            return Value(min(self.values))
+        def max(self):
+            return Value(max(self.values))
+        def contiguous(self):
+            raise AssertionError("overflow must be rejected before conversion/materialization")
+    tree = ast.parse((SOURCE / "spmm_csr.py").read_text(encoding="utf-8"))
+    prepare = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_prepare_spmm_csr_matrix")
+    env = dict(torch=types.SimpleNamespace(int32="int32", int64="int64", any=lambda values: Value(any(values))),
+               _is_accel_tensor=lambda value: True, SUPPORTED_SPMM_VALUE_DTYPES=("int64",),
+               SUPPORTED_INDEX_DTYPES=("int32", "int64"), _INDEX_LIMIT_INT32=2**31-1)
+    exec(compile(ast.Module(body=[prepare], type_ignores=[]), "spmm_csr.py", "exec"), env)
+    with pytest.raises(ValueError, match="int32 range"):
+        env["_prepare_spmm_csr_matrix"](Tensor([1]), Tensor([2**31]), Tensor([0, 1]), (1, 2**31+1))
+
+
 def _host_functions(**extra):
     names = {"_spmm_device_wave_info", "_spmm_hip_base_launch_overrides"}
     tree = ast.parse((SOURCE / "spmm_csr.py").read_text(encoding="utf-8"))
@@ -110,12 +337,25 @@ def _host_functions(**extra):
 
 @pytest.mark.parametrize("width", [32, 64])
 @pytest.mark.parametrize("arch", ["gfx936", "gfx936:sramecc+:xnack-", "gfx942", "unknown"])
-def test_base_profile_is_arch_specific_and_wave_sized(width, arch):
+@pytest.mark.parametrize("compiler", ["hcu", "amd", "unknown"])
+def test_base_profile_is_arch_specific_and_wave_sized(width, arch, compiler):
     launch = _host_functions()["_spmm_hip_base_launch_overrides"]
     bn, bk, waves, stages = launch(32, 128, None, None, None, None,
-                                   device_props={"warp_size": width, "arch": arch})
+                                   device_props={"warp_size": width, "arch": arch, "compiler_backend": compiler})
     assert bn == 32 and waves * width == 64 and stages == 1
-    assert bk == (16 if width == 64 and arch.split(":")[0] == "gfx936" else 32)
+    assert bk == (16 if compiler == "hcu" and width == 64 and arch.split(":")[0] == "gfx936" else 32)
+
+
+@pytest.mark.parametrize("dtype,components", [("float32", 1), ("float64", 2), ("complex64", 2), ("complex128", 4)])
+@pytest.mark.parametrize("n", [1, 32, 64, 129])
+def test_hcu_base_live_gather_budget_and_explicit_options(dtype, components, n):
+    launch = _host_functions()["_spmm_hip_base_launch_overrides"]
+    device = dict(warp_size=64, arch="gfx936", compiler_backend="hcu")
+    bn, bk, waves, stages = launch(n, 1024, None, None, None, None, device_props=device, dtype_name=dtype)
+    assert bn * bk * components <= 1024
+    assert stages == 1
+    explicit = launch(n, 1024, 32, 256, 2, 1, device_props=device, dtype_name=dtype)
+    assert explicit == (32, 256, 2, 1)
 
 
 def test_missing_wave_property_uses_requested_device_target():

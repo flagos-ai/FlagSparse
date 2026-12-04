@@ -2175,7 +2175,8 @@ def test_portfolio_csr_dtype_ops_configuration_and_version_contracts():
         spec = policy.algorithm_spec(alg)
         assert spec["ops"] == ("non", "trans", "conj")
         assert spec["value_dtypes"] == policy.VALUE_DTYPES
-        assert spec["backends"] == ("cuda",) and spec["uses_tle"]
+        assert spec["backends"] == ("cuda", "rocm") and spec["uses_tle"]
+        assert spec["hip_compiler"] == "hcu:0.7.1a1+hcu3.6:wave64"
         assert spec["half_output_dtypes"] == {name: (name, "float32") for name in ("float16", "bfloat16")}
         assert spec["compute_dtype_by_input"]["float32"] == "float64"
         assert spec["compute_dtype_by_input"]["complex64"] == "complex64"
@@ -2480,10 +2481,15 @@ def test_nonraw_csr_query_and_native_dispatch_do_not_prepare_raw():
     assert {k.arg: ast.unparse(k.value) for k in histograms[0].keywords} == {"num_bins": "T", "mask": "active"}
 
 
-def test_nonraw_spmm_multipanel_package_caps_and_storage_contract():
+def test_nonraw_spmm_multipanel_package_caps_and_storage_contract(monkeypatch):
     from dataclasses import replace
     from importlib.metadata import PackageNotFoundError
     csr, _ = _extension_policies()
+    import importlib
+    hcu = importlib.import_module(f"{csr.__package__}._hcu")
+    checked_reason = hcu.tle_unavailable_reason
+    monkeypatch.setattr(hcu, "tle_unavailable_reason", lambda required, **kw:
+                        checked_reason(required, **{**kw, "primitives": required}))
     check = unittest.TestCase()
     alg = "csr_shared_multipanel"
     spec = csr.algorithm_spec(alg)
@@ -2494,7 +2500,8 @@ def test_nonraw_spmm_multipanel_package_caps_and_storage_contract():
     base = csr.BackendCaps("cuda", "cuda", "sm80", 32, 1024, (1, 2, 4, 8),
                            True, True, True, True, True, True, True, shared_memory_per_block=65536)
     for caps, version in ((base, "0.7.0"),
-                          (replace(base, backend="rocm", target="hip", arch="gfx936", subgroup_width=64),
+                          (replace(base, backend="rocm", target="hip", arch="gfx936", subgroup_width=64,
+                                   compiler_backend="hcu"),
                            "0.7.1a1+hcu3.6")):
         assert csr.multipanel_tle_reason(caps, version) is None
         assert csr.multipanel_tle_reason(replace(caps, subgroup_width=16), version)
@@ -2505,9 +2512,10 @@ def test_nonraw_spmm_multipanel_package_caps_and_storage_contract():
                 for layout in spec["layouts"]:
                     for op in spec["ops"]:
                         cfg, info = csr.resolve_config(alg, dtype, 33, layout, caps, op=op)
+                        expected_panels = 1 if caps.compiler_backend == "hcu" else 2
                         assert cfg == dict(tile_rows=2, block_k=caps.subgroup_width,
-                            block_n=caps.subgroup_width, panels=2, panel_accumulators=2,
-                            num_warps=4, num_stages=1, staging="shared")
+                            block_n=caps.subgroup_width, panels=expected_panels, panel_accumulators=2,
+                            num_warps=2 * expected_panels, num_stages=1, staging="shared")
                         element_bytes = dict(float16=2, bfloat16=2, float32=4, float64=8,
                                              complex64=8, complex128=16)[dtype]
                         assert info["shared_bytes"] == 2 * caps.subgroup_width * (element_bytes + 4)
@@ -2529,7 +2537,7 @@ def test_nonraw_spmm_multipanel_package_caps_and_storage_contract():
                 csr.resolve_config(alg, "complex128", 33, "row", replace(caps, shared_memory_per_block=1))
             for invalid in ({"workspace_bytes": 256}, {"staging": "async"}, {"tile_rows": True},
                             {"panels": 3}, {"panel_accumulators": 3}, {"block_k": 16},
-                            {"block_n": 16}, {"num_warps": 2}, {"num_stages": 2}):
+                            {"block_n": 16}, {"num_warps": 8}, {"num_stages": 2}):
                 with check.assertRaises(ValueError):
                     csr.resolve_config(alg, "float16", 33, "row", caps, invalid)
             for feature in ("int64", "reduction", "fp64"):

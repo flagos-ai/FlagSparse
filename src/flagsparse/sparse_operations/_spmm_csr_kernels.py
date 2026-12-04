@@ -26,6 +26,10 @@ def multipanel_layout(config, caps):
     from importlib import import_module
     from importlib.metadata import version
     from ._spmv_csr_config import BackendCapabilityUnavailable
+    from ._spmm_csr_config import multipanel_tle_reason
+    reason = multipanel_tle_reason(caps)
+    if reason:
+        raise BackendCapabilityUnavailable(reason)
     global _multipanel_tle
     if _multipanel_tle is None:
         try:
@@ -35,7 +39,7 @@ def multipanel_layout(config, caps):
                 raise BackendCapabilityUnavailable("installed FlagTree lacks non-Raw TLE language") from exc
             raise
     missing = [name for name in ("alloc", "local_ptr", "smem", "set_layout", "BlockEncoding", "SlicedEncoding")
-               if not hasattr(_multipanel_tle.gpu, name)]
+               if not hasattr(getattr(_multipanel_tle, "gpu", None), name)]
     if missing or not hasattr(tl, "debug_barrier"):
         raise BackendCapabilityUnavailable(f"non-Raw multipanel APIs unavailable: {missing or ['debug_barrier']}")
     from triton._C.libtriton import ir

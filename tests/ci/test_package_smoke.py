@@ -18,10 +18,12 @@ import re
 from importlib.resources import files
 
 import flagsparse
+import pytest
 
 
-def test_tle_raw_cuda_source_is_packaged():
-    source = files("flagsparse").joinpath("sparse_operations", "_spmv_tle_cuda.cu")
+@pytest.mark.parametrize("filename", ["_spmv_tle_cuda.cu", "_spmv_tle_hcu.hip"])
+def test_tle_raw_device_source_is_packaged(filename):
+    source = files("flagsparse").joinpath("sparse_operations", filename)
     assert source.is_file()
     assert 'extern "C" __device__ void flagsparse_w1_spmv' in source.read_text(encoding="utf-8")
 

@@ -53,6 +53,7 @@ class BackendCaps:
     fp64_atomic: object = None
     int32_atomic: object = None
     shared_memory_per_block: int = 0
+    compiler_backend: str = "unknown"
 
 
 def algorithm_spec(name):
@@ -82,7 +83,7 @@ def algorithm_spec(name):
                 transpose_strategy="main_route_preparation", validation="unverified", uses_tle=False, uses_tle_raw=False)
 
 
-def multipanel_tle_reason(caps, version=None):
+def multipanel_tle_reason(caps, version=None, *, primitives=None):
     """Declared package/API gate, not a claim of hardware validation; no compiler probe."""
     if version is None:
         from importlib.metadata import PackageNotFoundError, version as installed_version
@@ -96,8 +97,11 @@ def multipanel_tle_reason(caps, version=None):
         if str(version) != "0.7.0" or caps.subgroup_width != 32:
             return f"unreviewed NVIDIA non-Raw layout package/width: {version}/{caps.subgroup_width}"
     elif caps.backend == "rocm" and caps.target == "hip":
-        if str(version) != "0.7.1a1+hcu3.6" or caps.subgroup_width != 64:
-            return f"HCU explicit layout requires reviewed 0.7.1a1+hcu3.6/wave64; got {version}/{caps.subgroup_width}"
+        from ._hcu import tle_unavailable_reason
+        return tle_unavailable_reason(
+            ("gpu.alloc", "gpu.local_ptr", "gpu.set_layout"),
+            backend=caps.backend, target=caps.target, subgroup_width=caps.subgroup_width,
+            package_version=version, compiler_backend=caps.compiler_backend, primitives=primitives)
     else:
         return f"non-Raw multipanel layout is not declared for {caps.backend}/{caps.target}"
     return None
@@ -173,6 +177,118 @@ def _hip_launch_defaults(algorithm, dtype, n, layout, caps):
     return cfg
 
 
+def _is_hcu_wave64(caps):
+    return (caps.backend == "rocm" and caps.target == "hip"
+            and caps.compiler_backend == "hcu" and caps.subgroup_width == 64)
+
+
+def _hcu_launch_defaults(algorithm, dtype, n, layout, caps):
+    """HCU-specific live-tile budget; estimates are not measured VGPR counts.
+
+    Complex and double elements consume multiple 32-bit registers. Limit the
+    K-by-N gather accordingly, and favor K for non-unit dense column strides.
+    Keep synchronous loops at one stage: HCU does not expose TLE async pipes.
+    """
+    if not _is_hcu_wave64(caps):
+        return {}
+    legal = tuple(w for w in caps.legal_num_warps
+                  if w * 64 <= caps.max_threads_per_block)
+    if not legal:
+        return {}
+    waves = max((w for w in legal if w <= 2), default=min(legal))
+    registers = {"float64": 2, "complex64": 2, "complex128": 4}.get(dtype, 1)
+    dense_width = 1 << (max(1, int(n)) - 1).bit_length()
+    panel_n = min(dense_width, 64 if registers == 1 else 32) if layout == "row" else min(dense_width, 8)
+    cfg = dict(num_warps=waves, num_stages=1)
+    if algorithm in ("csr_row_panel", "csr_panel_staged_mixed"):
+        cfg.update(tile_n=panel_n, tile_rows=max(1, min(8, waves * 64 // panel_n)))
+    elif algorithm == "csr_row_tile":
+        cfg.update(tile_n=min(panel_n, 32), tile_rows=4, tile_k=8 if registers == 1 else 4)
+    elif algorithm == "csr_nnz_segment_panel_atomic":
+        cfg.update(block_nnz=32, block_n=min(panel_n, 32 if registers == 1 else 16))
+    else:
+        # Bound the B/product gather to 1024 32-bit component slots per CTA.
+        cfg.update(block_n=panel_n, block_k=min(64, max(4, 1024 // (registers * panel_n))))
+    return cfg
+
+
+def _hcu_multipanel_defaults(dtype, n, layout, caps):
+    if not _is_hcu_wave64(caps):
+        return {}
+    element_bytes = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8,
+                     "complex64": 8, "complex128": 16}[dtype]
+    # A second panel reuses staged A/I only when it owns live, adjacent B columns.
+    panels = 2 if n > 64 and layout == "row" and dtype != "complex128" else 1
+    candidates = [(r, p) for r in (1, 2) for p in (1, 2, 4)
+                  if r * p in caps.legal_num_warps and r * p * 64 <= caps.max_threads_per_block]
+    fitting = [(r, p) for r, p in candidates
+               if r * 64 * (element_bytes + 4) <= caps.shared_memory_per_block]
+    # Keep a legal launch even when LDS is unknown: an explicit register-stage
+    # configuration may still run. The shared-stage capacity check below fails.
+    rows, panels = min(fitting or candidates or [(2, panels)],
+                       key=lambda pair: (abs(pair[1] - panels), abs(pair[0] - 2)))
+    return dict(tile_rows=rows, panels=panels, num_warps=rows * panels)
+
+
+def hcu_alpha_launch(dtype, n, max_row_nnz, caps):
+    """Explicit row/column lane ownership for the HCU Alpha LDS kernel."""
+    if not _is_hcu_wave64(caps):
+        raise BackendCapabilityUnavailable("HCU Alpha layout requires an hcu wave64 target")
+    if dtype not in ("float32", "float64"):
+        raise TypeError("HCU Alpha LDS kernel uses real native component types")
+    legal = tuple(w for w in caps.legal_num_warps if w * 64 <= caps.max_threads_per_block)
+    if not legal:
+        raise BackendCapabilityUnavailable("HCU Alpha launch limits are unavailable")
+    lanes = min(64, max(4, 1 << (max(1, int(n)) - 1).bit_length()))
+    waves = max((w for w in legal if w <= 2), default=min(legal))
+    rows = waves * 64 // lanes
+    chunk = max(lanes, min(64, 1 << (max(1, int(max_row_nnz)) - 1).bit_length()))
+    # Two independent column accumulators reuse each staged sparse element.
+    factor = 2 if n > 64 and dtype == "float32" else 1
+    slot_bytes = 12 if dtype == "float64" else 8  # native A plus execution int32 I
+    while rows * chunk * slot_bytes > caps.shared_memory_per_block and waves > min(legal):
+        waves = max(w for w in legal if w < waves)
+        rows = waves * 64 // lanes
+    shared_bytes = rows * chunk * slot_bytes
+    if not caps.shared_memory_per_block or shared_bytes > caps.shared_memory_per_block:
+        raise BackendCapabilityUnavailable("HCU Alpha shared-memory capacity is unknown or insufficient")
+    return dict(block_rows=rows, block_cols=lanes * factor, block_k=chunk,
+                lane_columns=lanes, factor=factor, num_warps=waves, num_stages=1,
+                shared_bytes=shared_bytes, physical_wave_size=64,
+                config_source="hcu_wave64_heuristic", hardware_validation="unverified")
+
+
+def hcu_alpha_native_launch(dtype, n, max_row_nnz, caps):
+    """Native Alpha host policy, independent of the optional TLE runtime."""
+    if not _is_hcu_wave64(caps):
+        raise BackendCapabilityUnavailable("HCU native Alpha requires an hcu wave64 target")
+    if dtype not in ("float32", "float64", "complex64", "complex128"):
+        raise TypeError("native Alpha uses float32/float64/complex64/complex128")
+    legal = tuple(w for w in caps.legal_num_warps if w * 64 <= caps.max_threads_per_block)
+    if not legal:
+        raise BackendCapabilityUnavailable("HCU native Alpha launch limits are unavailable")
+    width = 1 << (max(1, int(n)) - 1).bit_length()
+    complex_input = dtype.startswith("complex")
+    if complex_input:
+        block_n = min(width, 128 if dtype == "complex64" else 64)
+        desired = max(1, block_n // 64)
+        # Short static bodies avoid the previous 256-entry complex unroll.
+        block_nnz = min(32 if dtype == "complex64" else 16,
+                        1 << (max(1, int(max_row_nnz)) - 1).bit_length())
+    else:
+        block_n = min(width, 128)
+        desired, block_nnz = 1, min(64, block_n)
+    waves = min((w for w in legal if w >= desired), default=max(legal))
+    lanes = min(64, block_n)
+    return dict(block_rows=1, block_cols=block_n, warp_size=lanes,
+                factor=max(1, block_n // lanes), block_nnz=block_nnz,
+                block_size=waves * 64, num_warps=waves, num_stages=1, physical_wave_size=64,
+                shared_bytes=0, uses_tle=False, uses_tle_raw=False,
+                execution_path="native_complex" if complex_input else "hcu_native_alpha",
+                launch_version="hcu_native_complex_v2" if complex_input else "hcu_native_alpha_v1",
+                config_source="hcu_wave64_heuristic", hardware_validation="unverified")
+
+
 def resolve_config(algorithm, dtype, n, layout, caps, overrides=None, *, op="non"):
     algorithm_spec(algorithm)
     if overrides is not None and not isinstance(overrides, dict):
@@ -189,6 +305,10 @@ def resolve_config(algorithm, dtype, n, layout, caps, overrides=None, *, op="non
         cfg = dict(tile_rows=2, block_k=caps.subgroup_width, block_n=caps.subgroup_width,
                    panels=2, panel_accumulators=2, num_warps=4, num_stages=1, staging="shared")
         source, rejections = "conservative", []
+        hcu_defaults = _hcu_multipanel_defaults(dtype, n, layout, caps)
+        if hcu_defaults:
+            cfg.update(hcu_defaults)
+            source = "hcu_wave64_heuristic"
         for key, profiles in (
             (caps.backend, BACKEND_PROFILES),
             ((caps.backend, algorithm), BACKEND_PROFILES),
@@ -250,6 +370,10 @@ def resolve_config(algorithm, dtype, n, layout, caps, overrides=None, *, op="non
     if hip_defaults:
         cfg.update(hip_defaults)
         source = f"hip_wave{caps.subgroup_width}_heuristic"
+    hcu_defaults = _hcu_launch_defaults(algorithm, dtype, n, layout, caps)
+    if hcu_defaults:
+        cfg.update(hcu_defaults)
+        source = "hcu_wave64_heuristic"
     if cfg["num_warps"] not in caps.legal_num_warps:
         rejections.append(f"default num_warps={cfg['num_warps']} is unsupported by target")
         cfg["num_warps"] = (max((w for w in caps.legal_num_warps if w <= cfg["num_warps"]), default=min(caps.legal_num_warps))

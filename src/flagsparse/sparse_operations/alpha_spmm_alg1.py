@@ -178,10 +178,25 @@ def _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out):
             or out.dtype != prepared.data.dtype
         ):
             raise ValueError("out shape/dtype must match result")
+    if _is_rocm_runtime():
+        from ._hcu import is_hcu_runtime
+        if is_hcu_runtime():
+            return B.resolve_conj().resolve_neg()
     return B.contiguous()
 
 
 def _build_alpha_spmm_alg1_runtime_meta(prepared, B):
+    if _is_rocm_runtime():
+        from ._hcu import is_hcu_runtime
+        if is_hcu_runtime():
+            from ._spmm_csr_runtime import backend_caps
+            from ._spmm_csr_config import hcu_alpha_native_launch
+            cfg = hcu_alpha_native_launch(str(B.dtype).removeprefix("torch."), int(B.shape[1]),
+                                          prepared.max_row_nnz, backend_caps(B.device))
+            return dict(cfg, grid_m=prepared.n_rows,
+                        grid_n=triton.cdiv(int(B.shape[1]), cfg["block_cols"]),
+                        max_row_nnz=prepared.max_row_nnz, order_row_path=B.stride(1) == 1,
+                        alpha=1, beta=0, b_stride=tuple(B.stride()))
     warp_size, factor = _select_alpha_spmm_alg1_warp_and_factor(
         int(B.shape[1]),
         order_row=True,
@@ -313,6 +328,8 @@ def _resolve_alpha_spmm_alg1_tle_opt2_launch(
 
 
 def _build_alpha_spmm_alg1_tle_opt_runtime_meta(prepared, B):
+    if _is_rocm_runtime():
+        return _build_hcu_alpha_runtime_meta(prepared, B)
     meta = _build_alpha_spmm_alg1_runtime_meta(prepared, B)
     num_warps, num_stages = _resolve_alpha_spmm_alg1_tle_opt_launch_v1(
         prepared.data.dtype,
@@ -332,6 +349,8 @@ def _build_alpha_spmm_alg1_tle_opt_runtime_meta(prepared, B):
 
 
 def _build_alpha_spmm_alg1_tle_opt2_runtime_meta(prepared, B):
+    if _is_rocm_runtime():
+        return _build_hcu_alpha_runtime_meta(prepared, B)
     meta = _build_alpha_spmm_alg1_runtime_meta(prepared, B)
     num_warps, num_stages = _resolve_alpha_spmm_alg1_tle_opt2_launch(
         prepared.data.dtype,
@@ -456,6 +475,19 @@ def _alpha_spmm_alg1_rowmajor_kernel(
 
 
 def _run_alpha_spmm_alg1(prepared, B, meta, out=None):
+    from ._hcu import is_hcu_runtime
+    if _is_rocm_runtime() and is_hcu_runtime():
+        with _ACCEL.device(B.device):
+            logical_out = out is not None and (out.is_conj() or out.is_neg())
+            C = _run_alpha_spmm_alg1_impl(prepared, B, meta, out=None if logical_out else out)
+            if logical_out:
+                out.copy_(C)
+                return out
+            return C
+    return _run_alpha_spmm_alg1_impl(prepared, B, meta, out=out)
+
+
+def _run_alpha_spmm_alg1_impl(prepared, B, meta, out=None):
     if prepared.n_rows == 0 or int(B.shape[1]) == 0:
         if out is not None:
             out.zero_()
@@ -466,7 +498,7 @@ def _run_alpha_spmm_alg1(prepared, B, meta, out=None):
             device=prepared.data.device,
         )
     if prepared.data.is_complex():
-        return _run_alpha_spmm_alg1_complex_kernel(prepared, B, out)
+        return _run_alpha_spmm_alg1_complex_kernel(prepared, B, out, launch_meta=meta)
 
     C_out = (
         out
@@ -479,7 +511,7 @@ def _run_alpha_spmm_alg1(prepared, B, meta, out=None):
     )
     grid = (meta["grid_m"], meta["grid_n"])
     _alpha_spmm_alg1_rowmajor_kernel[grid](
-        prepared.data,
+        prepared.data.resolve_conj().resolve_neg() if meta.get("physical_wave_size") == 64 else prepared.data,
         prepared.kernel_indices,
         prepared.kernel_indptr,
         B,
@@ -969,14 +1001,91 @@ def _alpha_spmm_alg1_tle_opt2_rowmajor_kernel(
         )
 
 
+def _alpha_tle_unavailable_reason(device=None):
+    if tle is None:
+        return f"FlagTree TLE language unavailable: {_TLE_IMPORT_ERROR}"
+    required = ("alloc", "local_ptr", "smem")
+    if _is_rocm_runtime():
+        required += ("set_layout", "BlockEncoding", "SlicedEncoding")
+    missing = [name for name in required if not hasattr(getattr(tle, "gpu", None), name)]
+    if missing:
+        return f"Alpha TLE APIs unavailable: {', '.join(missing)}"
+    if _is_rocm_runtime():
+        from ._hcu import tle_unavailable_reason
+        from ._spmm_csr_runtime import backend_caps
+        try:
+            caps = backend_caps(_ACCEL.current_device() if device is None else device)
+        except (RuntimeError, NotImplementedError, AttributeError) as exc:
+            return f"cannot discover HCU Alpha target: {exc}"
+        reason = tle_unavailable_reason(
+            ("gpu.alloc", "gpu.local_ptr", "gpu.set_layout"),
+            backend=caps.backend, target=caps.target, subgroup_width=caps.subgroup_width,
+            compiler_backend=caps.compiler_backend)
+        if reason:
+            return reason
+        if not hasattr(tl, "debug_barrier"):
+            return "HCU Alpha requires the Triton CTA debug_barrier primitive"
+        try:
+            from triton._C.libtriton import ir
+        except ImportError as exc:
+            return f"HCU explicit TLE layout builder unavailable: {exc}"
+        if not hasattr(ir.builder, "ensure_ttg_layout_attrs"):
+            return "installed HCU backend lacks explicit TLE layout builder support"
+    return None
+
+
 def is_alpha_spmm_alg1_tle_available():
-    return tle is not None
+    return _alpha_tle_unavailable_reason() is None
 
 
 def alpha_spmm_alg1_tle_unavailable_reason():
-    if _TLE_IMPORT_ERROR is None:
-        return "TLE kernel is not available in this runtime"
-    return f"{type(_TLE_IMPORT_ERROR).__name__}: {_TLE_IMPORT_ERROR}"
+    return _alpha_tle_unavailable_reason() or "TLE kernel is available in this runtime"
+
+
+def _build_hcu_alpha_runtime_meta(prepared, B):
+    from ._spmm_csr_runtime import backend_caps
+    from ._spmm_csr_config import hcu_alpha_launch, BackendCapabilityUnavailable
+    reason = _alpha_tle_unavailable_reason(B.device)
+    if reason:
+        raise BackendCapabilityUnavailable(reason)
+    if prepared.data.is_complex():
+        meta = _build_alpha_spmm_alg1_runtime_meta(prepared, B)
+        return meta
+    cfg = hcu_alpha_launch(str(B.dtype).removeprefix("torch."), int(B.shape[1]),
+                           prepared.max_row_nnz, backend_caps(B.device))
+    return dict(cfg, grid_m=triton.cdiv(prepared.n_rows, cfg["block_rows"]),
+                grid_n=triton.cdiv(int(B.shape[1]), cfg["block_cols"]),
+                warp_size=cfg["lane_columns"], max_row_nnz=prepared.max_row_nnz,
+                order_row_path=B.stride(1) == 1, alpha=1, beta=0,
+                launch_version="hcu_explicit_lds_v1", loop_strategy="cta_local_row_nnz",
+                execution_path="hcu_explicit_lds", uses_tle=True, uses_tle_raw=False,
+                barriers_per_chunk=2, shared_layout="row_xor", b_stride=tuple(B.stride()))
+
+
+def _run_hcu_alpha(prepared, B, meta, out):
+    # Re-resolve on the actual input target; externally supplied CUDA metadata
+    # must never determine HCU lane ownership or shared allocation sizes.
+    with _ACCEL.device(B.device):
+        meta.update(_build_hcu_alpha_runtime_meta(prepared, B))
+        logical_out = out is not None and (out.is_conj() or out.is_neg())
+        C = out if out is not None and not logical_out else torch.empty(
+            (prepared.n_rows, int(B.shape[1])), dtype=B.dtype, device=B.device)
+        if prepared.n_rows and int(B.shape[1]):
+            if prepared.data.is_complex():
+                C = _run_alpha_spmm_alg1_complex_kernel(prepared, B, C, launch_meta=meta)
+            else:
+                from ._alpha_spmm_alg1_hcu import alpha_layout, alpha_hcu_kernel
+                alpha_hcu_kernel[(meta["grid_m"], meta["grid_n"])](
+                    prepared.data.resolve_conj().resolve_neg(), prepared.kernel_indices,
+                    prepared.kernel_indptr, B, C, prepared.n_rows, int(B.shape[1]),
+                    *B.stride(), *C.stride(), meta["block_rows"], meta["block_k"], meta["block_cols"],
+                    meta["lane_columns"],
+                    _alpha_spmm_alg1_acc_dtype(B.dtype), alpha_layout(meta),
+                    num_warps=meta["num_warps"], num_stages=1)
+        if logical_out:
+            out.copy_(C)
+            return out
+        return C
 
 
 def is_alpha_spmm_alg1_tle_opt_available():
@@ -1079,7 +1188,7 @@ def _alpha_spmm_alg1_complex_rowmajor_kernel(
     )
 
 
-def _run_alpha_spmm_alg1_complex_kernel(prepared, B, out):
+def _run_alpha_spmm_alg1_complex_kernel(prepared, B, out, launch_meta=None):
     if out is None:
         C_out = torch.empty(
             (prepared.n_rows, int(B.shape[1])),
@@ -1088,11 +1197,19 @@ def _run_alpha_spmm_alg1_complex_kernel(prepared, B, out):
         )
     else:
         C_out = out
-    data_ri = torch.view_as_real(prepared.data).contiguous().reshape(-1)
+    from ._hcu import is_hcu_runtime
+    hcu = _is_rocm_runtime() and is_hcu_runtime()
+    data = prepared.data.resolve_conj().resolve_neg() if hcu else prepared.data
+    data_ri = torch.view_as_real(data).contiguous().reshape(-1)
     B_ri = torch.view_as_real(B)
     C_ri = torch.view_as_real(C_out)
     block_n = 32
     block_nnz = 256
+    num_warps, num_stages = 4, 3
+    if hcu:
+        cfg = launch_meta if launch_meta is not None else _build_alpha_spmm_alg1_runtime_meta(prepared, B)
+        block_n, block_nnz = cfg["block_cols"], cfg["block_nnz"]
+        num_warps, num_stages = cfg["num_warps"], cfg["num_stages"]
     grid = (prepared.n_rows, triton.cdiv(int(B.shape[1]), block_n))
     acc_dtype = tl.float64 if B_ri.dtype == torch.float64 else tl.float32
     _alpha_spmm_alg1_complex_rowmajor_kernel[grid](
@@ -1112,14 +1229,16 @@ def _run_alpha_spmm_alg1_complex_kernel(prepared, B, out):
         BLOCK_N=block_n,
         BLOCK_NNZ=block_nnz,
         ACC_DTYPE=acc_dtype,
-        num_warps=4,
-        num_stages=3,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return C_out
 
 
 def _run_alpha_spmm_alg1_tle(prepared, B, meta, out=None):
-    if tle is None:
+    if _is_rocm_runtime():
+        return _run_hcu_alpha(prepared, B, meta, out)
+    if not is_alpha_spmm_alg1_tle_available():
         raise RuntimeError(
             "flagsparse_alpha_spmm_alg1_tle requires FlagTree/TLE-Struct runtime "
             f"support ({alpha_spmm_alg1_tle_unavailable_reason()})"
@@ -1171,7 +1290,9 @@ def _run_alpha_spmm_alg1_tle(prepared, B, meta, out=None):
 
 
 def _run_alpha_spmm_alg1_tle_opt(prepared, B, meta, out=None):
-    if tle is None:
+    if _is_rocm_runtime():
+        return _run_hcu_alpha(prepared, B, meta, out)
+    if not is_alpha_spmm_alg1_tle_available():
         raise RuntimeError(
             "flagsparse_alpha_spmm_alg1_tle_opt requires FlagTree/TLE-Struct runtime "
             f"support ({alpha_spmm_alg1_tle_opt_unavailable_reason()})"
@@ -1223,7 +1344,9 @@ def _run_alpha_spmm_alg1_tle_opt(prepared, B, meta, out=None):
 
 
 def _run_alpha_spmm_alg1_tle_opt2(prepared, B, meta, out=None):
-    if tle is None:
+    if _is_rocm_runtime():
+        return _run_hcu_alpha(prepared, B, meta, out)
+    if not is_alpha_spmm_alg1_tle_available():
         raise RuntimeError(
             "flagsparse_alpha_spmm_alg1_tle_opt2 requires FlagTree/TLE-Struct runtime "
             f"support ({alpha_spmm_alg1_tle_opt2_unavailable_reason()})"

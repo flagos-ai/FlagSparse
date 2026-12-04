@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from . import _common as _common_mod
 from ._common import *
+from ._spmx_column_config import hcu_tile_launch
 from . import spmv_coo as _coo_native
 from . import mixed_spmx as _mixed_spmx
 from ._timing_contract import separate_timing_diagnostics
@@ -1417,6 +1418,8 @@ def _resolve_spmm_coo_launch_config(
     # reference is bit-for-bit unchanged between num_warps 4 and 1 on every matrix.
     warp_size = max(1, int(backend_info.get("device_warp_size") or 32))
     num_warps = max(1, int(block_n) // warp_size)
+    hcu_launch = hcu_tile_launch(device, block_n)
+    num_warps = hcu_launch.get("num_warps", num_warps)
     return {
         "num_warps": int(num_warps),
         "block_n": int(block_n),
@@ -1459,7 +1462,8 @@ def _triton_spmm_coo_rowrun_impl(
     # Derived by _resolve_spmm_coo_launch_config; falls back to matching BLOCK_N to
     # whole warps if a caller does not supply it.
     if num_warps is None:
-        num_warps = max(1, int(block_n) // 32)
+        hcu_launch = hcu_tile_launch(data.device, block_n)
+        num_warps = hcu_launch.get("num_warps", max(1, int(block_n) // 32))
     device = data.device
     dtype = data.dtype
     dense_layout = _normalize_dense_layout(dense_layout)
@@ -3674,3 +3678,14 @@ def comprehensive_spmm_coo_test(
         op=op,
         dense_layout=dense_layout,
     )
+
+
+from ._hcu import is_hcu_runtime
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmm_coo_route = _hcu_device_guard(prepare_spmm_coo_route)
+    flagsparse_spmm_coo_run = _hcu_device_guard(flagsparse_spmm_coo_run)
+    flagsparse_spmm_coo = _hcu_device_guard(flagsparse_spmm_coo)

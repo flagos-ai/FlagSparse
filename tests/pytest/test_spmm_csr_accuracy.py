@@ -45,6 +45,53 @@ pytestmark = pytest.mark.skipif(not accelerator_available(), reason=ACCELERATOR_
 _SYNTHETIC_VALUE_SCALE = 0.125
 
 
+@pytest.mark.spmm_csr
+@pytest.mark.parametrize("algorithm", ["alpha_alg1_tle_opt", "alpha_alg1_tle_opt2"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64] +
+                         ([] if QUICK_MODE else [torch.complex64, torch.complex128]))
+@pytest.mark.parametrize("op", ["non", "trans", "conj"])
+@pytest.mark.parametrize("op_b", ["trans"] if QUICK_MODE else ["non", "trans", "conj"])
+def test_spmm_csr_hcu_alpha_registered_ops(algorithm, dtype, op, op_b):
+    import importlib
+    from flagsparse.sparse_operations._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        pytest.skip("HCU Alpha route required")
+    alpha = importlib.import_module("flagsparse.sparse_operations.alpha_spmm_alg1")
+    reason = alpha._alpha_tle_unavailable_reason()
+    if reason:
+        pytest.skip(reason)
+    module = importlib.import_module("flagsparse.sparse_operations.spmm_csr")
+    device = accelerator_device()
+    data = torch.tensor([1., -0.5, 0.25], dtype=dtype, device=device)
+    if dtype.is_complex:
+        data += torch.tensor([0.5j, -0.25j, 0.125j], dtype=dtype, device=device)
+    index = torch.tensor([0, 2, 0], dtype=torch.int64, device=device)
+    pointer = torch.tensor([0, 0, 3, 3], dtype=torch.int32, device=device)
+    dense = torch.zeros((3, 4), dtype=dtype)
+    dense[1, 0] = (data[0] + data[2]).cpu()
+    dense[1, 2] = data[1].cpu()
+    matrix = dense if op == "non" else dense.T.conj() if op == "conj" else dense.T
+    inner, n = matrix.shape[1], 65
+    effective = ((torch.arange(inner * n).reshape(inner, n) % 17) - 8).to(dtype) / 16
+    if dtype.is_complex:
+        effective += effective.flip(0) * 0.25j
+    reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
+    expected = (matrix.to(reference_dtype) @ effective.to(reference_dtype)).to(dtype)
+    rhs = effective.to(device)
+    rhs = rhs if op_b == "non" else rhs.T.conj() if op_b == "conj" else rhs.T
+    plan = module.prepare_spmm_csr_route(data, index, pointer, (3, 4), op=op, alg=algorithm)
+    out_backing = torch.full((matrix.shape[0], 2 * n), float("nan"), dtype=dtype, device=device)
+    result, meta = module.flagsparse_spmm_csr_run(plan, rhs, op_b=op_b, out=out_backing[:, ::2],
+                                                 return_meta=True, timing=True)
+    rtol, atol = close_tolerances(dtype)
+    torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    assert meta["execution_path"] == ("native_complex" if dtype.is_complex else "hcu_explicit_lds")
+    assert meta["uses_tle_raw"] is False and meta["physical_wave_size"] == 64
+    assert torch.isnan(out_backing[:, 1::2]).all()
+    with pytest.raises(ValueError, match="op"):
+        module.flagsparse_spmm_csr_run(plan, rhs, op_b=op_b, op="trans" if op == "non" else "non")
+
+
 _NONRAW_MULTIPANEL_TYPES = [
     pytest.param(torch.float32, torch.float32, id="regular-f32"),
     pytest.param(torch.float64, torch.float64, id="regular-f64"),
@@ -1155,6 +1202,8 @@ def test_hip_spmm_auto_native_storage(dtype, output_wide, op_b, index_dtype, poi
     assert meta["auto_selection"] == "hip_native_storage"
     assert meta["conversion_mode"] == "native" and meta["compute_dtype"] == "float32"
     assert meta["input_conversion"] == "on_load"
+    if runtime.backend_caps(device).compiler_backend == "hcu":
+        assert meta["config_source"] == "hcu_wave64_heuristic"
     # Public default and explicit auto must agree, including the wide output.
     for alg in (None, "auto"):
         direct = module.flagsparse_spmm_csr(data, indices, indptr, supplied_rhs, (m, k), op_b=op_b, alg=alg, out_dtype=output_dtype)

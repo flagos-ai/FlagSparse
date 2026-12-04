@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass
 
 from ._common import *
+from ._hcu import is_hcu_runtime
+from ._spmx_column_config import hcu_tile_launch
 from ._timing_contract import separate_timing_diagnostics
 from . import _common as _common_mod
 from ._rocm_sparse_cache import TensorPlanCache
@@ -215,7 +217,7 @@ class PreparedCscSpmm:
         self.index_fallback_applied = bool(index_fallback_applied)
         self.index_fallback_reason = index_fallback_reason
         self.rocm_non_gather_plan = None
-        if (_is_rocm_runtime() and not _is_ascend_runtime()
+        if (_is_rocm_runtime() and not is_hcu_runtime() and not _is_ascend_runtime()
                 and data.dtype == torch.complex64 and self.op == "non"):
             from . import _spmv_csr_transpose
             cols, ptr, order, rows, _, _, _ = _spmv_csr_transpose.prepare(
@@ -1225,6 +1227,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
         if prepared.block_n_override
         else _select_block_n(n_dense_cols, dtype, prepared.data.device)
     )
+    launch = hcu_tile_launch(prepared.data.device, prepared.block_nnz * block_n)
     grid = (
         prepared.n_cols,
         triton.cdiv(n_dense_cols, block_n),
@@ -1265,6 +1268,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                 C_ri.stride(2),
                 BLOCK_N=block_n,
                 BLOCK_NNZ=SPMM_CSC_NNZPAR_BLOCK,
+                **hcu_tile_launch(prepared.data.device, SPMM_CSC_NNZPAR_BLOCK * block_n),
             )
             return C
         _spmm_csc_non_real_nnzpar_kernel[grid_nnz](
@@ -1281,6 +1285,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
             C.stride(1),
             BLOCK_N=block_n,
             BLOCK_NNZ=SPMM_CSC_NNZPAR_BLOCK,
+            **hcu_tile_launch(prepared.data.device, SPMM_CSC_NNZPAR_BLOCK * block_n),
         )
         return C
     # Short-column trans/conj: parallelise over nonzeros.  Gated per dtype because the
@@ -1319,6 +1324,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                 C_ri.stride(2),
                 BLOCK_N=block_n,
                 BLOCK_NNZ=bnz,
+                **hcu_tile_launch(prepared.data.device, bnz * block_n),
                 CONJ=op_code == SPMM_CSC_OP_CONJ_TRANS,
             )
             return C
@@ -1336,6 +1342,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
             C.stride(1),
             BLOCK_N=block_n,
             BLOCK_NNZ=bnz,
+            **hcu_tile_launch(prepared.data.device, bnz * block_n),
         )
         return C
     # Short-column trans/conj: several columns per program.  Real dtypes only -- the
@@ -1363,6 +1370,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
             C.stride(1),
             BLOCK_N=block_n,
             BLOCK_NNZ=prepared.block_nnz,
+            **launch,
             COLS_PER_BLOCK=cpb,
             ACC_DTYPE=tl.float64 if dtype == torch.float64 else tl.float32,
         )
@@ -1389,6 +1397,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                 C_ri.stride(2),
                 BLOCK_N=block_n,
                 BLOCK_NNZ=prepared.block_nnz,
+                **launch,
                 CONJ=conj,
                 ACC_DTYPE=tl.float64 if dtype == torch.complex128 else tl.float32,
             )
@@ -1407,6 +1416,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
             C.stride(1),
             BLOCK_N=block_n,
             BLOCK_NNZ=prepared.block_nnz,
+            **launch,
             ACC_DTYPE=tl.float64 if dtype == torch.float64 else tl.float32,
         )
         return C
@@ -1431,6 +1441,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                 C_ri.stride(2),
                 BLOCK_N=block_n,
                 BLOCK_NNZ=prepared.block_nnz,
+                **launch,
             )
             return C
         _spmm_csc_non_real_folded_kernel[grid](
@@ -1447,6 +1458,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
             C.stride(1),
             BLOCK_N=block_n,
             BLOCK_NNZ=prepared.block_nnz,
+            **launch,
         )
         return C
     for seg in range(prepared.max_segments):
@@ -1471,6 +1483,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                     C_ri.stride(2),
                     BLOCK_N=block_n,
                     BLOCK_NNZ=prepared.block_nnz,
+                    **launch,
                     SEG=seg,
                     CONJ=op_code == SPMM_CSC_OP_CONJ_TRANS,
                 )
@@ -1491,6 +1504,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                     C_ri.stride(2),
                     BLOCK_N=block_n,
                     BLOCK_NNZ=prepared.block_nnz,
+                    **launch,
                     SEG=seg,
                 )
         else:
@@ -1509,6 +1523,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                     C.stride(1),
                     BLOCK_N=block_n,
                     BLOCK_NNZ=prepared.block_nnz,
+                    **launch,
                     SEG=seg,
                 )
             else:
@@ -1526,6 +1541,7 @@ def _triton_spmm_csc_base_kernel(prepared, B, op_code=None):
                     C.stride(1),
                     BLOCK_N=block_n,
                     BLOCK_NNZ=prepared.block_nnz,
+                    **launch,
                     SEG=seg,
                 )
     return C
@@ -2028,3 +2044,11 @@ def flagsparse_spmm_csc(
     if return_meta:
         return out, C[1]
     return out
+
+
+# Keep CUDA/other backend callables unchanged; HCU events and kernels use the input device.
+if is_hcu_runtime():
+    from ._hcu import hcu_device_guard as _hcu_device_guard
+    prepare_spmm_csc_route = _hcu_device_guard(prepare_spmm_csc_route)
+    flagsparse_spmm_csc_run = _hcu_device_guard(flagsparse_spmm_csc_run)
+    flagsparse_spmm_csc = _hcu_device_guard(flagsparse_spmm_csc)

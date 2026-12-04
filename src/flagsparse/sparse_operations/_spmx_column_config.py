@@ -30,11 +30,55 @@ COO_ARCH_PROFILES = {}
 COO_BACKEND_PROFILES = {name: {} for name in _csr_policy.BACKENDS}
 
 
+def resolve_hcu_tile_launch(tile_elements, subgroup_width, max_threads_per_block,
+                            legal_num_warps=(1, 2, 4, 8), *, max_warps=4):
+    """Fit a logical tile to whole HCU waves, bounded by the reported launch limit.
+
+    This is a launch heuristic, not a measured architecture profile. Sparse
+    gather/scan tiles smaller than four wave64 groups otherwise launch idle
+    waves when Triton's default four-warps setting is left implicit.
+    """
+    if subgroup_width not in (32, 64) or max_threads_per_block < subgroup_width:
+        raise _csr_policy.BackendCapabilityUnavailable("HCU wave/thread capabilities unavailable")
+    legal = tuple(w for w in legal_num_warps
+                  if type(w) is int and w > 0 and not w & (w - 1)
+                  and w <= max_warps and w * subgroup_width <= max_threads_per_block)
+    if not legal:
+        raise _csr_policy.BackendCapabilityUnavailable("no legal HCU launch for sparse tile")
+    needed = max(1, (int(tile_elements) + subgroup_width - 1) // subgroup_width)
+    warps = min((w for w in legal if w >= needed), default=max(legal))
+    return dict(num_warps=warps, num_stages=1)
+
+
+def hcu_tile_launch(device, tile_elements, *, max_warps=4):
+    """Resolve only HCU launches; an empty mapping preserves other backends."""
+    from ._hcu import is_hcu_runtime
+    if not is_hcu_runtime():
+        return {}
+    from ._spmm_csr_runtime import backend_caps
+    caps = backend_caps(device)
+    if caps.backend != "rocm" or caps.target != "hip":
+        raise _csr_policy.BackendCapabilityUnavailable("HCU compiler requires a HIP runtime target")
+    return resolve_hcu_tile_launch(tile_elements, caps.subgroup_width,
+                                  caps.max_threads_per_block, caps.legal_num_warps,
+                                  max_warps=max_warps)
+
+
+def _hcu_config_warps(cfg, caps, tile_elements):
+    if getattr(caps, "compiler_backend", "unknown") == "hcu" and caps.backend == "rocm":
+        cfg.update(resolve_hcu_tile_launch(tile_elements, caps.subgroup_width,
+                                          caps.max_threads_per_block, caps.legal_num_warps))
+        return "hcu_wave_shape_heuristic"
+    return "conservative"
+
+
 def _resolve_coo_owner_config(alg, dtype, caps, overrides):
     """Raw owner-stream policy; no tensor imports or device initialization."""
     if dtype not in DTYPES:
         raise TypeError(f"{alg} does not support {dtype}")
-    if (caps.backend != "cuda" or caps.subgroup_width != 32 or
+    hcu = (caps.backend == "rocm" and caps.target == "hip" and caps.subgroup_width == 64
+           and getattr(caps, "compiler_backend", "unknown") == "hcu")
+    if ((not hcu and (caps.backend != "cuda" or caps.subgroup_width != 32)) or
             not caps.max_threads_per_block or not caps.legal_num_warps):
         raise _csr_policy.BackendCapabilityUnavailable(
             "COO owner-stream requires known CUDA warp/launch capabilities")
@@ -46,9 +90,9 @@ def _resolve_coo_owner_config(alg, dtype, caps, overrides):
         if getattr(caps, feature) is not True:
             raise _csr_policy.BackendCapabilityUnavailable(
                 f"COO owner-stream {feature} capability unavailable or unknown")
-    cfg = dict(nnz_per_warp=256, num_warps=4, num_stages=1, flush_mode="change")
+    cfg = dict(nnz_per_warp=256, num_warps=2 if hcu else 4, num_stages=1, flush_mode="change")
     legal = tuple(w for w in (2, 4, 8) if w in caps.legal_num_warps
-                  and w * 32 <= caps.max_threads_per_block)
+                  and w * caps.subgroup_width <= caps.max_threads_per_block)
     if not legal:
         raise _csr_policy.BackendCapabilityUnavailable("no legal CUDA owner-stream launch")
     if cfg["num_warps"] not in legal:
@@ -67,7 +111,7 @@ def _resolve_coo_owner_config(alg, dtype, caps, overrides):
         if candidate["flush_mode"] not in ("change", "chunk"):
             raise ValueError("flush_mode must be change or chunk")
 
-    source, rejected = "conservative", []
+    source, rejected = "hcu_wave64_owner" if hcu else "conservative", []
     for origin, profile in (
         ("backend", COO_BACKEND_PROFILES.get(caps.backend, {}).get(alg, {})),
         ("architecture", COO_ARCH_PROFILES.get((caps.backend, caps.arch), {}).get(alg, {})),
@@ -88,7 +132,7 @@ def _resolve_coo_owner_config(alg, dtype, caps, overrides):
     return cfg, dict(backend=caps.backend, target=caps.target, arch=caps.arch,
                      config_source=source, config=cfg, rejected_profiles=rejected,
                      validation="unverified", implementation_version=1,
-                     implementation_path="tle_raw_cuda_owner_stream", timing_contract_version=2)
+                     implementation_path="tle_raw_hcu_owner_stream" if hcu else "tle_raw_cuda_owner_stream", timing_contract_version=2)
 
 
 def _resolve_coo_owner_state_config(alg, dtype, caps, overrides):
@@ -111,6 +155,7 @@ def _resolve_coo_owner_state_config(alg, dtype, caps, overrides):
     cfg = dict(block_nnz=64, blocks_per_program=4,
                num_warps=max((w for w in legal if w <= 2), default=min(legal)),
                num_stages=1, flush_mode="change")
+    default_source = _hcu_config_warps(cfg, caps, cfg["block_nnz"])
 
     def validate(candidate):
         if set(candidate) != set(cfg):
@@ -127,7 +172,7 @@ def _resolve_coo_owner_state_config(alg, dtype, caps, overrides):
         if candidate["flush_mode"] not in ("change", "chunk"):
             raise ValueError("flush_mode must be change or chunk")
 
-    source, rejected = "conservative", []
+    source, rejected = default_source, []
     for origin, profile in (("backend", COO_BACKEND_PROFILES.get(caps.backend, {}).get(alg, {})),
                             ("architecture", COO_ARCH_PROFILES.get((caps.backend, caps.arch), {}).get(alg, {}))):
         candidate = dict(cfg, **profile)
@@ -220,6 +265,10 @@ def resolve_coo_config(alg, dtype, caps, config=None, n=1):
                    local_reduce="classify")
         if alg == "coo_runclass_panel_atomic":
             cfg.update(block_n=min(16, 1 << (max(1, n) - 1).bit_length()), conversion_mode="load")
+    logical_elements = (cfg["block_nnz"] * cfg.get("block_n", 1) if atomic else
+                        cfg["num_warps"] * caps.subgroup_width if alg == "coo_rowrun_subgroup" else
+                        cfg["tile_rows"] * cfg["tile_n"])
+    default_source = _hcu_config_warps(cfg, caps, logical_elements)
     reduce_modes = ("classify", "segment", "none") if alg in COO_RUNCLASS_ALGORITHMS else ("segment", "none")
     tile_choices = (128, 256, 512, 1024) if alg == "coo_runclass_atomic" else (32, 64, 128)
     unknown = set(overrides) - set(cfg)
@@ -238,8 +287,8 @@ def resolve_coo_config(alg, dtype, caps, config=None, n=1):
     arch_profile = COO_ARCH_PROFILES.get((caps.backend, caps.arch), {}).get(alg, {})
     rejected = []
     accepted_keys = set()
-    mixed_source = "conservative"
-    runclass_source = "conservative"
+    mixed_source = default_source
+    runclass_source = default_source
     for source, candidate in (("backend", profile), ("architecture", arch_profile)):
         if alg in COO_MIXED_ALGORITHMS:
             merged = dict(cfg, **candidate)
@@ -317,7 +366,7 @@ def resolve_coo_config(alg, dtype, caps, config=None, n=1):
     elif caps.stable_sort is not True or caps.reduction is not True:
         raise _csr_policy.BackendCapabilityUnavailable("COO stable sort/reduction capability unknown")
     return cfg, dict(backend=caps.backend, target=caps.target, arch=caps.arch,
-                     config_source="explicit" if overrides else (runclass_source if alg in COO_RUNCLASS_ALGORITHMS else mixed_source if alg in COO_MIXED_ALGORITHMS else "architecture" if arch_profile else "backend" if profile else "conservative"),
+                     config_source="explicit" if overrides else (runclass_source if alg in COO_RUNCLASS_ALGORITHMS else mixed_source if alg in COO_MIXED_ALGORITHMS else "architecture" if arch_profile else "backend" if profile else default_source),
                      validation="unverified", config=cfg, rejected_profiles=rejected, implementation_version=5 if alg in COO_RUNCLASS_ALGORITHMS else 2,
                      timing_contract_version=2)
 
@@ -409,6 +458,9 @@ def resolve_csc_config(algorithm, dtype, n, caps, overrides=None, *, op="non", k
         cfg = dict(num_warps=warps, num_stages=1, columns_per_program=4,
                    block_n=min(16, 1 << (max(1, n)-1).bit_length()),
                    panel_load_nnz=4, panel_accumulators=2, value_stage="storage")
+    logical_elements = (cfg.get("columns_per_program", 1) * cfg.get("block_nnz", 1)
+                        * cfg.get("lanes_per_column", 1) * cfg.get("block_n", 1))
+    default_source = _hcu_config_warps(cfg, caps, logical_elements)
     allowed = set(cfg)
     def validate(candidate):
         if set(candidate) != allowed:
@@ -455,7 +507,7 @@ def resolve_csc_config(algorithm, dtype, n, caps, overrides=None, *, op="non", k
                 raise ValueError("mixed CSC tile exceeds supported bounds")
         if candidate.get("panel_accumulators", 1) not in ((1, 2, 4) if algorithm == "csc_panel_staged_mixed" else (1, 2)):
             raise ValueError("panel_accumulators must be 1 or 2")
-    source, rejected = "conservative", []
+    source, rejected = default_source, []
     for key, table in ((caps.backend, CSC_BACKEND_PROFILES), ((caps.backend, algorithm), CSC_BACKEND_PROFILES),
                        ((caps.backend, caps.arch, algorithm), CSC_ARCH_PROFILES)):
         if key in table:

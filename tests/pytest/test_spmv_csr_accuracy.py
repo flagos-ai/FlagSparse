@@ -2714,7 +2714,7 @@ if not _MIXED_QUICK_MODE:
 def test_spmv_csr_abc_layout_memory(dtype, output_dtype, alg, config, layout_mode, record_property):
     """Isolate layout inference, final casts and strided stores on a small case."""
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
-    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    reason = spmv_mod._csr_config.abc_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
         pytest.skip(reason)
     a, i, p, x, shape = _native_case([0, 1, 3, 4, 5, 129, 0], dtype,
@@ -2756,7 +2756,7 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
 
-    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    reason = spmv_mod._csr_config.abc_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
         pytest.skip(reason)
     if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
@@ -2856,7 +2856,7 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
 def test_spmv_csr_abc_wide_output(alg, dtype, op, record_property):
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
-    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    reason = spmv_mod._csr_config.abc_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
         pytest.skip(reason)
     if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
@@ -2891,7 +2891,7 @@ def test_spmv_csr_abc_wide_output(alg, dtype, op, record_property):
 def test_spmv_csr_abc_index_fallback(alg, dtype, output_dtype, op, monkeypatch):
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
-    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    reason = spmv_mod._csr_config.abc_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
         pytest.skip(reason)
     if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
@@ -2933,7 +2933,7 @@ def test_spmv_csr_compiler_metadata_rebind(alg, dtype):
     from copy import copy
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
 
-    reason = spmv_mod._csr_config.abc_tle_reason(alg)
+    reason = spmv_mod._csr_config.abc_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
         pytest.skip(reason)
     if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
@@ -2971,10 +2971,12 @@ def test_spmv_csr_abc_b_shared_exchange(dtype):
     import triton.language as tl
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     from flagsparse.sparse_operations._spmv_csr_config import BackendCapabilityUnavailable
-    if spmv_mod._backend_name() != "cuda":
-        pytest.skip("reviewed TLE profile is NVIDIA only")
+    caps = spmv_mod._spmv_backend_caps(accelerator_device())
+    if caps.backend not in ("cuda", "rocm"):
+        pytest.skip("TLE shared exchange requires CUDA or HCU")
     try:
-        kernels.prepare_compiler_environment("csr_rowwindow_smem_reduce")
+        kernels.prepare_compiler_environment("csr_rowwindow_smem_reduce",
+                                             caps=caps if caps.backend == "rocm" else None)
     except BackendCapabilityUnavailable as exc:
         pytest.skip(str(exc))
     import triton.experimental.tle.language as tle
@@ -3016,7 +3018,7 @@ _PORTFOLIO_CSR_TYPES = [
 
 def _portfolio_csr_prepare(a, col, ptr, shape, alg, **kwargs):
     policy = spmv_mod._csr_config
-    reason = policy.portfolio_tle_reason(alg)
+    reason = policy.portfolio_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
         pytest.skip(reason)
     if spmv_mod._backend_name() not in policy.algorithm_spec(alg)["backends"]:
@@ -3179,8 +3181,11 @@ def test_spmv_csr_portfolio_diagnostic_counter_isolation(dtype, output_dtype, fl
     torch.testing.assert_close(plain, diagnostic, rtol=0, atol=0)
     assert len(collected) == 1 and collected[0][1] == "csr_stream"
     components = 2 if dtype.is_complex else 1
-    assert collected[0][0].cpu().tolist() == [32, 8, expected_flushes, expected_flushes,
-                                             expected_flushes * components, 224]
+    wave = plan.backend_caps.subgroup_width
+    chunks = 256 // wave
+    expected_flushes = 1 if flush_mode == "change" else chunks
+    assert collected[0][0].cpu().tolist() == [wave, chunks, expected_flushes, expected_flushes,
+                                             expected_flushes * components, 256 - wave]
     assert kernels._portfolio_counter_hook is None
     with pytest.raises(RuntimeError, match="diagnostic sentinel"):
         with kernels._portfolio_diagnostics(counter_hook=lambda *args: None):
