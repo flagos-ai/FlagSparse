@@ -27,8 +27,13 @@ Wrapper options:
 All arguments after -- are passed verbatim to the Python entry, without eval.
 The runner gets a job-specific --results-dir unless one was supplied explicitly.
 Use --entry tests/test_spmv_csr.py (etc.) to run a benchmark directly.
+LLVM environment is sourced inside the container when present:
+  FLAGSPARSE_LLVM_ENV (default: /data/home/scwb320/run/soft/llvm/env.sh)
+An override must name a file visible inside the container.
 An explicit CLANG environment variable is forwarded to the container for TLE Raw;
-its executable is checked inside the container. No compiler is installed or selected by this wrapper.
+it takes precedence over the LLVM environment and is checked inside the container.
+Without an explicit CLANG, compiler discovery uses the loaded environment.
+No compiler is installed by this wrapper.
 HELP
 }
 
@@ -45,6 +50,7 @@ fi
 image=${FLAGSPARSE_IMAGE:-$HOME/run/images/flagtree.sif}
 venv=${FLAGSPARSE_VENV:-/data/home/scwb320/run/gcx/vpy}
 libcuda=${FLAGSPARSE_LIBCUDA:-/usr/local/cuda/compat/lib.real}
+llvm_env=${FLAGSPARSE_LLVM_ENV:-/data/home/scwb320/run/soft/llvm/env.sh}
 entry=run_flagsparse_pytest.py
 while (($#)); do
     case "$1" in
@@ -121,10 +127,23 @@ printf 'Job=%s Host=%s Repo=%s\nImage=%s Venv=%s Entry=%s\n' \
 exec "$container" exec --nv --cleanenv \
     --bind /data:/data --bind "$repo:$repo" --bind "$venv:$venv" \
     "${gpu_env[@]}" "$image" /bin/bash -s -- \
-    "$repo" "$venv" "$libcuda" "$entry" "$job_dir" "${args[@]}" <<'CONTAINER'
+    "$repo" "$venv" "$libcuda" "$entry" "$job_dir" "$llvm_env" "${CLANG:-}" "${args[@]}" <<'CONTAINER'
 set -eo pipefail
-repo=$1 venv=$2 libcuda=$3 entry=$4 job_dir=$5
-shift 5
+repo=$1 venv=$2 libcuda=$3 entry=$4 job_dir=$5 llvm_env=$6 requested_clang=$7
+shift 7
+# Load after --cleanenv, before venv activation and nounset. This also loads
+# LLVM's shared-library paths without replacing the selected Python environment.
+llvm_env_status=not_found
+if [[ -f "$llvm_env" ]]; then
+    source "$llvm_env"
+    llvm_env_status=loaded
+else
+    printf 'NOTE: LLVM environment not found: %s; using existing compiler settings.\n' "$llvm_env" >&2
+fi
+# Preserve a host override even when env.sh supplies its own CLANG.
+if [[ -n "$requested_clang" ]]; then
+    export CLANG="$requested_clang"
+fi
 source "$venv/bin/activate"
 set -u
 cd "$repo"
@@ -169,6 +188,7 @@ fi
 {
     printf 'Python=%s\nTRITON_LIBCUDA_PATH=%s\nCUDA_VISIBLE_DEVICES=%s\n' \
         "$(command -v python)" "$TRITON_LIBCUDA_PATH" "${CUDA_VISIBLE_DEVICES-<unset>}"
+    printf 'LLVM_ENV=%s (%s)\n' "$llvm_env" "$llvm_env_status"
     if [[ -n ${CLANG:-} ]]; then printf 'CLANG=%s\n' "$CLANG"; fi
     python --version
     printf 'Command:'; printf ' %q' python "$entry" "$@"; printf '\n'

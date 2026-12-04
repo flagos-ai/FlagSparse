@@ -1285,6 +1285,15 @@ def test_cuda_wrapper_preserves_explicit_raw_compiler_inside_clean_environment()
     assert '[[ -f "$CLANG" && -x "$CLANG" ]]' in inside
     assert 'command -v "$CLANG"' in inside
     assert "printf 'CLANG=%s\\n'" in inside
-    # Absence of an override leaves compiler discovery to FlagTree.
-    assert 'export CLANG=' not in source
+    assert 'llvm_env=${FLAGSPARSE_LLVM_ENV:-/data/home/scwb320/run/soft/llvm/env.sh}' in outside
+    assert '"$llvm_env" "${CLANG:-}" "${args[@]}"' in outside
+    assert 'llvm_env=$6 requested_clang=$7' in inside and 'shift 7' in inside
+    # The clean container loads LLVM before activating the requested Python.
+    assert 'if [[ -f "$llvm_env" ]]; then\n    source "$llvm_env"' in inside
+    assert inside.index('source "$llvm_env"') < inside.index('source "$venv/bin/activate"') < inside.index('set -u')
+    assert 'llvm_env_status=not_found' in inside and 'llvm_env_status=loaded' in inside
+    assert "printf 'LLVM_ENV=%s (%s)\\n'" in inside
+    # Restore only the host's explicit choice; otherwise leave discovery to FlagTree.
+    assert 'if [[ -n "$requested_clang" ]]; then\n    export CLANG="$requested_clang"\nfi' in inside
+    assert inside.count('export CLANG=') == 1 and 'export CLANG=' not in outside
     assert 'CLANG_FLAGS=' not in source
