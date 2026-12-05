@@ -44,10 +44,26 @@ def output_has_internal_overlap(out):
 def backend_caps(device):
     from ._hcu import compiler_backend
     backend = common._backend_name()
+    compiler = compiler_backend()
     try:
         with common._ACCEL.device(device) if backend == "rocm" else nullcontext():
-            target = triton.runtime.driver.active.get_current_target()
+            driver = triton.runtime.driver.active
+            target = driver.get_current_target()
             props = common._ACCEL.get_device_properties(device)
+            shared_memory = getattr(props, "shared_memory_per_block", None)
+            if shared_memory is None:
+                shared_memory = getattr(props, "sharedMemPerBlock", 0)
+            shared_memory = int(shared_memory or 0)
+            if (backend == "rocm" and getattr(target, "backend", None) == "hip"
+                    and compiler == "hcu" and shared_memory <= 0):
+                # DTK PyTorch builds may omit LDS capacity. The HCU driver
+                # exposes hipDeviceProp_t.sharedMemPerBlock as max_shared_mem.
+                # Query the selected logical device while its context is active.
+                try:
+                    driver_props = driver.utils.get_device_properties(driver.get_current_device())
+                    shared_memory = int(driver_props.get("max_shared_mem", 0) or 0)
+                except (AttributeError, RuntimeError, NotImplementedError):
+                    shared_memory = 0
     except (AttributeError, RuntimeError, NotImplementedError) as exc:
         raise NotImplementedError(f"cannot discover {backend} target capabilities: {exc}") from exc
     target_name = str(getattr(target, "backend", "unknown"))
@@ -82,8 +98,8 @@ def backend_caps(device):
         fp64_atomic=capability("supports_fp64_atomic", default=(
             True if backend == "rocm" and target_name == "hip" else
             int(getattr(props, "major", 0)) >= 6 if backend == "cuda" and target_name == "cuda" else None)),
-        shared_memory_per_block=int(property_value("shared_memory_per_block", "sharedMemPerBlock", default=0) or 0),
-        compiler_backend=compiler_backend(),
+        shared_memory_per_block=shared_memory,
+        compiler_backend=compiler,
     )
 
 

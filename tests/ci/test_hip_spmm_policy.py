@@ -8,7 +8,7 @@ import inspect
 import sys
 import types
 from dataclasses import replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -145,6 +145,80 @@ def test_hcu_alpha_reduces_waves_for_lds_capacity_and_fails_unknown():
     for invalid in (replace(device, shared_memory_per_block=0), replace(device, compiler_backend="amd")):
         with pytest.raises(policy.BackendCapabilityUnavailable):
             policy.hcu_alpha_launch("float64", 4, 64, invalid)
+
+
+def _backend_caps_harness(monkeypatch, props, driver_props, *, backend="rocm", compiler="hcu"):
+    import importlib
+    hcu = importlib.import_module(f"{PACKAGE}._hcu")
+    monkeypatch.setattr(hcu, "compiler_backend", lambda: compiler)
+    active, queries = [0], []
+    @contextmanager
+    def device(index):
+        before, active[0] = active[0], index
+        try:
+            yield
+        finally:
+            active[0] = before
+    def query(index):
+        queries.append((index, active[0]))
+        if isinstance(driver_props, Exception):
+            raise driver_props
+        return driver_props
+    driver = types.SimpleNamespace(
+        get_current_device=lambda: active[0],
+        get_current_target=lambda: types.SimpleNamespace(
+            backend="hip" if backend == "rocm" else "cuda", arch=f"device{active[0]}",
+            warp_size=64 if backend == "rocm" else 32),
+        utils=types.SimpleNamespace(get_device_properties=query))
+    env = dict(__package__=PACKAGE, policy=policy, nullcontext=nullcontext,
+               common=types.SimpleNamespace(_backend_name=lambda: backend,
+                   _ACCEL=types.SimpleNamespace(device=device, get_device_properties=lambda index: props)),
+               triton=types.SimpleNamespace(runtime=types.SimpleNamespace(driver=types.SimpleNamespace(active=driver))))
+    tree = ast.parse((SOURCE / "_spmm_csr_runtime.py").read_text(encoding="utf-8"))
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "backend_caps")
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "_spmm_csr_runtime.py", "exec"), env)
+    return env["backend_caps"], queries, active
+
+
+@pytest.mark.parametrize("reported", [{}, {"shared_memory_per_block": None}, {"shared_memory_per_block": 0}])
+def test_hcu_backend_caps_reads_driver_lds_on_requested_device(monkeypatch, reported):
+    read_caps, queries, active = _backend_caps_harness(
+        monkeypatch, types.SimpleNamespace(warp_size=None, **reported),
+        {"max_shared_mem": 24576, "warpSize": 64, "max_threads_per_sm": 2048})
+    device = read_caps(1)
+    assert device.shared_memory_per_block == 24576 and device.subgroup_width == 64
+    # max_threads_per_sm is not a per-block limit.
+    assert device.max_threads_per_block == 1024
+    assert device.arch == "device1" and queries == [(1, 1)] and active == [0]
+    cfg = policy.hcu_alpha_launch("float32", 65, 3, device)
+    assert 0 < cfg["shared_bytes"] <= device.shared_memory_per_block
+
+
+@pytest.mark.parametrize("driver_props", [{}, {"max_shared_mem": 0}, RuntimeError("HIP query failed")])
+def test_hcu_backend_caps_unknown_lds_still_rejects_tle(monkeypatch, driver_props):
+    read_caps, queries, active = _backend_caps_harness(monkeypatch, types.SimpleNamespace(), driver_props)
+    device = read_caps(1)
+    assert device.shared_memory_per_block == 0 and queries == [(1, 1)] and active == [0]
+    with pytest.raises(policy.BackendCapabilityUnavailable, match="shared-memory capacity"):
+        policy.hcu_alpha_launch("float32", 65, 3, device)
+
+
+@pytest.mark.parametrize("backend,compiler", [("cuda", "cuda"), ("rocm", "amd")])
+def test_non_hcu_backend_caps_does_not_query_hcu_lds(monkeypatch, backend, compiler):
+    read_caps, queries, _ = _backend_caps_harness(
+        monkeypatch, types.SimpleNamespace(), AssertionError("unexpected HCU query"),
+        backend=backend, compiler=compiler)
+    assert read_caps(1).shared_memory_per_block == 0 and queries == []
+
+
+@pytest.mark.parametrize("property_name", ["shared_memory_per_block", "sharedMemPerBlock"])
+def test_hcu_backend_caps_preserves_reported_torch_limits(monkeypatch, property_name):
+    read_caps, queries, _ = _backend_caps_harness(
+        monkeypatch, types.SimpleNamespace(**{property_name: 16384, "max_threads_per_block": 256}),
+        AssertionError("driver fallback should be unnecessary"))
+    device = read_caps(1)
+    assert device.shared_memory_per_block == 16384 and device.max_threads_per_block == 256
+    assert device.legal_num_warps == (1, 2, 4) and queries == []
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
