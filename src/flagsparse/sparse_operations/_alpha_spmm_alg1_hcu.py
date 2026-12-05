@@ -28,11 +28,20 @@ def alpha_hcu_kernel(A, I, P, B, C, M, N,
     n = tle.gpu.set_layout(tl.arange(0, BN), LAYOUT[2])
     # Widen before tile/stride products: a valid strided output may address
     # more than INT32_MAX elements even when both dimensions fit int32.
-    rows = tl.program_id(0).to(tl.int64) * R + r.to(tl.int64)
+    first_row = tl.program_id(0).to(tl.int64) * R
+    rows = first_row + r.to(tl.int64)
     cols = tl.program_id(1).to(tl.int64) * BN + n.to(tl.int64)
     start = tl.load(P + rows, rows < M, 0).to(tl.int64)
     end = tl.load(P + rows + 1, rows < M, 0).to(tl.int64)
-    longest = tl.max(end - start, 0)
+    # Reducing the sliced row layout to a scalar creates an invalid rank-zero
+    # SliceEncoding in HCU 0.7. Keep this CTA-wide loop bound scalar so all
+    # lanes take the same iterations and barriers, including partial tiles.
+    longest = tl.full((), 0, tl.int64)
+    for row_offset in tl.static_range(R):
+        control_row = first_row + row_offset
+        control_start = tl.load(P + control_row, control_row < M, 0).to(tl.int64)
+        control_end = tl.load(P + control_row + 1, control_row < M, 0).to(tl.int64)
+        longest = tl.maximum(longest, control_end - control_start)
     # Literal allocation types are required by the reviewed HCU frontend.
     if ACC == tl.float64:
         values = tle.gpu.alloc((R, K), tl.float64, scope=tle.gpu.smem, nv_mma_shared_layout=False)

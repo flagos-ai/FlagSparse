@@ -356,16 +356,60 @@ def test_hcu_alpha_global_address_products_are_int64():
     tree = ast.parse((SOURCE / "_alpha_spmm_alg1_hcu.py").read_text(encoding="utf-8"))
     kernel = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "alpha_hcu_kernel")
     assignments = [node for node in kernel.body if isinstance(node, ast.Assign)
-                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("rows", "cols")]
-    env = dict(tl=types.SimpleNamespace(program_id=lambda axis: Index(500000 if axis == 0 else 20000000), int64=64),
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("first_row", "rows", "cols")]
+    env = dict(tl=types.SimpleNamespace(program_id=lambda axis: Index(1500000000 if axis == 0 else 20000000), int64=64),
                R=2, BN=128, r=Index(1), n=Index(7))
     exec(compile(ast.Module(body=assignments, type_ignores=[]), "hcu_global_address", "exec"), env)
     assert env["rows"].bits == env["cols"].bits == 64
+    assert env["first_row"].value == 3000000000
     assert env["cols"].value == 20000000 * 128 + 7
-    assert (env["rows"] * 4096).value == 1000001 * 4096
+    assert (env["rows"] * 4096).value == 3000000001 * 4096
     loop = next(node for node in kernel.body if isinstance(node, ast.While))
     assert ast.unparse(loop.test) == "base < longest"
     assert isinstance(loop.body[-1], ast.AugAssign) and ast.unparse(loop.body[-1]) == "base += K"
+
+
+@pytest.mark.parametrize("lengths,tile,rows", [
+    ([], 0, 2),
+    ([0, 0, 0], 0, 2),
+    ([5, 2, 193, 0, 65], 0, 2),
+    ([5, 2, 193, 0, 65], 1, 2),
+    ([5, 2, 193, 0, 65], 2, 2),
+    ([65], 0, 32),
+])
+@pytest.mark.parametrize("row_base,nnz_base", [(0, 0), (2**32, 2**40)])
+def test_hcu_alpha_scalar_loop_bound_masks_tail_and_preserves_int64(lengths, tile, rows, row_base, nnz_base):
+    """Execute the production control expressions without a GPU layout reduction."""
+    class Scalar(int):
+        def to(self, dtype):
+            assert dtype == "int64"
+            return self
+    class Pointer:
+        def __init__(self, offset=0):
+            self.offset = offset
+        def __add__(self, offset):
+            return Pointer(self.offset + offset)
+    pointers = {row_base: nnz_base}
+    for row, length in enumerate(lengths):
+        pointers[row_base + row + 1] = pointers[row_base + row] + length
+    def load(pointer, mask, other):
+        assert isinstance(mask, bool)
+        # A true tail mask would access an absent entry and fail this test.
+        return Scalar(pointers[pointer.offset] if mask else other)
+    def full(shape, value, dtype):
+        assert shape == () and dtype == "int64"
+        return Scalar(value)
+    tree = ast.parse((SOURCE / "_alpha_spmm_alg1_hcu.py").read_text(encoding="utf-8"))
+    kernel = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "alpha_hcu_kernel")
+    control = [node for node in kernel.body if isinstance(node, ast.For) or (
+        isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "longest")]
+    env = dict(tl=types.SimpleNamespace(full=full, load=load, maximum=max,
+                                      static_range=range, int64="int64"),
+               P=Pointer(), first_row=Scalar(row_base + tile * rows),
+               R=rows, M=row_base + len(lengths))
+    exec(compile(ast.Module(body=control, type_ignores=[]), "hcu_scalar_loop_bound", "exec"), env)
+    assert env["longest"] == max(lengths[tile * rows:(tile + 1) * rows], default=0)
 
 
 def test_alpha_prepare_rejects_int64_column_overflow_before_cast():

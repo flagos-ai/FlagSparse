@@ -4,6 +4,21 @@
 
 **求解器不依赖 FlagSparse 内部实现。** `pagerank.py` 只调用 `SparseProduct.apply(rhs, out=...)` 和原问题检查器。FlagSparse 的算法名、公共 prepare/run 调用、索引和设备处理都在 `backends/flagsparse_backend.py` 中。算法优化后重新做接入回归；不需要在 PageRank 公式中添加算法分支。
 
+## 统一采集测试结果（2026-12-05）
+
+需要把测试数据交回分析时，优先用收集器。它顺序调用本文已有命令，保存逐命令日志、参数、退出码、pytest XML 和原始结果，最后在结果目录内生成 `bundle.zip`；失败案例保留并继续收集。默认仅执行 CPU 小图验证。
+
+```bash
+python -m applications.pagerank.collect_experiments --stage cpu --output results/pagerank/collect_cpu_01
+python -m applications.pagerank.collect_experiments --stage gpu-smoke --output results/pagerank/collect_gpu_01
+python -m applications.pagerank.collect_experiments --stage pr --matrix tests/data/amazon0601.mtx --repeat 5 --max-iter 500 --output results/pagerank/collect_pr_01
+python -m applications.pagerank.collect_experiments --stage ppr --matrix tests/data/amazon0601.mtx --repeat 5 --max-iter 500 --batch-sizes 1,8,32 --output results/pagerank/collect_ppr_01
+```
+
+`--stage all` 串行执行各阶段；`--dry-run` 只保存计划、不执行；`--spmv-alg` / `--spmm-alg` 支持指定算法、`auto/default` 或 `all`。默认显式使用 `legacy_segbin` / `csr_row_panel`；全算法扫描不自动排除 RAW 路线。每次换新目录，实验期间不修改源码。`--weighted` 仅与 `--matrix` 配合，manifest 保留各图自己的权重约定。
+
+详细解释、各组命令与数据交回方式见工作区文档 `PageRank应用创新/PageRank_图语义与精度方案答疑及测试采集手册_20261205.md`。原稿的 `z=s*r` 缩放已实现；`eta <= theta*rho` 的自动精度调度和平台代价选择仍未实现，不应把固定轮次切换当作完整自适应算法。
+
 ## 1. 从哪个目录、用哪个环境执行
 
 所有命令在 **FlagSparse-main 仓库根目录** 执行。输出目录必须不存在或为空，重复实验请换目录，程序不会静默覆盖旧结果。
