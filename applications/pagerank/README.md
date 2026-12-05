@@ -1,6 +1,6 @@
 # PageRank / PPR 实验模块
 
-本模块提供图审计、独立 FP64 参考、PageRank/PPR 求解、FlagSparse CSR SpMV/SpMM 接入、六组精度、缩放与固定切换、结果记录及等质量汇总。
+本模块提供图审计、独立 FP64 参考、PageRank/PPR 求解、FlagSparse CSR SpMV/SpMM 接入、六组精度、缩放、固定切换、残差/单步误差自适应、切换成本选择、结果记录及等质量汇总。
 
 **求解器不依赖 FlagSparse 内部实现。** `pagerank.py` 只调用 `SparseProduct.apply(rhs, out=...)` 和原问题检查器。FlagSparse 的算法名、公共 prepare/run 调用、索引和设备处理都在 `backends/flagsparse_backend.py` 中。算法优化后重新做接入回归；不需要在 PageRank 公式中添加算法分支。
 
@@ -17,7 +17,28 @@ python -m applications.pagerank.collect_experiments --stage ppr --matrix tests/d
 
 `--stage all` 串行执行各阶段；`--dry-run` 只保存计划、不执行；`--spmv-alg` / `--spmm-alg` 支持指定算法、`auto/default` 或 `all`。默认显式使用 `legacy_segbin` / `csr_row_panel`；全算法扫描不自动排除 RAW 路线。每次换新目录，实验期间不修改源码。`--weighted` 仅与 `--matrix` 配合，manifest 保留各图自己的权重约定。
 
-详细解释、各组命令与数据交回方式见工作区文档 `PageRank应用创新/PageRank_图语义与精度方案答疑及测试采集手册_20261205.md`。原稿的 `z=s*r` 缩放已实现；`eta <= theta*rho` 的自动精度调度和平台代价选择仍未实现，不应把固定轮次切换当作完整自适应算法。
+收集器现在默认包含固定精度、缩放、固定切换，以及有/无缩放的 `adaptive_error` / `adaptive_cost` 对照。`--skip-adaptive` 仅用于排查旧基线；`--policy adaptive_error` 或 `adaptive_cost` 可筛选自适应组，固定对照仍保留。详细说明见工作区 `PageRank应用创新/PageRank_自适应混合精度实现与集群交付_20261205.md`；此前答疑手册的“尚未实现”描述是本次扩展前的状态。
+
+## 自适应精度与源码部署
+
+`adaptive_error` 在每个检查点对同一状态探测各候选的完整一步，要求每列 `eta_p <= theta*rho`，按显式候选顺序选第一个可行精度。`adaptive_cost` 在相同可行集合中最小化 `step_ms + switch_ms / horizon`，包含状态转换/缓冲分配的切换成本。FP64 必须存在作为初始状态和明确回退；没有可行候选时回退也不能跳过原问题最终验收。
+
+探测不推进正式迭代；原问题参考、候选试算、计时同步、选择和实际切换全部计入 `solve_wall_ms`。`adaptive_profile_ms` 是其中的子计时，不能重复相加。所有候选提前绑定，准备/JIT 费用在 setup 中报告。实际内核累加类型仍不能从精度名称推断。
+
+```bash
+python -m applications.pagerank run --synthetic tiny4 --backend torch --policy adaptive_error --adaptive-candidates fp32,fp64 --epsilon 1e-10 --repeat 2 --output results/pagerank/adaptive_cpu_error_01
+python -m applications.pagerank run --matrix tests/data/amazon0601.mtx --operator spmv --alg legacy_segbin --checker-alg legacy_segbin --policy adaptive_cost --adaptive-candidates fp16_fp32,bf16_fp32,fp32,fp64 --adaptive-theta 0.05 --adaptive-probe-repeats 2 --scale 1024 --repeat 5 --max-iter 500 --output results/pagerank/adaptive_gpu_cost_01
+```
+
+新增输出 `adaptive_decisions.jsonl/.csv` 保存逐列 eta/rho、候选可行性、T/C、选择理由和实际切换。`precision` 为初始精度，实际过程看 `policy_kind`、`precision_steps`、`final_precision`。中途发生 Python/内核异常时，已完成的检查点与决策仍会保存。日志落盘在成功求解计时之外。
+
+若报 `No module named applications.pagerank.collect_experiments`，先检查当前仓库是否存在该文件；源码缺失不能靠安装 GPU 依赖或修改 PYTHONPATH 修复。需同步整个应用目录及 `tools` 入口。同步完成后，下面入口从脚本位置寻找仓库，支持任意启动目录：
+
+```bash
+python /path/to/FlagSparse/tools/run_pagerank_experiments.py --stage cpu --output /path/to/new-results
+```
+
+正式执行仍须使用正确的目标 Python 环境。多设备下，应用 `--device` 与默认设备的 GPU pytest 范围应分别核对。
 
 ## 1. 从哪个目录、用哪个环境执行
 

@@ -1,4 +1,8 @@
-"""Precision schedules contain no device, operator, or backend knowledge."""
+"""Immutable adaptive settings and fixed schedules, without backend knowledge."""
+
+import math
+from dataclasses import dataclass
+from numbers import Real
 
 from .models import PRECISIONS
 
@@ -79,3 +83,55 @@ class FixedSwitchPolicy:
                 break
             precision = candidate
         return precision
+
+
+@dataclass(frozen=True, init=False)
+class AdaptivePolicy:
+    """Configure checkpoint probes; all per-solve decisions live in solve().
+
+    ``adaptive_error`` chooses the first feasible candidate in the supplied
+    order. ``adaptive_cost`` minimizes step_ms + switch_ms / horizon, retaining
+    a feasible current mode on ties. Neither policy predicts future residuals.
+    FP64 is required both for the unrounded initial state and explicit fallback.
+    """
+
+    kind: str
+    candidates: tuple[str, ...]
+    theta: float
+    probe_repeats: int
+    horizon: int | None
+
+    def __init__(self, kind="adaptive_error", candidates=None, theta=0.05,
+                 probe_repeats=2, horizon=None):
+        if kind not in ("adaptive_error", "adaptive_cost"):
+            raise ValueError("adaptive kind must be adaptive_error or adaptive_cost")
+        if candidates is None:
+            candidates = ["fp16_fp32", "bf16_fp32", "fp32", "fp64"]
+        if not isinstance(candidates, (list, tuple)) or not candidates:
+            raise ValueError("candidates must be a nonempty ordered list or tuple")
+        candidates = tuple(_precision(name) for name in candidates)
+        if len(set(candidates)) != len(candidates) or "fp64" not in candidates:
+            raise ValueError("candidates must be unique and include fp64")
+        if (isinstance(theta, bool) or not isinstance(theta, Real)
+                or not math.isfinite(theta) or not 0 < theta < 1):
+            raise ValueError("theta must be finite and satisfy 0 < theta < 1")
+        _iteration(probe_repeats, positive=True)
+        if horizon is not None:
+            _iteration(horizon, positive=True)
+        for name, value in (("kind", kind), ("candidates", candidates), ("theta", float(theta)),
+                            ("probe_repeats", probe_repeats), ("horizon", horizon)):
+            object.__setattr__(self, name, value)
+
+    @property
+    def initial_precision(self):
+        return "fp64"
+
+    @property
+    def required_precisions(self):
+        return self.candidates
+
+    def precision_after(self, iterations):
+        _iteration(iterations)
+        if iterations != 0:
+            raise ValueError("adaptive precision requires checkpoint probes, not an iteration-only schedule")
+        return self.initial_precision

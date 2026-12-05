@@ -5,9 +5,13 @@ restored as state.double() / scale; that conversion is part of the solve call.
 """
 
 import math
+import time
+from copy import deepcopy
 from numbers import Real
 
+from . import adaptive
 from .models import SolveConfig, SolveResult
+from .precision_policy import AdaptivePolicy
 
 
 def _validate_config(config):
@@ -59,7 +63,7 @@ def _validate_mode(mode, name, initial, torch):
         raise ValueError("mode work buffers must not alias each other or readonly inputs")
 
 
-def solve(*, initial_state, dangling, modes, checker, policy, config):
+def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink=None):
     """Solve PR (N,) or PPR (N,B), checking the original problem periodically.
 
     ``initial_state`` is the unscaled probability input. Each Mode owns a
@@ -67,10 +71,17 @@ def solve(*, initial_state, dangling, modes, checker, policy, config):
     state dtype. A precision switch converts the current iterate, never r0.
     Checker errors and product execution errors propagate to the runner;
     finite-but-unconverged and nonfinite numerical outcomes return statuses.
+    An optional event_sink(kind, record) receives checkpoints/decisions as they
+    complete, inside solve time, so a later execution failure cannot erase them.
     """
     import torch
 
     _validate_config(config)
+    is_adaptive = isinstance(policy, AdaptivePolicy)
+    if is_adaptive and not config.initial_check:
+        raise ValueError("adaptive policies require initial_check for the iteration-zero decision")
+    if event_sink is not None and not callable(event_sink):
+        raise TypeError("event_sink must be callable or None")
     if not torch.is_tensor(initial_state) or initial_state.ndim not in (1, 2):
         raise ValueError("initial_state must be a vector or a two-dimensional tensor")
     if not initial_state.is_floating_point() or any(size <= 0 for size in initial_state.shape):
@@ -91,8 +102,11 @@ def solve(*, initial_state, dangling, modes, checker, policy, config):
         _validate_mode(mode, name, initial_state, torch)
     if not callable(getattr(checker, "evaluate", None)):
         raise TypeError("checker must implement evaluate")
+    if is_adaptive and not callable(getattr(checker, "reference_step", None)):
+        raise TypeError("adaptive checker must implement reference_step")
 
-    trace, switches = [], []
+    trace, switches, decisions = [], [], []
+    adaptive_profile_ms = 0.0
     columns = 1 if initial_state.ndim == 1 else initial_state.shape[1]
     threshold = (1.0 - config.alpha) * config.epsilon_l1
 
@@ -106,6 +120,7 @@ def solve(*, initial_state, dangling, modes, checker, policy, config):
             return SolveResult(
                 status=status, scores=state.double() / config.scale,
                 iterations=iterations, trace=trace, switches=switches, reason=reason,
+                decisions=decisions, adaptive_profile_ms=adaptive_profile_ms,
             )
 
         def observe(iterations):
@@ -131,9 +146,39 @@ def solve(*, initial_state, dangling, modes, checker, policy, config):
                 rho_l1_by_column=list(residuals), max_rho_l1=max_rho,
                 finite=finite, state_dtype=str(state.dtype).removeprefix("torch."),
             ))
+            if event_sink is not None:
+                event_sink("checkpoint", deepcopy(trace[-1]))
             if not finite:
                 return "NONFINITE"
             return "PASS" if max_rho <= threshold else None
+
+        def adapt(iterations):
+            nonlocal state, next_state, mode, current_precision, adaptive_profile_ms
+            # This is an inclusive solve sub-timer, never an extra end-to-end cost.
+            start = time.perf_counter()
+            adaptive.synchronize(state.device)
+            decision = adaptive.probe_checkpoint(
+                state=state, current_precision=current_precision, modes=modes,
+                checker=checker, policy=policy, dangling=dangling, config=config,
+                iterations=iterations, rho_l1_by_column=trace[-1]["rho_l1_by_column"],
+            )
+            selected = decision["selected_precision"]
+            switch_ms = 0.0
+            if selected != current_precision:
+                selected_mode = modes[selected]
+                (state, next_state), switch_ms = adaptive.measure_ms(
+                    lambda: adaptive.switch_buffers(state, selected_mode), state.device)
+                switches.append(dict(after_iterations=iterations, **{
+                    "from": current_precision, "to": selected, "switch_ms": switch_ms,
+                }))
+                current_precision, mode = selected, selected_mode
+            adaptive.synchronize(state.device)
+            decision["switch_ms"] = switch_ms
+            decision["profile_ms"] = (time.perf_counter() - start) * 1000.0
+            adaptive_profile_ms += decision["profile_ms"]
+            decisions.append(decision)
+            if event_sink is not None:
+                event_sink("decision", deepcopy(decision))
 
         # Invalid numeric input is rejected even when convergence-at-zero is off.
         if not bool(torch.isfinite(state).all().item()):
@@ -143,22 +188,22 @@ def solve(*, initial_state, dangling, modes, checker, policy, config):
             status = observe(0)
             if status:
                 return finish(status, 0, "nonfinite residual" if status == "NONFINITE" else "")
+        if is_adaptive:
+            adapt(0)
 
         for iterations in range(1, config.max_iter + 1):
-            mode.rhs.copy_(state)
-            y = mode.product.apply(mode.rhs, out=mode.out)
-            if y is not mode.out:
-                raise RuntimeError("SparseProduct.apply must return the supplied out tensor")
-            reduction_dtype = torch.float64 if mode.spec.reduction_policy == "fp64_scalar" else state.dtype
-            mass = state[dangling].sum(dim=0, dtype=reduction_dtype)
-            # F32-HR reduces and forms the scalar coefficient in FP64, then
-            # explicitly casts that coefficient before the FP32 vector update.
-            bias = (config.alpha * mass + config.scale * (1.0 - config.alpha)).to(state.dtype)
-            next_state.copy_(y)
-            next_state.mul_(config.alpha)
-            next_state.add_(mode.personalization * bias)
+            adaptive.iteration_step(state, next_state, mode, dangling,
+                                    alpha=config.alpha, scale=config.scale)
             state, next_state = next_state, state
 
+            if is_adaptive:
+                if iterations % config.check_every == 0 or iterations == config.max_iter:
+                    status = observe(iterations)
+                    if status:
+                        return finish(status, iterations, "state or original residual is nonfinite" if status == "NONFINITE" else "")
+                    if iterations < config.max_iter:
+                        adapt(iterations)
+                continue
             next_precision = policy.precision_after(iterations)
             if next_precision not in modes:
                 raise ValueError(f"policy selected an unbound mode: {next_precision}")

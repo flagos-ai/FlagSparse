@@ -84,7 +84,8 @@ def aggregate(rows):
                     and len(times) == expected and bool(first.get("comparison_key")))
         summaries.append({k: first.get(k) for k in (
             "comparison_key", "graph_id", "query_hash", "backend", "device", "operator",
-            "algorithm", "precision", "policy_kind", "scale", "batch_size", "evidence")}
+            "algorithm", "precision", "policy_kind", "policy", "scale", "batch_size", "evidence",
+            "adaptive_available_candidates", "adaptive_unavailable_candidates")}
             | {"run_id": run_id, "case_id": case_id, "passed": len(good),
                "attempted": len(members), "expected": expected, "eligible": complete,
                "status_counts": {s: sum(r["status"] == s for r in members) for s in sorted({r["status"] for r in members})},
@@ -92,20 +93,26 @@ def aggregate(rows):
                "min_solve_ms": min(times) if times else None,
                "max_solve_ms": max(times) if times else None,
                "median_iterations": statistics.median([r["iterations"] for r in good]) if good else None,
+               "median_adaptive_profile_ms": statistics.median([r.get("adaptive_profile_ms", 0.0) for r in good]) if good else None,
+               "median_adaptive_decisions": statistics.median([r.get("adaptive_decision_count", 0) for r in good]) if good else None,
                "max_l1_error": max((r.get("l1_error_max", 0) for r in good), default=None),
                "speedup": None, "comparison_reason": "no eligible baseline"})
     return summaries
 
 
-def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, baseline_alg=None):
+def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, baseline_alg=None,
+                   baseline_policy="fixed"):
+    if baseline_policy not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost"}:
+        raise ValueError("unknown baseline policy")
     for row in summaries:
         row["speedup"] = None
         row.pop("baseline_case", None)
+        row.pop("baseline_policy", None)
         if not row["eligible"]:
             row["comparison_reason"] = "not all registered repetitions passed"
             continue
         matches = [b for b in summaries if b["eligible"] and b["comparison_key"] == row["comparison_key"]
-                   and b["precision"] == baseline_precision and b["policy_kind"] == "fixed"
+                   and b["precision"] == baseline_precision and b["policy_kind"] == baseline_policy
                    and b["operator"] == (baseline_mode or row["operator"])
                    and (b["algorithm"] == baseline_alg if baseline_alg else
                         (b["algorithm"] == row["algorithm"] if not baseline_mode else True))]
@@ -118,6 +125,7 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
         baseline = matches[0]
         row["speedup"] = baseline["median_solve_ms"] / row["median_solve_ms"]
         row["baseline_case"] = baseline["case_id"]
+        row["baseline_policy"] = baseline_policy
         row["comparison_reason"] = "same problem/quality/checker/environment; all repetitions passed"
         if row["backend"] != "flagsparse":
             row["comparison_reason"] += "; CPU diagnostic only"
@@ -125,12 +133,12 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
 
 
 def summarize(input_dir, output_dir, *, baseline_precision="fp32", baseline_mode=None,
-              baseline_alg=None, plots=False):
+              baseline_alg=None, baseline_policy="fixed", plots=False):
     paths = sorted(Path(input_dir).rglob("application.jsonl"))
     if not paths:
         raise ValueError("no application.jsonl found")
     rows = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    summaries = pair_summaries(aggregate(rows), baseline_precision, baseline_mode, baseline_alg)
+    summaries = pair_summaries(aggregate(rows), baseline_precision, baseline_mode, baseline_alg, baseline_policy)
     if not summaries:
         raise ValueError("no solve records (operator smoke is not application performance)")
     out = create_output(output_dir)
@@ -138,12 +146,13 @@ def summarize(input_dir, output_dir, *, baseline_precision="fp32", baseline_mode
     write_json(out / "summary.json", {"source_files": [str(p.resolve()) for p in paths], "cases": summaries})
     text = ["# PageRank results", "", "Times are complete solve wall times. CPU runs are diagnostics only.",
             "Failed or incomplete repetitions never receive a speedup.", "",
-            "| Graph | Operator | Algorithm | Precision | B | Passed/attempted | Median ms | Speedup |",
-            "|---|---|---|---|---:|---:|---:|---:|"]
+            "Adaptive rows use FP64 as the initial precision; policy and decision traces describe the actual precision schedule.", "",
+            "| Graph | Operator | Algorithm | Policy | Initial/fixed precision | Scale | B | Passed/attempted | Median ms | Speedup |",
+            "|---|---|---|---|---|---:|---:|---:|---:|---:|"]
     for r in summaries:
         ms = f'{r["median_solve_ms"]:.6g}' if r["median_solve_ms"] is not None else "N/A"
         sp = f'{r["speedup"]:.4g}' if r["speedup"] is not None else "N/A"
-        text.append(f'| {r["graph_id"]} | {r["operator"]} | {r["algorithm"]} | {r["precision"]} | {r["batch_size"]} | {r["passed"]}/{r["attempted"]} | {ms} | {sp} |')
+        text.append(f'| {r["graph_id"]} | {r["operator"]} | {r["algorithm"]} | {r["policy_kind"]} | {r["precision"]} | {r["scale"]} | {r["batch_size"]} | {r["passed"]}/{r["attempted"]} | {ms} | {sp} |')
     (out / "summary.md").write_text("\n".join(text) + "\n", encoding="utf-8")
     if plots:
         _plot(paths, summaries, out)
@@ -158,7 +167,7 @@ def _plot(paths, summaries, out):
     if valid:
         fig, ax = plt.subplots(figsize=(max(7, min(18, len(valid) * 0.6)), 5))
         ax.bar(range(len(valid)), [r["median_solve_ms"] for r in valid])
-        ax.set_xticks(range(len(valid)), [f'{r["graph_id"]}\n{r["operator"]}/{r["precision"]}\nB={r["batch_size"]}' for r in valid], rotation=60, ha="right")
+        ax.set_xticks(range(len(valid)), [f'{r["graph_id"]}\n{r["operator"]}/{r["policy_kind"]}/{r["precision"]}\nB={r["batch_size"]}, s={r["scale"]}' for r in valid], rotation=60, ha="right")
         ax.set_ylabel("Complete solve time (ms), median")
         fig.tight_layout()
         fig.savefig(out / "solve_times.png", dpi=180)

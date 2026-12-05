@@ -21,3 +21,13 @@ class ResidualChecker(Protocol):
     def evaluate(self, state: Any, *, scale: float) -> ResidualObservation:
         """Return original-problem residuals ready for a host decision."""
         ...
+
+
+class AdaptiveResidualChecker(ResidualChecker, Protocol):
+    def reference_step(self, state: Any, *, scale: float) -> Any:
+        """Return a new same-device FP64 tensor F64(state / scale).
+
+        The result is in probability units and must not alias state or reusable
+        checker/product buffers. Fixed policies need only ResidualChecker.
+        """
+        ...

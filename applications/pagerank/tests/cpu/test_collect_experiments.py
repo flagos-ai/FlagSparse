@@ -66,11 +66,12 @@ def test_weighted_matrix_orientation_and_repeat_sources_are_preserved(tmp_path):
 def test_pr_variants_and_single_baseline_per_algorithm(tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--matrix", str(tmp_path / "a.mtx")))
     cfgs = runner_configs(plan)
-    assert len(cfgs) == 4
+    assert len(cfgs) == 8
     assert cfgs[0]["precisions"] == list(collector.PRECISIONS)
     assert cfgs[1]["precisions"] == list(collector.LOW_PRECISIONS)
     assert cfgs[1]["scale"] == {"kind": "fixed", "value": 1024.0}
     assert cfgs[2]["policy"]["kind"] == cfgs[3]["policy"]["kind"] == "fixed_switch"
+    assert [c["policy"]["kind"] for c in cfgs[4:]] == ["adaptive_error", "adaptive_cost"] * 2
     assert all(c["execution"]["algorithm"] == "legacy_segbin" for c in cfgs)
     assert all(c["online_check"]["algorithm"] == "legacy_segbin" for c in cfgs)
 
@@ -79,15 +80,15 @@ def test_ppr_paired_queries_checker_and_explicit_baselines(tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", "--matrix", str(tmp_path / "a.mtx"),
                                           "--batch-sizes", "1,8,7,33", "--seed", "7", "--scale", "n"))
     cfgs = runner_configs(plan)
-    assert len(cfgs) == 8
-    for left, right in zip(cfgs[:4], cfgs[4:]):
+    assert len(cfgs) == 16
+    for left, right in zip(cfgs[:8], cfgs[8:]):
         for key in ("graph", "personalization", "initialization", "run_order_seed", "batch_sizes", "online_check", "policy", "scale"):
             assert left[key] == right[key]
         assert left["execution"]["product_mode"] == "spmm"
         assert right["execution"]["product_mode"] == "columnwise_spmv"
         assert left["online_check"]["algorithm"] == "csr_row_panel"
     summaries = [runner_parser().parse_args(c["argv"][3:]) for c in runner_commands(plan, "summarize")]
-    assert {(s.baseline_mode, s.baseline_alg, s.baseline_precision) for s in summaries} == {
+    assert {(s.baseline_mode, s.baseline_alg, s.baseline_precision) for s in summaries if s.baseline_policy == "fixed"} == {
         (mode, alg, precision) for mode, alg in (("spmm", "csr_row_panel"), ("columnwise_spmv", "legacy_segbin"))
         for precision in ("fp32", "fp64")}
 
@@ -108,6 +109,9 @@ def test_algorithm_override_is_never_silently_replaced(selector, normalized, bas
     ["--stage", "pr", "--switches", "10:unknown"],
     ["--weighted"], ["--orientation", "col_to_row"], ["--scale", "nan"],
     ["--batch-sizes", "1,1"], ["--spmv-alg", "all,auto"], ["--repeat", "0"],
+    ["--adaptive-candidates", "fp16_fp32,fp32"], ["--adaptive-candidates", "fp64,fp64"],
+    ["--adaptive-candidates", "fp64,made_up"], ["--adaptive-theta", "nan"], ["--adaptive-theta", "0"],
+    ["--adaptive-probe-repeats", "0"], ["--adaptive-horizon", "0"],
 ])
 def test_invalid_protocol_is_rejected_before_execution(flags, tmp_path):
     with pytest.raises(ValueError):
@@ -238,3 +242,58 @@ def test_environment_inventory_does_not_import_torch_or_read_secrets(monkeypatch
     assert "must-not-be-copied" not in json.dumps(inventory)
     assert inventory["gpu_runtime_probed"] is False
     assert {"torch", "triton", "flagtree"} <= set(inventory["packages"])
+
+
+def test_adaptive_overrides_are_forwarded_without_changing_fixed_protocol(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--matrix", str(tmp_path / "a.mtx"),
+                                          "--adaptive-candidates", "fp32, fp64", "--adaptive-theta", "0.1",
+                                          "--adaptive-probe-repeats", "3", "--adaptive-horizon", "60"))
+    runs = runner_commands(plan, "run")
+    assert len(runs) == 8
+    for command in runs[:4]:
+        assert "--adaptive-candidates" not in command["argv"]
+    for command in runs[4:]:
+        argv = command["argv"]
+        for flag, expected in (("--adaptive-candidates", "fp32,fp64"), ("--adaptive-theta", "0.1"),
+                               ("--adaptive-probe-repeats", "3"), ("--adaptive-horizon", "60")):
+            assert argv[argv.index(flag) + 1] == expected
+
+
+def test_cpu_adaptive_uses_only_cpu_supported_precisions(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path))
+    runs = runner_commands(plan, "run")
+    adaptive = [c for c in runs if "--policy" in c["argv"]]
+    assert len(runs) == 9 and len(adaptive) == 6
+    assert all(c["argv"][c["argv"].index("--adaptive-candidates") + 1] == "fp32,fp64" for c in adaptive)
+    assert all("--scale" not in c["argv"] for c in runs)
+
+
+def test_adaptive_comparison_scope_is_operator_and_scale_specific(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", "--matrix", str(tmp_path / "a.mtx")))
+    summaries = [c for c in runner_commands(plan, "summarize") if "adaptive_error" in c["argv"]]
+    assert len(summaries) == 4
+    for command in summaries:
+        argv = command["argv"]
+        source = Path(argv[argv.index("--input") + 1])
+        assert source.name in {"adaptive_scaled", "adaptive_unscaled"}
+        assert source.parent.name == argv[argv.index("--baseline-mode") + 1]
+        assert argv[argv.index("--baseline-precision") + 1] == "fp64"
+        members = [c for c in runner_commands(plan, "run") if Path(c["output"]).parent == source]
+        assert {c["argv"][c["argv"].index("--policy") + 1] for c in members} == set(collector.ADAPTIVE_POLICIES)
+
+
+@pytest.mark.parametrize("stage,expected", [("cpu", 3), ("pr", 4), ("ppr", 8)])
+def test_skip_adaptive_keeps_existing_baseline_groups(stage, expected, tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", stage, "--skip-adaptive", "--matrix", str(tmp_path / "a.mtx")))
+    assert len(runner_commands(plan, "run")) == expected
+    assert not plan["adaptive_policies"]
+    assert all("--policy" not in c["argv"] for c in runner_commands(plan, "run"))
+    assert all("adaptive_error" not in c["argv"] for c in runner_commands(plan, "summarize"))
+
+
+@pytest.mark.parametrize("policy", collector.ADAPTIVE_POLICIES)
+def test_optional_policy_filter_does_not_create_missing_adaptive_baseline(policy, tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--policy", policy, "--matrix", str(tmp_path / "a.mtx")))
+    assert len(runner_commands(plan, "run")) == 6
+    assert plan["adaptive_policies"] == [policy]
+    assert all("adaptive_error" not in c["argv"] for c in runner_commands(plan, "summarize"))

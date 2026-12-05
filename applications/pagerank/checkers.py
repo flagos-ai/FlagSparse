@@ -38,6 +38,25 @@ class CPUResidualChecker:
             state = state.detach().double().cpu().numpy()
         return check_original_residual(state, self._graph, self._queries, self._alpha, scale)
 
+    def reference_step(self, state, *, scale=1.0):
+        """Map the original FP64 problem, including D2H/H2D inside this call."""
+        import numpy as np
+        import torch
+
+        _validate_number(scale, "scale")
+        if (not torch.is_tensor(state) or not state.is_floating_point()
+                or tuple(state.shape) != tuple(np.asarray(self._queries.V64).shape)):
+            raise ValueError("state must be a real floating tensor matching the original queries")
+        with torch.no_grad():
+            probabilities = state.detach().double().cpu().numpy() / scale
+            mass = probabilities[self._graph.dangling].sum(axis=0, dtype=np.float64)
+            mapped = self._alpha * (self._graph.P64 @ probabilities)
+            mapped += np.asarray(self._queries.V64, dtype=np.float64) * (
+                self._alpha * mass + 1.0 - self._alpha)
+            # torch.tensor copies even for a CPU input: the result is independent
+            # of the initial state, NumPy storage and all checker work buffers.
+            return torch.tensor(mapped, dtype=torch.float64, device=state.device)
+
 
 class TorchResidualChecker:
     """Evaluate original P64 on the state's device using an independent product.
@@ -74,22 +93,35 @@ class TorchResidualChecker:
         self._rhs = torch.empty_like(self._v)
         self._out = torch.empty_like(self._v)
 
-    def evaluate(self, state, *, scale=1.0):
+    def _map(self, state, scale):
         import torch
 
         _validate_number(scale, "scale")
         if (not torch.is_tensor(state) or not state.is_floating_point()
                 or state.shape != self._v.shape or state.device != self._v.device):
             raise ValueError("state must match the bound shape/device and be real floating point")
+        self._rhs.copy_(state)
+        self._rhs.div_(scale)
+        result = self._product.apply(self._rhs, out=self._out)
+        if result is not self._out:
+            raise RuntimeError("FP64 check product must return the supplied out")
+        mass = self._rhs[self._dangling].sum(dim=0)
+        self._out.mul_(self._alpha)
+        self._out.add_(self._v * (self._alpha * mass + 1.0 - self._alpha))
+        return self._out
+
+    def reference_step(self, state, *, scale=1.0):
+        """Return independent F64(state / scale), never an internal output alias."""
+        import torch
+
         with torch.no_grad():
-            self._rhs.copy_(state)
-            self._rhs.div_(scale)
-            result = self._product.apply(self._rhs, out=self._out)
-            if result is not self._out:
-                raise RuntimeError("FP64 check product must return the supplied out")
-            mass = self._rhs[self._dangling].sum(dim=0)
-            self._out.mul_(self._alpha)
-            self._out.add_(self._v * (self._alpha * mass + 1.0 - self._alpha))
+            return self._map(state, scale).clone()
+
+    def evaluate(self, state, *, scale=1.0):
+        import torch
+
+        with torch.no_grad():
+            self._map(state, scale)
             residuals = (self._out - self._rhs).abs().sum(dim=0)
             finite_columns = torch.isfinite(self._rhs).all(dim=0) & torch.isfinite(residuals)
             residuals = torch.where(finite_columns, residuals, torch.full_like(residuals, math.inf))

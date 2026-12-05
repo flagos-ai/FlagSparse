@@ -29,6 +29,7 @@ PRECISIONS = ("fp64", "fp32", "fp16_fp16", "fp16_fp32", "bf16_bf16", "bf16_fp32"
 LOW_PRECISIONS = PRECISIONS[2:]
 DEFAULT_SPMV = "legacy_segbin"
 DEFAULT_SPMM = "csr_row_panel"
+ADAPTIVE_POLICIES = ("adaptive_error", "adaptive_cost")
 
 
 def parser():
@@ -51,6 +52,13 @@ def parser():
     p.add_argument("--scale", default="1024", help="scaled variants: finite positive value or n")
     p.add_argument("--start-precision", choices=LOW_PRECISIONS, default="fp16_fp32")
     p.add_argument("--switches", default="10:fp32,40:fp64", help="completed iterations; every boundary must be a multiple of K")
+    adaptive = p.add_mutually_exclusive_group()
+    adaptive.add_argument("--policy", choices=ADAPTIVE_POLICIES, help="restrict adaptive groups to one policy; default includes both")
+    adaptive.add_argument("--skip-adaptive", action="store_true", help="diagnose the existing fixed/switch groups only")
+    p.add_argument("--adaptive-candidates", default="fp16_fp32,bf16_fp32,fp32,fp64", help="unique precision names including fp64; CPU groups always use fp32,fp64")
+    p.add_argument("--adaptive-theta", type=float, default=0.05)
+    p.add_argument("--adaptive-probe-repeats", type=int, default=2)
+    p.add_argument("--adaptive-horizon", type=int)
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--alpha", type=float, default=0.85)
@@ -87,6 +95,16 @@ def _validate(args):
     args.batch_sizes = ",".join(map(str, batches))
     args.spmv_alg = _algorithms(args.spmv_alg)
     args.spmm_alg = _algorithms(args.spmm_alg)
+    candidates = [s.strip() for s in args.adaptive_candidates.split(",")]
+    if not candidates or len(candidates) != len(set(candidates)) or set(candidates) - set(PRECISIONS) or "fp64" not in candidates:
+        raise ValueError("--adaptive-candidates must contain unique known precision names including fp64")
+    args.adaptive_candidates = ",".join(candidates)
+    if not math.isfinite(args.adaptive_theta) or args.adaptive_theta <= 0:
+        raise ValueError("--adaptive-theta must be finite and positive")
+    if args.adaptive_probe_repeats < 1:
+        raise ValueError("--adaptive-probe-repeats must be positive")
+    if args.adaptive_horizon is not None and args.adaptive_horizon < 1:
+        raise ValueError("--adaptive-horizon must be positive")
     if args.scale != "n":
         scale = float(args.scale)
         if not math.isfinite(scale) or scale <= 0:
@@ -159,13 +177,22 @@ def build_plan(args):
             [python, "-m", "pytest", "-c", "applications/pagerank/pytest.ini",
              f"applications/pagerank/tests/{folder}", "-q", f"--junitxml={junit}"], junit=junit)
 
-    def summary(stage, source, root, mode, algorithm, label):
-        for precision in ("fp32", "fp64"):
+    def summary(stage, source, root, mode, algorithm, label, *, policy="fixed", precisions=("fp32", "fp64")):
+        for precision in precisions:
             dest = out / "summaries" / stage / source / f"{label}_{precision}"
             flags = ["--input", str(root), "--baseline-mode", mode,
-                     "--baseline-alg", algorithm, "--baseline-precision", precision]
+                     "--baseline-alg", algorithm, "--baseline-precision", precision, "--baseline-policy", policy]
             run_cli(stage, f"summary_{stage}_{source}_{label}_{precision}", "summarize",
                     flags + (["--plots"] if args.plots else []), dest)
+
+    policies = () if args.skip_adaptive else (args.policy,) if args.policy else ADAPTIVE_POLICIES
+
+    def adaptive_options(policy, *, cpu=False):
+        options = ["--policy", policy, "--adaptive-candidates", "fp32,fp64" if cpu else args.adaptive_candidates,
+                   "--adaptive-theta", str(args.adaptive_theta), "--adaptive-probe-repeats", str(args.adaptive_probe_repeats)]
+        if args.adaptive_horizon is not None:
+            options += ["--adaptive-horizon", str(args.adaptive_horizon)]
+        return options
 
     common = ["--max-iter", str(args.max_iter), "--check-every", str(args.check_every),
               "--repeat", str(args.repeat), "--warmup", str(args.warmup), "--seed", str(args.seed),
@@ -184,9 +211,15 @@ def build_plan(args):
             run_cli("cpu", f"cpu_{name}", name, ["--synthetic", "tiny4"], root / name)
         for task, mode in (("pr", "spmv"), ("ppr", "spmm"), ("ppr", "columnwise_spmv")):
             flags = ["--synthetic", "tiny4", "--backend", "torch", "--device", "cpu", "--alg", "auto",
-                     "--task", task, "--operator", mode, "--precisions", "fp64,fp32", "--online-check", "cpu",
+                     "--task", task, "--operator", mode, "--online-check", "cpu",
                      "--batch-sizes", "1,8", "--personalization", args.personalization if task == "ppr" else "uniform", *common]
-            run_cli("cpu", f"cpu_{mode}", "run", flags, root / task / mode)
+            run_cli("cpu", f"cpu_{mode}", "run", flags + ["--precisions", "fp64,fp32"], root / task / mode / "fixed")
+            adaptive_root = root / task / mode / "adaptive_unscaled"
+            for policy in policies:
+                run_cli("cpu", f"cpu_{mode}_{policy}", "run", flags + adaptive_options(policy, cpu=True), adaptive_root / policy)
+            if len(policies) == 2:
+                summary("cpu", task, adaptive_root, mode, "auto", f"{mode}_adaptive_cost_vs_error",
+                        policy="adaptive_error", precisions=("fp64",))
         summary("cpu", "pr", root / "pr", "spmv", "auto", "spmv")
         for mode in ("spmm", "columnwise_spmv"):
             summary("cpu", "ppr", root / "ppr", mode, "auto", mode)
@@ -227,16 +260,29 @@ def build_plan(args):
                 ]
                 for variant, options in variants:
                     run_cli(stage, f"{stage}_{source['id']}_{mode}_{variant}", "run", flags + options, root / mode / variant)
+                for scaling, scale_flags in (("unscaled", []), ("scaled", ["--scale", args.scale])):
+                    adaptive_root = root / mode / f"adaptive_{scaling}"
+                    for policy in policies:
+                        run_cli(stage, f"{stage}_{source['id']}_{mode}_{scaling}_{policy}", "run",
+                                flags + adaptive_options(policy) + scale_flags, adaptive_root / policy)
+                    if len(policies) == 2:
+                        summary(stage, source["id"], adaptive_root, mode,
+                                baselines["spmm" if mode == "spmm" else "spmv"], f"{mode}_{scaling}_adaptive_cost_vs_error",
+                                policy="adaptive_error", precisions=("fp64",))
             if stage == "pr":
                 summary(stage, source["id"], root, "spmv", baselines["spmv"], "spmv")
             else:
                 summary(stage, source["id"], root, "spmm", baselines["spmm"], "spmm")
                 summary(stage, source["id"], root, "columnwise_spmv", baselines["spmv"], "columnwise_spmv")
     return dict(schema_version=1, stage=args.stage, dry_run=args.dry_run, output=str(out),
-                sources=sources, baselines=baselines, commands=commands,
+                sources=sources, baselines=baselines, adaptive_policies=list(policies), commands=commands,
                 notes=["CPU stage always uses tiny4 and never evaluates the large graph manifest.",
                        "GPU smoke is product correctness/contract evidence, not steady-state performance.",
                        "Fixed-switch boundaries are aligned with K; all variants share query seed and checker.",
+                       "Adaptive policy probing/profile cost stays inside solve time. All runner files, including decisions, are retained.",
+                       "Adaptive runs report initial precision fp64; policy/decisions/precision_steps describe actual mixed-precision execution.",
+                       "CPU adaptive candidates are fp32,fp64 only, with no GPU capability or performance claim.",
+                       "Adaptive cost/error comparisons use the same operator and scale subtree to avoid ambiguous baselines.",
                        "A list uses its first algorithm as explicit summary baseline; all uses the default named baseline.",
                        f"PPR personalization={args.personalization}; SpMM and columnwise SpMV share queries and stop the entire batch together.",
                        f"CLI algorithms/smoke/run use {args.device}; environment probe and GPU pytest use the runtime default device. Match visible devices when selecting a nondefault device.",

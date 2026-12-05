@@ -71,3 +71,5 @@ class SolveResult:
     trace: list[dict] = field(default_factory=list)
     switches: list[dict] = field(default_factory=list)
     reason: str = ""
+    decisions: list[dict] = field(default_factory=list)
+    adaptive_profile_ms: float = 0.0

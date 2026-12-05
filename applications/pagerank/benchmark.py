@@ -59,6 +59,11 @@ def parser():
         p.add_argument("--scale", help="positive multiplier or n (explicitly experimental)")
         p.add_argument("--start-precision", choices=list(PRECISIONS))
         p.add_argument("--switches", help="e.g. 10:fp32,40:fp64; completed iterations before switch")
+        p.add_argument("--policy", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost"])
+        p.add_argument("--adaptive-candidates", help="ordered precision names; must include fp64")
+        p.add_argument("--adaptive-theta", type=float, help="per-column one-step error / original residual budget")
+        p.add_argument("--adaptive-probe-repeats", type=int, help="same-state full-step samples per candidate")
+        p.add_argument("--adaptive-horizon", type=int, help="switch-cost amortization horizon; default check_every")
         p.add_argument("--online-check", choices=["cpu", "device"])
         p.add_argument("--checker-alg", help="one fixed FP64 algorithm; independent of --alg")
         p.add_argument("--reference-epsilon", type=float)
@@ -75,6 +80,7 @@ def parser():
     p.add_argument("--baseline-precision", default="fp32", choices=list(PRECISIONS))
     p.add_argument("--baseline-mode", choices=["spmv", "spmm", "columnwise_spmv"])
     p.add_argument("--baseline-alg")
+    p.add_argument("--baseline-policy", default="fixed", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost"])
     p.add_argument("--plots", action="store_true", help="export PNG/SVG using matplotlib")
     return root
 
@@ -123,7 +129,11 @@ def configuration(args):
             overrides["online_check"]["algorithm"] = args.checker_alg
     if args.reference_epsilon is not None:
         overrides["reference"] = {"epsilon_l1": args.reference_epsilon}
+    if args.policy is not None:
+        overrides["policy"] = {"kind": args.policy}
     if args.switches is not None or args.start_precision is not None:
+        if args.policy is not None and args.policy != "fixed_switch":
+            raise ValueError("--start-precision/--switches require fixed_switch, not an adaptive/fixed policy")
         if not args.start_precision or not args.switches:
             raise ValueError("provide both --start-precision and --switches")
         switches = []
@@ -131,6 +141,14 @@ def configuration(args):
             count, precision = item.split(":", 1)
             switches.append({"after_iterations": int(count), "precision": precision})
         overrides["policy"] = {"kind": "fixed_switch", "start_precision": args.start_precision, "switches": switches}
+    adaptive_options = {
+        "candidates": args.adaptive_candidates.split(",") if args.adaptive_candidates is not None else None,
+        "theta": args.adaptive_theta, "probe_repeats": args.adaptive_probe_repeats,
+        "horizon": args.adaptive_horizon,
+    }
+    for key, value in adaptive_options.items():
+        if value is not None:
+            overrides.setdefault("policy", {})[key] = value
     if args.input and args.matrix:
         raise ValueError("choose positional matrix or --matrix, not both")
     matrix = args.matrix or args.input
@@ -150,7 +168,13 @@ def configuration(args):
         overrides["graph"] = None
     if args.graph_ids:
         overrides["graph_ids"] = args.graph_ids.split(",")
-    return load_config(args.config, overrides)
+    cfg = load_config(args.config, overrides)
+    if cfg["policy"]["kind"].startswith("adaptive_"):
+        if args.command != "run":
+            raise ValueError("adaptive policies apply to full run, not audit/reference/smoke")
+        if args.precisions is not None:
+            raise ValueError("adaptive runs use --adaptive-candidates, not a fixed --precisions sweep")
+    return cfg
 
 
 def code_snapshot():
@@ -222,8 +246,10 @@ def _reference(graph, queries, cfg):
 
 
 def _policy(cfg, precision):
-    from .precision_policy import FixedPolicy, FixedSwitchPolicy
+    from .precision_policy import AdaptivePolicy, FixedPolicy, FixedSwitchPolicy
     p = cfg["policy"]
+    if p["kind"].startswith("adaptive_"):
+        return AdaptivePolicy(**p)
     return FixedPolicy(precision) if p["kind"] == "fixed" else FixedSwitchPolicy(p["start_precision"], p["switches"])
 
 
@@ -270,24 +296,43 @@ def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_recor
     import torch
     from .pagerank import solve
     from .reference import check_original_residual, compare_solution
+    from .backends import UnsupportedError
+    from .precision_policy import AdaptivePolicy
     backend = _backend(cfg)
     policy = _policy(cfg, precision)
+    adaptive = isinstance(policy, AdaptivePolicy)
     sc = solve_config(cfg, graph.n)
     setup_start = time.perf_counter()
     backend.environment()  # Explicit runtime validation, never inside solver.
-    modes, products = {}, {}
+    modes, products, unavailable = {}, {}, {}
+
+    def unavailable_candidate(name, exc, stage):
+        if not adaptive or name == "fp64":
+            raise exc
+        unavailable[name] = {"status": "UNSUPPORTED", "stage": stage, "reason": str(exc)}
+        append_jsonl(out_dir / "adaptive_capabilities.jsonl", {
+            "case_id": base_record["case_id"], "precision": name, **unavailable[name]})
+
     for name in policy.required_precisions:
-        modes[name], products[name] = _bind_mode(backend, graph, queries, PRECISIONS[name],
-                                                cfg["execution"]["product_mode"], algorithm)
+        try:
+            modes[name], products[name] = _bind_mode(backend, graph, queries, PRECISIONS[name],
+                                                    cfg["execution"]["product_mode"], algorithm)
+        except UnsupportedError as exc:
+            unavailable_candidate(name, exc, "binding")
     initial = torch.tensor(np.array(queries.initial64, copy=True), dtype=torch.float64, device=backend.device)
     dangling = torch.tensor(np.array(graph.dangling, copy=True), dtype=torch.bool, device=backend.device)
     checker, check_product = _checker(backend, graph, queries, cfg)
     reports = {}
     # All planned modes are exercised before timing; use current graph and batch width.
-    for name, mode in modes.items():
+    for name, mode in list(modes.items()):
         mode.rhs.copy_(initial * sc.scale)
-        for _ in range(max(1, cfg["warmup_steps"])):
-            mode.product.apply(mode.rhs, out=mode.out)
+        try:
+            for _ in range(max(1, cfg["warmup_steps"])):
+                mode.product.apply(mode.rhs, out=mode.out)
+        except UnsupportedError as exc:
+            unavailable_candidate(name, exc, "preflight")
+            del modes[name], products[name]
+            continue
         base = products[name]
         base.report["capability_status"] = "preflight_executed"
         if hasattr(backend, "diagnostics") and cfg["execution"]["product_mode"] != "columnwise_spmv":
@@ -296,6 +341,10 @@ def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_recor
             except Exception as exc:
                 base.report["diagnostics_error"] = f"{type(exc).__name__}: {exc}"
         reports[name] = copy.deepcopy(base.report)
+    if adaptive:
+        # Only explicitly unsupported optional candidates may be removed. A
+        # compiler/launch failure remains an ERROR, and FP64 is mandatory.
+        policy = AdaptivePolicy(**{**cfg["policy"], "candidates": list(modes)})
     checker.evaluate(initial, scale=1.0)
     if check_product is not None:
         check_product.report["capability_status"] = "preflight_executed"
@@ -312,10 +361,18 @@ def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_recor
                "epsilon_l1": sc.epsilon_l1, "max_iter": sc.max_iter, "check_every": sc.check_every,
                "initial_check": sc.initial_check, "checker": checker_identity,
                "environment": environment, "code": base_record["code_identity"], "repeat": cfg["repeat"]}
+    # Non-periodic fixed switches add online observations. Distinguish that
+    # protocol rather than silently pairing with a periodic adaptive run.
+    problem["extra_check_iterations"] = sorted({s["after_iterations"] for s in cfg["policy"].get("switches", [])
+                                                if s["after_iterations"] < sc.max_iter and s["after_iterations"] % sc.check_every})
     comparison_key = identity(problem)
     backend_record = {"case_id": base_record["case_id"], "environment": environment,
                       "products": reports, "checker": None if check_product is None else check_product.report,
-                      "setup_wall_ms": setup_ms}
+                      "setup_wall_ms": setup_ms,
+                      "adaptive_requested_candidates": cfg["policy"].get("candidates", []),
+                      "adaptive_available_candidates": list(modes) if adaptive else [],
+                      "adaptive_unavailable_candidates": unavailable,
+                      "adaptive_preparation": "all available candidates prebound in setup; no lazy preparation during switching" if adaptive else None}
     append_jsonl(out_dir / "backend.jsonl", backend_record)
     rows = []
     for repeat in range(cfg["repeat"]):
@@ -323,10 +380,20 @@ def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_recor
             torch.cuda.reset_peak_memory_stats(backend.device)
         backend.synchronize()
         start = time.perf_counter()
-        result = solve(initial_state=initial, dangling=dangling, modes=modes,
-                       checker=checker, policy=policy, config=sc)
-        backend.synchronize()
-        wall_ms = (time.perf_counter() - start) * 1000
+        events = []
+        try:
+            result = solve(initial_state=initial, dangling=dangling, modes=modes,
+                           checker=checker, policy=policy, config=sc,
+                           event_sink=lambda kind, point: events.append((kind, point)))
+            backend.synchronize()
+            wall_ms = (time.perf_counter() - start) * 1000
+        finally:
+            # Preserve completed observations if a later probe/kernel raises,
+            # while keeping disk I/O outside successful solve_wall_ms.
+            for kind, point in events:
+                stem = "checkpoints" if kind == "checkpoint" else "adaptive_decisions"
+                append_jsonl(out_dir / f"{stem}.jsonl", {
+                    "case_id": base_record["case_id"], "repeat": repeat, **point})
         verify_start = time.perf_counter()
         scores = result.scores.detach().cpu().numpy()
         residual = check_original_residual(scores, graph, queries, sc.alpha)
@@ -350,11 +417,22 @@ def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_recor
                    resolved_algorithms={name: report.get("alg_resolved", "unknown") for name, report in reports.items()},
                    declared_compute_dtypes={name: report.get("declared_compute_dtype", "unknown") for name, report in reports.items()},
                    **quality)
+        if adaptive:
+            row.update(adaptive_profile_ms=result.adaptive_profile_ms,
+                       adaptive_decision_count=len(result.decisions),
+                       adaptive_available_candidates=list(modes),
+                       adaptive_unavailable_candidates=unavailable)
+        # Count formal steps only; candidate probes are never iterations.
+        used, last, active = {}, 0, precision
+        for change in result.switches:
+            boundary = change["after_iterations"]
+            used[active] = used.get(active, 0) + boundary - last
+            last, active = boundary, change["to"]
+        used[active] = used.get(active, 0) + result.iterations - last
+        row.update(final_precision=active, precision_steps={p: n for p, n in used.items() if n})
         if torch.device(backend.device).type == "cuda":
             row["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(backend.device)
             row["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(backend.device)
-        for point in result.trace:
-            append_jsonl(out_dir / "checkpoints.jsonl", {"case_id": row["case_id"], "repeat": repeat, **point})
         for col, query_id in enumerate(queries.query_ids):
             append_jsonl(out_dir / "ppr_columns.jsonl", {"case_id": row["case_id"], "repeat": repeat,
                          "query_id": query_id, "rho_l1": residual.rho_l1_by_column[col],
@@ -447,7 +525,7 @@ def run_experiments(cfg, args):
     write_json(out / "run.json", {"run_id": run_id, "configuration": cfg, "snapshot": snapshot,
                                   "profile_snapshot": profile_snapshot,
                                   "kind": "operator_smoke" if smoke else "solve",
-                                  "timing": "setup includes binding/JIT; solve includes casts, updates, checks, switches and synchronization; offline verification separate; setup_plus_first_solve_ms is not an isolated cold-start measurement"})
+                                  "timing": "setup includes all candidate binding/JIT; solve includes casts, updates, checks, all adaptive reference/candidate probes, decisions, switches and synchronization; offline verification separate; setup_plus_first_solve_ms is not an isolated cold-start measurement"})
     selector = algorithm_tokens(cfg["execution"]["algorithm"])
     rows, audits, queries_log = [], [], []
     # Do not hide unavailable runtimes as a list of successful skips.
@@ -482,7 +560,8 @@ def run_experiments(cfg, args):
                 write_json(directory / f"{ref_key}.json", {"reference_wall_ms": reference_ms,
                            "trace": reference.trace, "status": reference.status, "graph_hash": graph.graph_hash,
                            "input_hash": queries.input_hash, "configuration": cfg["reference"], "alpha": cfg["alpha"]})
-            precisions = cfg["precisions"] if cfg["policy"]["kind"] == "fixed" or smoke else [cfg["policy"]["start_precision"]]
+            precisions = (cfg["precisions"] if cfg["policy"]["kind"] == "fixed" or smoke else
+                          ["fp64"] if cfg["policy"]["kind"].startswith("adaptive_") else [cfg["policy"]["start_precision"]])
             cases = [(p, a) for p in precisions for a in algorithms]
             random.Random(cfg["run_order_seed"]).shuffle(cases)
             for precision, algorithm in cases:
@@ -518,10 +597,10 @@ def run_experiments(cfg, args):
                     current = completed + [failed]
                 rows.extend(current)
                 write_csv(out / "application.csv", rows)
-                print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {precision}: ' + ",".join(r["status"] for r in current), flush=True)
+                print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {cfg["policy"]["kind"]}/{precision}: ' + ",".join(r["status"] for r in current), flush=True)
                 if args.fail_fast and any(r["status"] != "PASS" for r in current):
                     return 2
-    for stem in ("ppr_columns",):
+    for stem in ("ppr_columns", "adaptive_decisions", "adaptive_capabilities"):
         path = out / f"{stem}.jsonl"
         if path.exists():
             write_csv(out / f"{stem}.csv", [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()])
@@ -574,7 +653,8 @@ def main(argv=None):
     try:
         if args.command == "summarize":
             rows = summarize(args.input, args.output, baseline_precision=args.baseline_precision,
-                             baseline_mode=args.baseline_mode, baseline_alg=args.baseline_alg, plots=args.plots)
+                             baseline_mode=args.baseline_mode, baseline_alg=args.baseline_alg,
+                             baseline_policy=args.baseline_policy, plots=args.plots)
             print(f"summarized {len(rows)} cases in {args.output}")
             return 0
         if args.command == "algorithms":

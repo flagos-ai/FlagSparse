@@ -47,6 +47,11 @@ def load_config(path=None, overrides=None):
         if unknown:
             raise ValueError(f"unknown configuration fields: {sorted(unknown)}")
     cfg = merged(merged(DEFAULTS, raw), overrides or {})
+    # Selecting another policy replaces its schema, not just its name. Keep
+    # partial tuning overrides when the policy kind itself was not changed.
+    requested_policy = (overrides or {}).get("policy", {})
+    if "kind" in requested_policy and requested_policy["kind"] != raw.get("policy", DEFAULTS["policy"]).get("kind"):
+        cfg["policy"] = copy.deepcopy(requested_policy)
     validate_config(cfg)
     return cfg
 
@@ -77,7 +82,7 @@ def validate_config(cfg):
         "personalization": {"kind", "seed_nodes"}, "initialization": {"kind"},
         "reference": {"kind", "epsilon_l1", "max_iter"},
         "online_check": {"kind", "placement", "algorithm"},
-        "policy": {"kind", "start_precision", "switches"},
+        "policy": {"kind", "start_precision", "switches", "candidates", "theta", "probe_repeats", "horizon"},
     }
     for key, allowed in nested.items():
         if not isinstance(cfg[key], dict) or set(cfg[key]) - allowed:
@@ -134,13 +139,26 @@ def validate_config(cfg):
         raise ValueError("the checker must use one fixed algorithm")
     cfg["online_check"]["algorithm"] = check_tokens[0]
     policy = cfg["policy"]
-    if policy["kind"] not in {"fixed", "fixed_switch"}:
-        raise ValueError("policy must be fixed or fixed_switch")
+    if policy["kind"] not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost"}:
+        raise ValueError("unknown precision policy")
     if policy["kind"] == "fixed_switch":
+        if set(policy) - {"kind", "start_precision", "switches"}:
+            raise ValueError("fixed_switch cannot contain adaptive parameters")
         from .precision_policy import FixedSwitchPolicy
         FixedSwitchPolicy(policy.get("start_precision"), policy.get("switches", []))
+    elif policy["kind"].startswith("adaptive_"):
+        if set(policy) - {"kind", "candidates", "theta", "probe_repeats", "horizon"}:
+            raise ValueError("adaptive policies cannot contain a fixed switch schedule")
+        if not cfg["initial_check"]:
+            raise ValueError("adaptive policies require the initial original-problem residual check")
+        from .precision_policy import AdaptivePolicy
+        policy.setdefault("candidates", ["fp16_fp32", "bf16_fp32", "fp32", "fp64"])
+        policy.setdefault("theta", 0.05)
+        policy.setdefault("probe_repeats", 2)
+        policy.setdefault("horizon", None)
+        AdaptivePolicy(**policy)
     elif set(policy) - {"kind"}:
-        raise ValueError("fixed policy cannot contain switch parameters")
+        raise ValueError("fixed policy cannot contain schedule or adaptive parameters")
     for obj, allowed, label in [
         (cfg["personalization"], {"auto", "uniform", "seed", "random"}, "personalization"),
         (cfg["initialization"], {"personalization", "uniform", "random"}, "initialization"),
