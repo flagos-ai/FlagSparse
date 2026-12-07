@@ -31,3 +31,17 @@ class AdaptiveResidualChecker(ResidualChecker, Protocol):
         checker/product buffers. Fixed policies need only ResidualChecker.
         """
         ...
+
+
+class CombinedAdaptiveResidualChecker(AdaptiveResidualChecker, Protocol):
+    """Optional acceleration; custom checkers may keep the two-call contract."""
+
+    def evaluate_with_reference(self, state: Any, *, scale: float) -> tuple[ResidualObservation, Any]:
+        """Return residuals and an independent FP64 F(state / scale) together.
+
+        The reference belongs to this exact state/checkpoint only. It must not
+        alias solver inputs, mode buffers, or the checker's reusable work arrays.
+        Reusing it for candidate probes avoids a second reference product; it
+        does not permit reusing errors from a previous state.
+        """
+        ...

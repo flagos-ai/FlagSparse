@@ -534,6 +534,7 @@ def test_registered_run_context_covers_primary_and_diagnostics(timing, return_ti
     assert result[0] is marker and result[-1]["gpu_ms"] == 7.0
     assert calls == ([(1, False), (1, True)] if timing else [(1, False)])
     assert active == [0]
+
     def broken(*args, **kwargs):
         assert active == [1]
         raise RuntimeError("launch failed")
@@ -541,3 +542,59 @@ def test_registered_run_context_covers_primary_and_diagnostics(timing, return_ti
     with pytest.raises(RuntimeError, match="launch failed"):
         run(object(), types.SimpleNamespace(device=1), timing=timing)
     assert active == [0]
+
+
+@pytest.mark.parametrize("backend,algorithm_name,width,forward", [
+    ("rocm", "alpha_alg1_tle_opt", 64, True),
+    ("rocm", "alpha_alg1_tle_opt2", 64, True),
+    ("cuda", "alpha_alg1_tle_opt", 64, False),
+    ("cuda", "alpha_alg1_tle_opt2", 64, False),
+    ("rocm", "csr_base", 64, False),
+    ("rocm", "alpha_alg1_tle_opt", 32, False),
+])
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("timing", [False, True])
+def test_registered_alpha_metadata_preserves_identity_and_timing(
+    backend, algorithm_name, width, forward, dtype, timing
+):
+    # Execute the actual public metadata assembly, without importing a GPU
+    # runtime or copying its implementation into a test-only helper.
+    tree = ast.parse((SOURCE / "spmm_csr.py").read_text(encoding="utf-8"))
+    impl = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "_flagsparse_spmm_csr_run_impl")
+    block = next(node for node in impl.body if isinstance(node, ast.If)
+                 and isinstance(node.test, ast.Name) and node.test.id == "return_meta")
+    hcu_fields = dict(
+        execution_path="native_complex" if dtype.startswith("complex") else "hcu_explicit_lds",
+        launch_version="launch-canary", uses_tle=not dtype.startswith("complex"), uses_tle_raw=False,
+        hardware_validation="unverified", physical_wave_size=width,
+        num_warps=2, num_stages=1, shared_bytes=0 if dtype.startswith("complex") else 2048,
+    )
+    # The materialized execution route has op=non even when the public caller
+    # requested a transpose. It must not replace that op or the full-run timers.
+    route_meta = dict(hcu_fields, op="non", alg="internal_alpha", display_name="internal display",
+                      operator_ms=901.0, gpu_ms=900.0, process_cpu_ms=99.0,
+                      process_gpu_ms=3.0, compute_ms=4.5, diagnostics={"route": "canary"})
+    namespace = dict(
+        return_meta=True, algorithm=types.SimpleNamespace(name=algorithm_name, display_name="public Alpha"),
+        prepared=types.SimpleNamespace(data=types.SimpleNamespace(dtype=dtype)),
+        B=types.SimpleNamespace(dtype=dtype), output_dtype=dtype, op_name="trans",
+        materialize_legacy=False, route_meta=route_meta, dense_layout="row", half_legacy=False,
+        operator_ms=11.25, gpu_ms=10.0, process_cpu_ms=1.25, process_gpu_ms=5.0,
+        auto_selection=None, extension=False, timing=timing, diagnostics=True,
+        _is_rocm_runtime=lambda: backend == "rocm",
+    )
+    exec(compile(ast.Module(body=[block], type_ignores=[]), "spmm_csr.py", "exec"), namespace)
+    meta = namespace["meta"]
+    assert meta["alg"] == algorithm_name and meta["display_name"] == "public Alpha"
+    assert meta["op"] == "trans"
+    assert (meta["operator_ms"], meta["gpu_ms"], meta["process_cpu_ms"]) == (11.25, 10.0, 1.25)
+    assert meta["diagnostics"] == {"route": "canary"}
+    if timing:
+        assert meta["process_gpu_ms"] == 5.0 and meta["compute_ms"] == 4.5
+    else:
+        assert "process_gpu_ms" not in meta and "compute_ms" not in meta
+    if forward:
+        assert {name: meta[name] for name in hcu_fields} == hcu_fields
+    else:
+        assert hcu_fields.keys().isdisjoint(meta)

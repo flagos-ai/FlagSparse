@@ -80,6 +80,10 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
     is_adaptive = isinstance(policy, AdaptivePolicy)
     if is_adaptive and not config.initial_check:
         raise ValueError("adaptive policies require initial_check for the iteration-zero decision")
+    cached_probes = is_adaptive and policy.probe_strategy == "cached"
+    probe_interval = (policy.probe_interval or config.check_every) if is_adaptive else None
+    if cached_probes and probe_interval % config.check_every:
+        raise ValueError("adaptive probe_interval must be a multiple of check_every")
     if event_sink is not None and not callable(event_sink):
         raise TypeError("event_sink must be callable or None")
     if not torch.is_tensor(initial_state) or initial_state.ndim not in (1, 2):
@@ -107,6 +111,10 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
 
     trace, switches, decisions = [], [], []
     adaptive_profile_ms = 0.0
+    # Timing estimates belong to this one solve, never another graph, B, scale,
+    # repetition or device. Error estimates are always freshly computed.
+    timing_cache = {} if cached_probes else None
+    checkpoint_reference = None
     columns = 1 if initial_state.ndim == 1 else initial_state.shape[1]
     threshold = (1.0 - config.alpha) * config.epsilon_l1
 
@@ -124,9 +132,14 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
             )
 
         def observe(iterations):
+            nonlocal checkpoint_reference
             # Checkpoint-only host decisions; no per-step .item() synchronization.
             finite_columns = torch.isfinite(state).all(dim=0).reshape(-1).cpu().tolist()
-            observation = checker.evaluate(state, scale=config.scale)
+            checkpoint_reference = None
+            if cached_probes and callable(getattr(checker, "evaluate_with_reference", None)):
+                observation, checkpoint_reference = checker.evaluate_with_reference(state, scale=config.scale)
+            else:
+                observation = checker.evaluate(state, scale=config.scale)
             residuals = tuple(float(x) for x in observation.rho_l1_by_column)
             if len(residuals) != columns:
                 raise ValueError("checker must report one residual per query column")
@@ -153,7 +166,7 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
             return "PASS" if max_rho <= threshold else None
 
         def adapt(iterations):
-            nonlocal state, next_state, mode, current_precision, adaptive_profile_ms
+            nonlocal state, next_state, mode, current_precision, adaptive_profile_ms, checkpoint_reference
             # This is an inclusive solve sub-timer, never an extra end-to-end cost.
             start = time.perf_counter()
             adaptive.synchronize(state.device)
@@ -161,7 +174,10 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 state=state, current_precision=current_precision, modes=modes,
                 checker=checker, policy=policy, dangling=dangling, config=config,
                 iterations=iterations, rho_l1_by_column=trace[-1]["rho_l1_by_column"],
+                reference=checkpoint_reference, timing_cache=timing_cache,
+                full_search=not cached_probes or iterations % probe_interval == 0,
             )
+            checkpoint_reference = None
             selected = decision["selected_precision"]
             switch_ms = 0.0
             if selected != current_precision:

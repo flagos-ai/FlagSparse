@@ -92,6 +92,10 @@ class AdaptivePolicy:
     ``adaptive_error`` chooses the first feasible candidate in the supplied
     order. ``adaptive_cost`` minimizes step_ms + switch_ms / horizon, retaining
     a feasible current mode on ties. Neither policy predicts future residuals.
+    Cached probing retains fresh per-column error checks while reusing only
+    timing estimates. A longer full-search interval never suppresses the
+    current-mode guard at a residual checkpoint. ``min_gain`` is a fractional
+    cost-improvement threshold, applied only while the current mode is feasible.
     FP64 is required both for the unrounded initial state and explicit fallback.
     """
 
@@ -100,9 +104,14 @@ class AdaptivePolicy:
     theta: float
     probe_repeats: int
     horizon: int | None
+    probe_strategy: str
+    probe_interval: int | None
+    timing_refresh_interval: int
+    min_gain: float
 
     def __init__(self, kind="adaptive_error", candidates=None, theta=0.05,
-                 probe_repeats=2, horizon=None):
+                 probe_repeats=2, horizon=None, probe_strategy="legacy",
+                 probe_interval=None, timing_refresh_interval=50, min_gain=0.0):
         if kind not in ("adaptive_error", "adaptive_cost"):
             raise ValueError("adaptive kind must be adaptive_error or adaptive_cost")
         if candidates is None:
@@ -118,8 +127,21 @@ class AdaptivePolicy:
         _iteration(probe_repeats, positive=True)
         if horizon is not None:
             _iteration(horizon, positive=True)
+        if probe_strategy not in ("legacy", "cached"):
+            raise ValueError("probe_strategy must be legacy or cached")
+        if probe_interval is not None:
+            _iteration(probe_interval, positive=True)
+            if probe_strategy == "legacy":
+                raise ValueError("probe_interval is only supported by cached probing")
+        _iteration(timing_refresh_interval, positive=True)
+        if (isinstance(min_gain, bool) or not isinstance(min_gain, Real)
+                or not math.isfinite(min_gain) or not 0 <= min_gain < 1):
+            raise ValueError("min_gain must be finite and satisfy 0 <= min_gain < 1")
         for name, value in (("kind", kind), ("candidates", candidates), ("theta", float(theta)),
-                            ("probe_repeats", probe_repeats), ("horizon", horizon)):
+                            ("probe_repeats", probe_repeats), ("horizon", horizon),
+                            ("probe_strategy", probe_strategy), ("probe_interval", probe_interval),
+                            ("timing_refresh_interval", timing_refresh_interval),
+                            ("min_gain", float(min_gain))):
             object.__setattr__(self, name, value)
 
     @property

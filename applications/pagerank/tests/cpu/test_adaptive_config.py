@@ -17,7 +17,8 @@ def test_adaptive_cli_freezes_explicit_numeric_policy(kind):
     cfg = cli("--policy", kind, "--adaptive-candidates", "fp32,fp64", "--adaptive-theta", "0.02",
               "--adaptive-probe-repeats", "3", "--adaptive-horizon", "4")
     assert cfg["policy"] == dict(kind=kind, candidates=["fp32", "fp64"], theta=.02,
-                                 probe_repeats=3, horizon=4)
+                                 probe_repeats=3, horizon=4, probe_strategy="legacy",
+                                 probe_interval=None, timing_refresh_interval=50, min_gain=0.0)
     assert cfg["initial_check"] is True
 
 

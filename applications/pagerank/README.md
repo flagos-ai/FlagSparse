@@ -2,6 +2,36 @@
 
 本模块提供图审计、独立 FP64 参考、PageRank/PPR 求解、FlagSparse CSR SpMV/SpMM 接入、六组精度、缩放、固定切换、残差/单步误差自适应、切换成本选择、结果记录及等质量汇总。
 
+## 2026-12-07 多档质量与自适应探测优化
+
+采集器新增 `--epsilons`：不带值时运行 `1e-6,1e-4,1e-3,2e-3,1e-2`；也可显式传列表，必须保留 `1e-6`。旧 `--epsilon` 仍用于单一目标，默认 `1e-6`。每档写独立目录、使用同一图/查询/检查器/迭代预算，重新运行固定 FP32/FP64 基线；汇总拒绝跨容差配对。
+
+每档包含六种固定精度、半精度缩放、两种固定切换及自适应对照。新增 `fp32_switch`（前40轮FP32、随后FP64），与 `switch`（前10轮半精度、再30轮FP32、随后FP64）共享最后升到FP64的边界；两种切换均有不缩放/缩放1024对照。修改 `--switches` 时，FP32对照默认跟随最后FP64边界；`--fp32-switch-after` 可显式覆盖，偏离配对边界会记录在计划中。
+
+`--adaptive-variants legacy,cached` 默认保留旧版与优化版。直接运行CLI的默认策略仍为legacy，便于复现旧行为：
+
+- legacy：每次检查都对所有候选执行 `probe_repeats` 次完整一步。
+- cached：同一检查点复用FP64残差检查的参考更新；缓存每精度的步时间以及每对精度的切换成本，不缓存误差。采集默认每10轮全搜索，每5轮仍检查原问题残差与当前精度的新鲜单步误差；若当前精度不合格，立即扩大搜索。
+- cached的时间估计默认50轮后在下一次实际探测时刷新。缓存不跨solve/重复/图/B复用。
+- 采集的成本策略默认要求预计收益至少5%才离开仍满足误差预算的当前精度；当前精度不合格时必须重新选，不受收益门槛阻拦。误差优先策略仍按候选顺序选第一个可行项。
+
+下列命令在已激活的集群虚拟环境、库根目录运行。每次使用新输出目录。正式GPU结果尚需目标机器验证，本地CPU测试只能证明行为与采集链路。
+
+```bash
+python -m applications.pagerank.collect_experiments --stage cpu --epsilons 1e-6,1e-3 --repeat 2 --output results/pagerank/quality_cpu_01
+python -m applications.pagerank.collect_experiments --stage gpu-smoke --expected-triton-version 3.6 --output results/pagerank/quality_gpu_smoke_01
+python -m applications.pagerank.collect_experiments --stage pr --matrix tests/data/amazon0601.mtx --epsilons --repeat 5 --max-iter 500 --expected-triton-version 3.6 --output results/pagerank/quality_pr_01
+python -m applications.pagerank.collect_experiments --stage ppr --matrix tests/data/amazon0601.mtx --epsilons --batch-sizes 1,8,32 --repeat 5 --max-iter 500 --expected-triton-version 3.6 --output results/pagerank/quality_ppr_01
+```
+
+可调参数：`--adaptive-probe-interval`（默认2×check_every，必须对齐检查周期）、`--adaptive-timing-refresh-interval`、`--adaptive-min-gain`。`--adaptive-variants cached`只保留优化版；正式对照建议保留二者。默认算法仍为 `legacy_segbin` / `csr_row_panel`，没有增加RAW依赖。
+
+汇总新增 `epsilon_l1`、`residual_threshold`、`policy_variant`、`adaptive_probe_strategy`、`failure_class` 及各类探测计数。`adaptive_profile_ms`是solve内的探测/选择/切换子计时；共享FP64参考在在线检查中计算，完整成本始终包含于 `solve_wall_ms`，不可只凭profile占比宣称加速。旧数据缺少新计数字段时记为空，不伪造为零。
+
+单个summary可用 `--baseline-probe-strategy legacy` 指定旧自适应基线；采集器已按quality、operator、scale分别生成旧版/新版和FP32/FP64对照。`MAX_ITER`表示该质量档的数值未达标，仍保留数据并继续采集，不给予有效加速比；执行异常另行标记。
+
+完整实现说明、调参消融及复测步骤见工作区 `PageRank应用创新/PageRank_多档质量与自适应探测优化实施及复测_20261207.md`。下文2026-12-05的逐检查点全候选探测描述对应legacy。
+
 ## 2026-12-06 集群回传结果修复
 
 同日入口审计补充：GPU 采集阶段现在默认验证实际加载的 Triton 属于当前 Python 环境的 FlagTree；不是仅检查安装列表。wheel 安装核对入口和 FlagTree 标识文件的 RECORD 哈希，editable 安装核对源码归属。可以追加 `--expected-triton-version 3.6`，版本或环境不符就在 JIT 前失败。直接 PageRank GPU `run/smoke` 也检查 FlagTree 身份；直接 pytest 可用 `--require-flagtree --expected-triton-version 3.6` 在测试收集前检查，防止环境错误变成全 skip。

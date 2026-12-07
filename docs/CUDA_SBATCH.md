@@ -10,6 +10,7 @@
 5. 使用激活环境的 Python 运行原测试入口，不安装依赖、不改变测试计时或默认算法。
 
 默认镜像是 `$HOME/run/images/flagtree.sif`。无需先执行交互式 `env1.sh`，也无需在登录节点激活 venv。
+venv 选择顺序为 `--venv`、`FLAGSPARSE_VENV`、已激活的 `VIRTUAL_ENV`，最后使用原默认路径 `/data/home/scwb320/run/gcx/vpy`；未设置环境变量时仍可直接运行原命令。
 venv 应已基于镜像 Python 创建，且已具备测试依赖；脚本不创建或修复 venv。
 venv 校验比较目录身份，允许 `/data/home/...` 和 `/data/run01/...` 等软链接别名；
 不要求激活脚本内保存的路径字符串与物理路径完全相同。

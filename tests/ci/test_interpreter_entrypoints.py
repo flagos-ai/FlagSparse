@@ -166,9 +166,8 @@ def test_shell_and_make_test_entries_keep_selected_interpreter():
     cuda = (ROOT / "tools/run_cuda_tests.sbatch").read_text(encoding="utf-8")
     assert '"$python_command" "$entry" "$@"' in cuda
     assert '--require-cuda --require-flagtree' in cuda
-    assert 'venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-}}' in cuda
-    assert '[[ -n "$venv" ]] || die "Specify --venv' in cuda
-    assert '/data/home/scwb320/run/gcx/vpy' not in cuda
+    assert 'venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-/data/home/scwb320/run/gcx/vpy}}' in cuda
+    assert '[[ -n "$venv" ]] || die "--venv must name a virtual environment"' in cuda
     hip = (ROOT / "tools/run_hip_tests.sbatch").read_text(encoding="utf-8")
     assert '--require-hcu --require-flagtree' in hip
     musa = (ROOT / "tools/diagnose_musa.sh").read_text(encoding="utf-8")
@@ -176,8 +175,11 @@ def test_shell_and_make_test_entries_keep_selected_interpreter():
     assert "python3 tools/" not in musa
 
 
-@pytest.mark.parametrize("selection", ["active", "override", "explicit", "missing"])
-def test_cuda_wrapper_selects_current_or_explicit_venv(tmp_path, selection):
+@pytest.mark.parametrize("selection", [
+    "default", "empty_env", "active", "override", "explicit",
+    "invalid_override", "invalid_explicit", "empty_explicit",
+])
+def test_cuda_wrapper_selects_default_current_or_explicit_venv(tmp_path, selection):
     bash = os.environ.get("FLAGSPARSE_TEST_BASH")
     if not bash and os.name != "nt":
         bash = shutil.which("bash")
@@ -188,10 +190,16 @@ def test_cuda_wrapper_selects_current_or_explicit_venv(tmp_path, selection):
     (repo / "run_flagsparse_pytest.py").write_text("", encoding="utf-8")
     image = tmp_path / "test.sif"
     image.touch()
-    environments = {name: tmp_path / name for name in ("active", "override", "explicit")}
+    environments = {name: tmp_path / name for name in ("default", "active", "override", "explicit")}
     for path in environments.values():
         (path / "bin").mkdir(parents=True)
         (path / "bin/activate").write_text("", encoding="utf-8")
+    # Exercise the real selection/validation flow without requiring the cluster's
+    # shared directory on CI hosts. Only the built-in pathname is substituted.
+    script = tmp_path / "run_cuda_tests.sbatch"
+    source = (ROOT / "tools/run_cuda_tests.sbatch").read_text(encoding="utf-8")
+    source = source.replace("/data/home/scwb320/run/gcx/vpy", environments["default"].as_posix())
+    script.write_text(source, encoding="utf-8", newline="\n")
     helpers = tmp_path / "helpers"
     helpers.mkdir()
     for name, body in (("module", "exit 0"), ("apptainer", "cat >/dev/null\nexit 0")):
@@ -199,22 +207,38 @@ def test_cuda_wrapper_selects_current_or_explicit_venv(tmp_path, selection):
         path.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8", newline="\n")
         path.chmod(0o755)
     env = os.environ.copy()
-    for name in ("FLAGSPARSE_VENV", "VIRTUAL_ENV", "FLAGSPARSE_REPO", "FLAGSPARSE_IMAGE", "SLURM_JOB_ID"):
+    for name in ("FLAGSPARSE_VENV", "VIRTUAL_ENV", "FLAGSPARSE_REPO", "FLAGSPARSE_IMAGE",
+                 "SLURM_JOB_ID", "FLAGSPARSE_SPMV_CSR_MTX_DIR", "BASH_ENV", "BASH_FUNC_module%%"):
         env.pop(name, None)
     env["PATH"] = str(helpers) + os.pathsep + env["PATH"]
     args = []
-    if selection != "missing":
+    if selection not in ("default", "empty_env"):
         env["VIRTUAL_ENV"] = str(environments["active"])
-    if selection in ("override", "explicit"):
+    if selection == "empty_env":
+        env["FLAGSPARSE_VENV"] = env["VIRTUAL_ENV"] = ""
+    if selection in ("override", "explicit", "invalid_explicit", "empty_explicit"):
         env["FLAGSPARSE_VENV"] = str(environments["override"])
     if selection == "explicit":
         args += ["--venv", environments["explicit"].as_posix()]
-    process = subprocess.run([bash, (ROOT / "tools/run_cuda_tests.sbatch").as_posix(),
+    if selection == "invalid_override":
+        env["FLAGSPARSE_VENV"] = (tmp_path / "missing").as_posix()
+    if selection == "invalid_explicit":
+        args += ["--venv", (tmp_path / "missing").as_posix()]
+    if selection == "empty_explicit":
+        args += ["--venv", ""]
+    process = subprocess.run([bash, script.as_posix(),
                               "--repo", repo.as_posix(), "--image", image.as_posix(), *args],
                              env=env, capture_output=True, text=True, check=False, timeout=30)
-    if selection == "missing":
-        assert process.returncode == 2 and "Specify --venv" in process.stderr
+    if selection in ("invalid_override", "invalid_explicit", "empty_explicit"):
+        expected_error = "--venv must name a virtual environment" if selection == "empty_explicit" else "Venv not found:"
+        assert process.returncode == 2 and expected_error in process.stderr
         assert not (repo / "slurm_results").exists()
     else:
         assert process.returncode == 0, process.stderr
-        assert f"Venv={environments[selection].as_posix()}" in process.stdout
+        selected = "default" if selection == "empty_env" else selection
+        # Match Bash's physical spelling (including Git Bash /c/... paths).
+        selected_dir = subprocess.run(
+            [bash, "-c", 'cd -- "$1" && pwd -P', "bash", environments[selected].as_posix()],
+            env=env, capture_output=True, text=True, check=True, timeout=30,
+        ).stdout.strip()
+        assert f"Venv={selected_dir}" in process.stdout

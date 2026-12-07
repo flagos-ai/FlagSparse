@@ -82,7 +82,8 @@ def validate_config(cfg):
         "personalization": {"kind", "seed_nodes"}, "initialization": {"kind"},
         "reference": {"kind", "epsilon_l1", "max_iter"},
         "online_check": {"kind", "placement", "algorithm"},
-        "policy": {"kind", "start_precision", "switches", "candidates", "theta", "probe_repeats", "horizon"},
+        "policy": {"kind", "start_precision", "switches", "candidates", "theta", "probe_repeats", "horizon",
+                   "probe_strategy", "probe_interval", "timing_refresh_interval", "min_gain"},
     }
     for key, allowed in nested.items():
         if not isinstance(cfg[key], dict) or set(cfg[key]) - allowed:
@@ -147,7 +148,8 @@ def validate_config(cfg):
         from .precision_policy import FixedSwitchPolicy
         FixedSwitchPolicy(policy.get("start_precision"), policy.get("switches", []))
     elif policy["kind"].startswith("adaptive_"):
-        if set(policy) - {"kind", "candidates", "theta", "probe_repeats", "horizon"}:
+        if set(policy) - {"kind", "candidates", "theta", "probe_repeats", "horizon", "probe_strategy",
+                          "probe_interval", "timing_refresh_interval", "min_gain"}:
             raise ValueError("adaptive policies cannot contain a fixed switch schedule")
         if not cfg["initial_check"]:
             raise ValueError("adaptive policies require the initial original-problem residual check")
@@ -156,7 +158,13 @@ def validate_config(cfg):
         policy.setdefault("theta", 0.05)
         policy.setdefault("probe_repeats", 2)
         policy.setdefault("horizon", None)
+        policy.setdefault("probe_strategy", "legacy")
+        policy.setdefault("probe_interval", None)
+        policy.setdefault("timing_refresh_interval", 50)
+        policy.setdefault("min_gain", 0.0)
         AdaptivePolicy(**policy)
+        if policy["probe_interval"] is not None and policy["probe_interval"] % cfg["check_every"]:
+            raise ValueError("adaptive probe_interval must be a multiple of check_every")
     elif set(policy) - {"kind"}:
         raise ValueError("fixed policy cannot contain schedule or adaptive parameters")
     for obj, allowed, label in [

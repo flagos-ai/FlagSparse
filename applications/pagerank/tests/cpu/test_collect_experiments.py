@@ -93,12 +93,15 @@ def test_weighted_matrix_orientation_and_repeat_sources_are_preserved(tmp_path):
 def test_pr_variants_and_single_baseline_per_algorithm(tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--matrix", str(tmp_path / "a.mtx")))
     cfgs = runner_configs(plan)
-    assert len(cfgs) == 8
+    assert len(cfgs) == 14
     assert cfgs[0]["precisions"] == list(collector.PRECISIONS)
     assert cfgs[1]["precisions"] == list(collector.LOW_PRECISIONS)
     assert cfgs[1]["scale"] == {"kind": "fixed", "value": 1024.0}
     assert cfgs[2]["policy"]["kind"] == cfgs[3]["policy"]["kind"] == "fixed_switch"
-    assert [c["policy"]["kind"] for c in cfgs[4:]] == ["adaptive_error", "adaptive_cost"] * 2
+    assert cfgs[4]["policy"] == cfgs[5]["policy"] == {
+        "kind": "fixed_switch", "start_precision": "fp32",
+        "switches": [{"after_iterations": 40, "precision": "fp64"}]}
+    assert [c["policy"]["kind"] for c in cfgs[6:]] == ["adaptive_error", "adaptive_cost"] * 4
     assert all(c["execution"]["algorithm"] == "legacy_segbin" for c in cfgs)
     assert all(c["online_check"]["algorithm"] == "legacy_segbin" for c in cfgs)
 
@@ -107,8 +110,8 @@ def test_ppr_paired_queries_checker_and_explicit_baselines(tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", "--matrix", str(tmp_path / "a.mtx"),
                                           "--batch-sizes", "1,8,7,33", "--seed", "7", "--scale", "n"))
     cfgs = runner_configs(plan)
-    assert len(cfgs) == 16
-    for left, right in zip(cfgs[:8], cfgs[8:]):
+    assert len(cfgs) == 28
+    for left, right in zip(cfgs[:14], cfgs[14:]):
         for key in ("graph", "personalization", "initialization", "run_order_seed", "batch_sizes", "online_check", "policy", "scale"):
             assert left[key] == right[key]
         assert left["execution"]["product_mode"] == "spmm"
@@ -140,6 +143,16 @@ def test_algorithm_override_is_never_silently_replaced(selector, normalized, bas
     ["--adaptive-candidates", "fp64,made_up"], ["--adaptive-theta", "nan"], ["--adaptive-theta", "0"],
     ["--adaptive-theta", "1"], ["--adaptive-theta", "1.1"],
     ["--adaptive-probe-repeats", "0"], ["--adaptive-horizon", "0"],
+    ["--epsilons", "1e-4,1e-3"], ["--epsilons", "1e-6,0.000001"],
+    ["--epsilons", "1e-6,nan"], ["--epsilons", "1e-6,inf"],
+    ["--epsilons", "1e-6,0"], ["--epsilons", "1e-6,-1"], ["--epsilons", ""],
+    ["--adaptive-variants", "cached,cached"], ["--adaptive-variants", "unknown"],
+    ["--adaptive-probe-interval", "0"], ["--adaptive-probe-interval", "7"],
+    ["--adaptive-timing-refresh-interval", "0"], ["--adaptive-min-gain", "nan"],
+    ["--adaptive-min-gain", "1"], ["--adaptive-min-gain", "-0.1"],
+    ["--stage", "pr", "--switches", "10:fp32"],
+    ["--stage", "pr", "--fp32-switch-after", "41"],
+    ["--stage", "pr", "--fp32-switch-after", "200"],
 ])
 def test_invalid_protocol_is_rejected_before_execution(flags, tmp_path):
     with pytest.raises(ValueError):
@@ -277,10 +290,10 @@ def test_adaptive_overrides_are_forwarded_without_changing_fixed_protocol(tmp_pa
                                           "--adaptive-candidates", "fp32, fp64", "--adaptive-theta", "0.1",
                                           "--adaptive-probe-repeats", "3", "--adaptive-horizon", "60"))
     runs = runner_commands(plan, "run")
-    assert len(runs) == 8
-    for command in runs[:4]:
+    assert len(runs) == 14
+    for command in runs[:6]:
         assert "--adaptive-candidates" not in command["argv"]
-    for command in runs[4:]:
+    for command in runs[6:]:
         argv = command["argv"]
         for flag, expected in (("--adaptive-candidates", "fp32,fp64"), ("--adaptive-theta", "0.1"),
                                ("--adaptive-probe-repeats", "3"), ("--adaptive-horizon", "60")):
@@ -291,26 +304,28 @@ def test_cpu_adaptive_uses_only_cpu_supported_precisions(tmp_path):
     plan = collector.build_plan(arguments(tmp_path))
     runs = runner_commands(plan, "run")
     adaptive = [c for c in runs if "--policy" in c["argv"]]
-    assert len(runs) == 9 and len(adaptive) == 6
+    assert len(runs) == 18 and len(adaptive) == 12
     assert all(c["argv"][c["argv"].index("--adaptive-candidates") + 1] == "fp32,fp64" for c in adaptive)
     assert all("--scale" not in c["argv"] for c in runs)
 
 
 def test_adaptive_comparison_scope_is_operator_and_scale_specific(tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", "--matrix", str(tmp_path / "a.mtx")))
-    summaries = [c for c in runner_commands(plan, "summarize") if "adaptive_error" in c["argv"]]
-    assert len(summaries) == 4
+    summaries = [c for c in runner_commands(plan, "summarize") if "_cost_vs_error_" in c["id"]]
+    assert len(summaries) == 8
     for command in summaries:
         argv = command["argv"]
         source = Path(argv[argv.index("--input") + 1])
-        assert source.name in {"adaptive_scaled", "adaptive_unscaled"}
-        assert source.parent.name == argv[argv.index("--baseline-mode") + 1]
+        assert source.name in {"legacy", "cached"}
+        assert source.parent.name in {"adaptive_scaled", "adaptive_unscaled"}
+        assert source.parent.parent.name == argv[argv.index("--baseline-mode") + 1]
         assert argv[argv.index("--baseline-precision") + 1] == "fp64"
+        assert argv[argv.index("--baseline-probe-strategy") + 1] == source.name
         members = [c for c in runner_commands(plan, "run") if Path(c["output"]).parent == source]
         assert {c["argv"][c["argv"].index("--policy") + 1] for c in members} == set(collector.ADAPTIVE_POLICIES)
 
 
-@pytest.mark.parametrize("stage,expected", [("cpu", 3), ("pr", 4), ("ppr", 8)])
+@pytest.mark.parametrize("stage,expected", [("cpu", 6), ("pr", 6), ("ppr", 12)])
 def test_skip_adaptive_keeps_existing_baseline_groups(stage, expected, tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", stage, "--skip-adaptive", "--matrix", str(tmp_path / "a.mtx")))
     assert len(runner_commands(plan, "run")) == expected
@@ -322,6 +337,83 @@ def test_skip_adaptive_keeps_existing_baseline_groups(stage, expected, tmp_path)
 @pytest.mark.parametrize("policy", collector.ADAPTIVE_POLICIES)
 def test_optional_policy_filter_does_not_create_missing_adaptive_baseline(policy, tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--policy", policy, "--matrix", str(tmp_path / "a.mtx")))
-    assert len(runner_commands(plan, "run")) == 6
+    assert len(runner_commands(plan, "run")) == 10
     assert plan["adaptive_policies"] == [policy]
-    assert all("adaptive_error" not in c["argv"] for c in runner_commands(plan, "summarize"))
+    adaptive_summaries = [c for c in runner_commands(plan, "summarize") if "--baseline-probe-strategy" in c["argv"]]
+    assert len(adaptive_summaries) == 2
+    assert all(c["argv"][c["argv"].index("--baseline-policy") + 1] == policy for c in adaptive_summaries)
+
+
+def test_quality_sweep_retains_strict_and_repeats_identical_controls(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", "--epsilons",
+                                          "--matrix", str(tmp_path / "a.mtx")))
+    assert plan["quality_levels"] == [1e-6, 1e-4, 1e-3, 2e-3, 1e-2]
+    assert plan["quality_sweep"]
+    runs = runner_commands(plan, "run")
+    assert len(runs) == 5 * 28
+    signatures = {}
+    for command in runs:
+        cfg = configuration(runner_parser().parse_args(command["argv"][3:]))
+        epsilon = cfg.pop("epsilon_l1")
+        assert collector._epsilon_label(epsilon) in Path(command["output"]).parts
+        signatures.setdefault(epsilon, []).append(json.dumps(cfg, sort_keys=True))
+    assert all(sorted(values) == sorted(signatures[1e-6]) for values in signatures.values())
+    for command in runner_commands(plan, "summarize"):
+        argv = command["argv"]
+        source = Path(argv[argv.index("--input") + 1])
+        quality = [part for part in source.parts if part.startswith("epsilon_")]
+        assert len(quality) == 1 and quality[0] in Path(command["output"]).parts
+
+
+def test_epsilon_single_target_remains_supported_and_exclusive(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--epsilon", "2e-6"))
+    assert plan["quality_levels"] == [2e-6] and not plan["quality_sweep"]
+    assert all(c["epsilon_l1"] == 2e-6 for c in runner_configs(plan))
+    with pytest.raises(SystemExit):
+        arguments(tmp_path, "--epsilon", "1e-4", "--epsilons")
+
+
+def test_nearby_distinct_tolerances_have_unique_canonical_paths(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--epsilons", "1e-6,1.0000000000000002e-6",
+                                          "--matrix", str(tmp_path / "a.mtx"), "--skip-adaptive"))
+    runs = runner_commands(plan, "run")
+    assert len({c["output"] for c in runs}) == len(runs)
+    assert collector._epsilon_label(0.000001) == collector._epsilon_label(1e-6)
+    assert collector._epsilon_label(1e-6) != collector._epsilon_label(1.0000000000000002e-6)
+
+
+def test_fp32_handoff_matches_final_low_precision_boundary_or_explicit_override(tmp_path):
+    for extra, expected in (([], 60), (["--fp32-switch-after", "80"], 80)):
+        plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--switches", "15:fp32,60:fp64",
+                                              "--matrix", str(tmp_path / "a.mtx"), *extra))
+        assert plan["fp32_switch_after"] == expected
+        runs = [c for c in runner_commands(plan, "run") if Path(c["output"]).name in {"fp32_switch", "scaled_fp32_switch"}]
+        assert len(runs) == 2
+        for command in runs:
+            cfg = configuration(runner_parser().parse_args(command["argv"][3:]))
+            assert cfg["policy"] == {"kind": "fixed_switch", "start_precision": "fp32",
+                                      "switches": [{"after_iterations": expected, "precision": "fp64"}]}
+
+
+def test_cached_controls_do_not_change_legacy_full_probe_configuration(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--matrix", str(tmp_path / "a.mtx"),
+                                          "--adaptive-probe-interval", "20", "--adaptive-timing-refresh-interval", "60",
+                                          "--adaptive-min-gain", "0.1"))
+    adaptive = [cfg["policy"] for cfg in runner_configs(plan) if cfg["policy"]["kind"].startswith("adaptive_")]
+    assert {p["probe_strategy"] for p in adaptive} == {"legacy", "cached"}
+    for policy in adaptive:
+        if policy["probe_strategy"] == "cached":
+            assert policy["probe_interval"] == 20
+            assert policy["timing_refresh_interval"] == 60
+            assert policy["min_gain"] == 0.1
+        else:
+            assert policy.get("probe_interval") is None
+            assert policy.get("min_gain", 0.0) == 0.0
+
+
+@pytest.mark.parametrize("variant", collector.ADAPTIVE_VARIANTS)
+def test_one_adaptive_variant_does_not_create_missing_legacy_baseline(variant, tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "pr", "--matrix", str(tmp_path / "a.mtx"),
+                                          "--adaptive-variants", variant))
+    assert len(runner_commands(plan, "run")) == 10
+    assert not any("_vs_legacy_" in c["id"] for c in runner_commands(plan, "summarize"))

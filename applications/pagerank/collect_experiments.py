@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from decimal import Decimal
 import importlib.metadata
 import importlib.util
 import json
@@ -30,6 +31,8 @@ LOW_PRECISIONS = PRECISIONS[2:]
 DEFAULT_SPMV = "legacy_segbin"
 DEFAULT_SPMM = "csr_row_panel"
 ADAPTIVE_POLICIES = ("adaptive_error", "adaptive_cost")
+ADAPTIVE_VARIANTS = ("legacy", "cached")
+DEFAULT_EPSILONS = "1e-6,1e-4,1e-3,2e-3,1e-2"
 
 
 def parser():
@@ -53,6 +56,7 @@ def parser():
     p.add_argument("--scale", default="1024", help="scaled variants: finite positive value or n")
     p.add_argument("--start-precision", choices=LOW_PRECISIONS, default="fp16_fp32")
     p.add_argument("--switches", default="10:fp32,40:fp64", help="completed iterations; every boundary must be a multiple of K")
+    p.add_argument("--fp32-switch-after", type=int, help="FP32-to-FP64 control boundary; default matches the low-precision schedule's final FP64 boundary")
     adaptive = p.add_mutually_exclusive_group()
     adaptive.add_argument("--policy", choices=ADAPTIVE_POLICIES, help="restrict adaptive groups to one policy; default includes both")
     adaptive.add_argument("--skip-adaptive", action="store_true", help="diagnose the existing fixed/switch groups only")
@@ -60,10 +64,17 @@ def parser():
     p.add_argument("--adaptive-theta", type=float, default=0.05)
     p.add_argument("--adaptive-probe-repeats", type=int, default=2)
     p.add_argument("--adaptive-horizon", type=int)
+    p.add_argument("--adaptive-variants", default=",".join(ADAPTIVE_VARIANTS), help="legacy,cached, or both; legacy retains the original full-probe baseline")
+    p.add_argument("--adaptive-probe-interval", type=int, help="cached full-search interval in completed iterations; default 2*check_every; current-mode error is still checked every K")
+    p.add_argument("--adaptive-timing-refresh-interval", type=int, default=50, help="cached timing refresh interval in completed iterations")
+    p.add_argument("--adaptive-min-gain", type=float, default=0.05, help="cached cost policy's minimum relative gain before leaving a feasible current mode")
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--alpha", type=float, default=0.85)
-    p.add_argument("--epsilon", type=float, default=1e-6)
+    quality = p.add_mutually_exclusive_group()
+    quality.add_argument("--epsilon", type=float, default=1e-6, help="single quality target (backward-compatible default)")
+    quality.add_argument("--epsilons", nargs="?", const=DEFAULT_EPSILONS,
+                         help=f"quality sweep, including strict 1e-6; without a value uses {DEFAULT_EPSILONS}")
     p.add_argument("--save-scores", action="store_true")
     p.add_argument("--plots", action="store_true", help="requires matplotlib; forwarded to summarize")
     p.add_argument("--dry-run", action="store_true", help="write command plan and environment without executing commands")
@@ -80,6 +91,27 @@ def _algorithms(value):
     return ",".join(tokens)
 
 
+def _epsilon_label(value):
+    """Canonical scientific label without collapsing distinct float targets."""
+    mantissa, exponent = format(Decimal(str(value)).normalize(), "E").lower().split("e")
+    return f"epsilon_{mantissa.replace('.', 'p')}e{int(exponent)}"
+
+
+def _quality_levels(args):
+    if args.epsilons is None:
+        return [args.epsilon]
+    try:
+        levels = [float(value.strip()) for value in args.epsilons.split(",")]
+    except ValueError as exc:
+        raise ValueError("--epsilons must contain comma-separated finite positive numbers") from exc
+    if (not levels or any(not math.isfinite(value) or value <= 0 for value in levels)
+            or len(set(levels)) != len(levels)):
+        raise ValueError("--epsilons must contain unique finite positive numbers")
+    if 1e-6 not in levels:
+        raise ValueError("--epsilons must retain the strict 1e-6 quality target; use --epsilon for a single target")
+    return levels
+
+
 def _validate(args):
     for name in ("repeat", "max_iter", "check_every"):
         if getattr(args, name) < 1:
@@ -90,6 +122,7 @@ def _validate(args):
         raise ValueError("--alpha must satisfy 0 <= alpha < 1")
     if not math.isfinite(args.epsilon) or args.epsilon <= 0:
         raise ValueError("--epsilon must be finite and positive")
+    _quality_levels(args)
     batches = [int(b.strip()) for b in args.batch_sizes.split(",")]
     if not batches or min(batches) < 1 or len(set(batches)) != len(batches):
         raise ValueError("--batch-sizes must be unique positive integers")
@@ -106,6 +139,18 @@ def _validate(args):
         raise ValueError("--adaptive-probe-repeats must be positive")
     if args.adaptive_horizon is not None and args.adaptive_horizon < 1:
         raise ValueError("--adaptive-horizon must be positive")
+    variants = [value.strip() for value in args.adaptive_variants.split(",")]
+    if (not variants or len(set(variants)) != len(variants)
+            or set(variants) - set(ADAPTIVE_VARIANTS)):
+        raise ValueError("--adaptive-variants must contain unique legacy/cached names")
+    args.adaptive_variants = ",".join(variants)
+    if args.adaptive_probe_interval is not None and (args.adaptive_probe_interval < 1
+            or args.adaptive_probe_interval % args.check_every):
+        raise ValueError("--adaptive-probe-interval must be a positive multiple of --check-every")
+    if args.adaptive_timing_refresh_interval < 1:
+        raise ValueError("--adaptive-timing-refresh-interval must be positive")
+    if not math.isfinite(args.adaptive_min_gain) or not 0 <= args.adaptive_min_gain < 1:
+        raise ValueError("--adaptive-min-gain must be finite and satisfy 0 <= gain < 1")
     if args.scale != "n":
         scale = float(args.scale)
         if not math.isfinite(scale) or scale <= 0:
@@ -124,6 +169,14 @@ def _validate(args):
             if target not in PRECISIONS or target == precision:
                 raise ValueError("each switch must change to a known precision")
             previous, precision = point, target
+        if precision != "fp64":
+            raise ValueError("the low-precision switch schedule must end in fp64 for the paired FP32-to-FP64 control")
+        boundary = args.fp32_switch_after if args.fp32_switch_after is not None else previous
+        if not 0 < boundary < args.max_iter or boundary % args.check_every:
+            raise ValueError("--fp32-switch-after must be positive, below --max-iter and a multiple of --check-every")
+    elif args.fp32_switch_after is not None and (not 0 < args.fp32_switch_after < args.max_iter
+                                               or args.fp32_switch_after % args.check_every):
+        raise ValueError("--fp32-switch-after must be positive, below --max-iter and a multiple of --check-every")
 
 
 def _sources(args):
@@ -183,26 +236,59 @@ def build_plan(args):
             (["--require-flagtree"] + (["--expected-triton-version", args.expected_triton_version]
              if args.expected_triton_version else []) if folder == "gpu" else []), junit=junit)
 
-    def summary(stage, source, root, mode, algorithm, label, *, policy="fixed", precisions=("fp32", "fp64")):
+    def summary(stage, source, root, mode, algorithm, label, *, policy="fixed", precisions=("fp32", "fp64"), quality=None, strategy=None):
         for precision in precisions:
-            dest = out / "summaries" / stage / source / f"{label}_{precision}"
+            dest = out / "summaries" / stage / source
+            if quality is not None:
+                dest /= quality
+            dest /= f"{label}_{precision}"
             flags = ["--input", str(root), "--baseline-mode", mode,
                      "--baseline-alg", algorithm, "--baseline-precision", precision, "--baseline-policy", policy]
-            run_cli(stage, f"summary_{stage}_{source}_{label}_{precision}", "summarize",
+            if strategy is not None:
+                flags += ["--baseline-probe-strategy", strategy]
+            run_cli(stage, f"summary_{stage}_{source}_{quality + '_' if quality else ''}{label}_{precision}", "summarize",
                     flags + (["--plots"] if args.plots else []), dest)
 
     policies = () if args.skip_adaptive else (args.policy,) if args.policy else ADAPTIVE_POLICIES
+    adaptive_variants = args.adaptive_variants.split(",")
+    quality_levels = _quality_levels(args)
+    quality_groups = [(epsilon, _epsilon_label(epsilon) if args.epsilons is not None else None)
+                      for epsilon in quality_levels]
+    fp32_boundary = args.fp32_switch_after
+    if fp32_boundary is None and args.stage in {"pr", "ppr", "all"}:
+        fp32_boundary = int(args.switches.split(",")[-1].split(":", 1)[0])
 
-    def adaptive_options(policy, *, cpu=False):
+    def adaptive_options(policy, variant, *, cpu=False):
         options = ["--policy", policy, "--adaptive-candidates", "fp32,fp64" if cpu else args.adaptive_candidates,
-                   "--adaptive-theta", str(args.adaptive_theta), "--adaptive-probe-repeats", str(args.adaptive_probe_repeats)]
+                   "--adaptive-theta", str(args.adaptive_theta), "--adaptive-probe-repeats", str(args.adaptive_probe_repeats),
+                   "--adaptive-probe-strategy", variant]
         if args.adaptive_horizon is not None:
             options += ["--adaptive-horizon", str(args.adaptive_horizon)]
+        if variant == "cached":
+            options += ["--adaptive-probe-interval", str(args.adaptive_probe_interval or 2 * args.check_every),
+                        "--adaptive-timing-refresh-interval", str(args.adaptive_timing_refresh_interval),
+                        "--adaptive-min-gain", str(args.adaptive_min_gain)]
         return options
+
+    def adaptive_groups(stage, source, root, name, flags, mode, baseline, *, quality, cpu=False):
+        label = f"{mode}_{root.name}"
+        for variant in adaptive_variants:
+            variant_root = root / variant
+            for policy in policies:
+                run_cli(stage, f"{name}_{variant}_{policy}", "run",
+                        flags + adaptive_options(policy, variant, cpu=cpu), variant_root / policy)
+            if len(policies) == 2:
+                summary(stage, source, variant_root, mode, baseline,
+                        f"{label}_{variant}_cost_vs_error", policy="adaptive_error",
+                        precisions=("fp64",), quality=quality, strategy=variant)
+        if "legacy" in adaptive_variants and "cached" in adaptive_variants:
+            for policy in policies:
+                summary(stage, source, root, mode, baseline, f"{label}_vs_legacy_{policy}",
+                        policy=policy, precisions=("fp64",), quality=quality, strategy="legacy")
 
     common = ["--max-iter", str(args.max_iter), "--check-every", str(args.check_every),
               "--repeat", str(args.repeat), "--warmup", str(args.warmup), "--seed", str(args.seed),
-              "--alpha", str(args.alpha), "--epsilon", str(args.epsilon)]
+              "--alpha", str(args.alpha)]
     if args.save_scores:
         common += ["--save-scores"]
     if any(stage != "cpu" for stage in stages):
@@ -217,20 +303,25 @@ def build_plan(args):
         root = out / "experiments" / "cpu"
         for name in ("audit", "reference"):
             run_cli("cpu", f"cpu_{name}", name, ["--synthetic", "tiny4"], root / name)
-        for task, mode in (("pr", "spmv"), ("ppr", "spmm"), ("ppr", "columnwise_spmv")):
-            flags = ["--synthetic", "tiny4", "--backend", "torch", "--device", "cpu", "--alg", "auto",
-                     "--task", task, "--operator", mode, "--online-check", "cpu",
-                     "--batch-sizes", "1,8", "--personalization", args.personalization if task == "ppr" else "uniform", *common]
-            run_cli("cpu", f"cpu_{mode}", "run", flags + ["--precisions", "fp64,fp32"], root / task / mode / "fixed")
-            adaptive_root = root / task / mode / "adaptive_unscaled"
-            for policy in policies:
-                run_cli("cpu", f"cpu_{mode}_{policy}", "run", flags + adaptive_options(policy, cpu=True), adaptive_root / policy)
-            if len(policies) == 2:
-                summary("cpu", task, adaptive_root, mode, "auto", f"{mode}_adaptive_cost_vs_error",
-                        policy="adaptive_error", precisions=("fp64",))
-        summary("cpu", "pr", root / "pr", "spmv", "auto", "spmv")
-        for mode in ("spmm", "columnwise_spmv"):
-            summary("cpu", "ppr", root / "ppr", mode, "auto", mode)
+        for epsilon, quality in quality_groups:
+            quality_root = root / quality if quality else root
+            for task, mode in (("pr", "spmv"), ("ppr", "spmm"), ("ppr", "columnwise_spmv")):
+                name = f"cpu_{quality + '_' if quality else ''}{mode}"
+                flags = ["--synthetic", "tiny4", "--backend", "torch", "--device", "cpu", "--alg", "auto",
+                         "--task", task, "--operator", mode, "--online-check", "cpu",
+                         "--batch-sizes", "1,8", "--personalization", args.personalization if task == "ppr" else "uniform",
+                         *common, "--epsilon", str(epsilon)]
+                run_cli("cpu", name, "run", flags + ["--precisions", "fp64,fp32"], quality_root / task / mode / "fixed")
+                # A small CPU control exercises the switch at the first check;
+                # it does not claim to measure the large-graph GPU schedule.
+                cpu_boundary = args.fp32_switch_after or args.check_every
+                run_cli("cpu", f"{name}_fp32_switch", "run", flags + ["--start-precision", "fp32",
+                        "--switches", f"{cpu_boundary}:fp64"], quality_root / task / mode / "fp32_switch")
+                adaptive_groups("cpu", task, quality_root / task / mode / "adaptive_unscaled", name,
+                                flags, mode, "auto", quality=quality, cpu=True)
+            summary("cpu", "pr", quality_root / "pr", "spmv", "auto", "spmv", quality=quality)
+            for mode in ("spmm", "columnwise_spmv"):
+                summary("cpu", "ppr", quality_root / "ppr", mode, "auto", mode, quality=quality)
     if "gpu-smoke" in stages:
         for mode in ("spmv", "spmm"):
             add("gpu-smoke", "algorithms", f"algorithms_{mode}",
@@ -254,36 +345,39 @@ def build_plan(args):
             run_cli(stage, f"{stage}_{source['id']}_audit", "audit", source["selection"], root / "audit")
             modes = [("spmv", args.spmv_alg)] if stage == "pr" else [("spmm", args.spmm_alg), ("columnwise_spmv", args.spmv_alg)]
             checker = DEFAULT_SPMV if stage == "pr" else DEFAULT_SPMM
-            for mode, algorithm in modes:
-                flags = [*source["selection"], "--task", stage, "--operator", mode,
-                         "--backend", "flagsparse", "--device", args.device, "--alg", algorithm,
-                         "--batch-sizes", args.batch_sizes, "--personalization", args.personalization if stage == "ppr" else "uniform",
-                         "--online-check", "device", "--checker-alg", checker, *common]
-                variants = [
-                    ("fixed", ["--precisions", ",".join(PRECISIONS)]),
-                    ("scaled_fixed", ["--precisions", ",".join(LOW_PRECISIONS), "--scale", args.scale]),
-                    ("switch", ["--start-precision", args.start_precision, "--switches", args.switches]),
-                    ("scaled_switch", ["--start-precision", args.start_precision, "--switches", args.switches,
-                                       "--scale", args.scale]),
-                ]
-                for variant, options in variants:
-                    run_cli(stage, f"{stage}_{source['id']}_{mode}_{variant}", "run", flags + options, root / mode / variant)
-                for scaling, scale_flags in (("unscaled", []), ("scaled", ["--scale", args.scale])):
-                    adaptive_root = root / mode / f"adaptive_{scaling}"
-                    for policy in policies:
-                        run_cli(stage, f"{stage}_{source['id']}_{mode}_{scaling}_{policy}", "run",
-                                flags + adaptive_options(policy) + scale_flags, adaptive_root / policy)
-                    if len(policies) == 2:
-                        summary(stage, source["id"], adaptive_root, mode,
-                                baselines["spmm" if mode == "spmm" else "spmv"], f"{mode}_{scaling}_adaptive_cost_vs_error",
-                                policy="adaptive_error", precisions=("fp64",))
-            if stage == "pr":
-                summary(stage, source["id"], root, "spmv", baselines["spmv"], "spmv")
-            else:
-                summary(stage, source["id"], root, "spmm", baselines["spmm"], "spmm")
-                summary(stage, source["id"], root, "columnwise_spmv", baselines["spmv"], "columnwise_spmv")
+            for epsilon, quality in quality_groups:
+                quality_root = root / quality if quality else root
+                name = f"{stage}_{source['id']}_{quality + '_' if quality else ''}"
+                for mode, algorithm in modes:
+                    flags = [*source["selection"], "--task", stage, "--operator", mode,
+                             "--backend", "flagsparse", "--device", args.device, "--alg", algorithm,
+                             "--batch-sizes", args.batch_sizes, "--personalization", args.personalization if stage == "ppr" else "uniform",
+                             "--online-check", "device", "--checker-alg", checker, *common, "--epsilon", str(epsilon)]
+                    variants = [
+                        ("fixed", ["--precisions", ",".join(PRECISIONS)]),
+                        ("scaled_fixed", ["--precisions", ",".join(LOW_PRECISIONS), "--scale", args.scale]),
+                        ("switch", ["--start-precision", args.start_precision, "--switches", args.switches]),
+                        ("scaled_switch", ["--start-precision", args.start_precision, "--switches", args.switches,
+                                           "--scale", args.scale]),
+                        ("fp32_switch", ["--start-precision", "fp32", "--switches", f"{fp32_boundary}:fp64"]),
+                        ("scaled_fp32_switch", ["--start-precision", "fp32", "--switches", f"{fp32_boundary}:fp64",
+                                                "--scale", args.scale]),
+                    ]
+                    for variant, options in variants:
+                        run_cli(stage, f"{name}{mode}_{variant}", "run", flags + options, quality_root / mode / variant)
+                    for scaling, scale_flags in (("unscaled", []), ("scaled", ["--scale", args.scale])):
+                        adaptive_groups(stage, source["id"], quality_root / mode / f"adaptive_{scaling}",
+                                        f"{name}{mode}_{scaling}", flags + scale_flags, mode,
+                                        baselines["spmm" if mode == "spmm" else "spmv"], quality=quality)
+                if stage == "pr":
+                    summary(stage, source["id"], quality_root, "spmv", baselines["spmv"], "spmv", quality=quality)
+                else:
+                    summary(stage, source["id"], quality_root, "spmm", baselines["spmm"], "spmm", quality=quality)
+                    summary(stage, source["id"], quality_root, "columnwise_spmv", baselines["spmv"], "columnwise_spmv", quality=quality)
     return dict(schema_version=1, stage=args.stage, dry_run=args.dry_run, output=str(out),
-                sources=sources, baselines=baselines, adaptive_policies=list(policies), commands=commands,
+                sources=sources, baselines=baselines, adaptive_policies=list(policies),
+                adaptive_variants=adaptive_variants if policies else [], quality_levels=quality_levels,
+                quality_sweep=args.epsilons is not None, fp32_switch_after=fp32_boundary, commands=commands,
                 notes=["CPU stage always uses tiny4 and never evaluates the large graph manifest.",
                        "GPU smoke is product correctness/contract evidence, not steady-state performance.",
                        "Fixed-switch boundaries are aligned with K; all variants share query seed and checker.",
@@ -291,6 +385,12 @@ def build_plan(args):
                        "Adaptive runs report initial precision fp64; policy/decisions/precision_steps describe actual mixed-precision execution.",
                        "CPU adaptive candidates are fp32,fp64 only, with no GPU capability or performance claim.",
                        "Adaptive cost/error comparisons use the same operator and scale subtree to avoid ambiguous baselines.",
+                       "Each quality level contains the same precision/policy variants and its own summary roots; speedups never pool epsilon targets.",
+                       "The quality sweep retains 1e-6. --epsilon still selects one explicitly requested quality target.",
+                       "FP32-to-FP64 controls match the low-precision schedule's final FP64 boundary unless --fp32-switch-after explicitly overrides it.",
+                       f"FP32 GPU control boundary={fp32_boundary}; explicit override={args.fp32_switch_after is not None}. CPU switch smoke uses the first check unless explicitly overridden.",
+                       "Legacy full-probe and cached adaptive variants are separately labeled; cached candidates always receive fresh same-state error checks.",
+                       "Adaptive vs-legacy summaries include both policies, with the selected legacy policy explicitly named as baseline.",
                        "A list uses its first algorithm as explicit summary baseline; all uses the default named baseline.",
                        f"PPR personalization={args.personalization}; SpMM and columnwise SpMV share queries and stop the entire batch together.",
                        f"CLI algorithms/smoke/run use {args.device}; environment probe and GPU pytest use the runtime default device. Match visible devices when selecting a nondefault device.",
@@ -431,6 +531,8 @@ def collect(args):
     manifest = dict(schema_version=1, created_utc=datetime.now(timezone.utc).isoformat(), stage=args.stage,
                     dry_run=args.dry_run, status="PLANNED" if args.dry_run else "FAILED" if failures else "PASS",
                     failed_commands=failures, command_count=len(results), commands=results, sources=plan["sources"],
+                    quality_levels=plan.get("quality_levels", []), quality_sweep=plan.get("quality_sweep", False),
+                    adaptive_variants=plan.get("adaptive_variants", []), fp32_switch_after=plan.get("fp32_switch_after"),
                     archive=None if args.no_archive else "bundle.zip", artifacts=inventory,
                     notes=plan["notes"] + ["Artifact inventory excludes this manifest and bundle.zip.",
                                           "PASS describes collection commands; individual solver quality statuses remain in runner files."])

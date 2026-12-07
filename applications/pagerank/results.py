@@ -64,6 +64,46 @@ def create_output(path):
     return path
 
 
+def _probe_strategy(row):
+    if not str(row.get("policy_kind", "")).startswith("adaptive_"):
+        return None
+    return row.get("adaptive_probe_strategy") or (row.get("policy") or {}).get("probe_strategy", "legacy")
+
+
+def _policy_variant(row):
+    """Human-readable identity; the full policy and its hash remain available."""
+    kind = row.get("policy_kind")
+    policy = row.get("policy") or {}
+    if kind == "fixed_switch":
+        schedule = [f'{policy.get("start_precision", row.get("precision"))}@0']
+        schedule.extend(f'{s["precision"]}@{s["after_iterations"]}' for s in policy.get("switches", []))
+        return "fixed_switch:" + "->".join(schedule)
+    if str(kind).startswith("adaptive_"):
+        return f"{kind}:{_probe_strategy(row)}"
+    return kind
+
+
+def _finite_values(rows, field, *, default=None):
+    values = [r.get(field, default) for r in rows]
+    return [v for v in values if type(v) in (int, float) and math.isfinite(v)]
+
+
+def _median(rows, field, *, default=None):
+    values = _finite_values(rows, field, default=default)
+    return statistics.median(values) if values else None
+
+
+def _failure_class(members, eligible):
+    statuses = {r["status"] for r in members}
+    if statuses & {"ERROR", "OOM"}:
+        return "execution"
+    if statuses & {"MAX_ITER", "QUALITY_FAIL", "NONFINITE"}:
+        return "numerical"
+    if "UNSUPPORTED" in statuses:
+        return "unsupported"
+    return "none" if eligible else "incomplete_or_inconsistent"
+
+
 def aggregate(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -77,42 +117,82 @@ def aggregate(rows):
                  and math.isfinite(r["solve_wall_ms"]) and r["solve_wall_ms"] > 0]
         repeats = [r.get("repeat") for r in members]
         expected = first.get("expected_repeats")
+        # Case IDs normally encode these fields, but imported/corrupt records
+        # must not silently combine different targets or policy variants.
+        invariant_fields = (
+            "comparison_key", "graph_id", "graph_hash", "query_hash", "alpha", "epsilon_l1",
+            "backend", "device", "operator", "algorithm", "precision", "policy_kind", "policy",
+            "scale", "batch_size", "adaptive_probe_strategy", "code_identity",
+        )
+        inconsistent = [name for name in invariant_fields
+                        if any(r.get(name) != first.get(name) for r in members)]
         complete = (type(expected) is int and expected > 0 and len(good) == expected == len(members)
                     and all(type(i) is int for i in repeats) and set(repeats) == set(range(expected))
                     and all(r.get("expected_repeats") == expected for r in members)
                     and all(r.get("code_stable", True) for r in members)
-                    and len(times) == expected and bool(first.get("comparison_key")))
+                    and len(times) == expected and bool(first.get("comparison_key")) and not inconsistent)
+        epsilon, alpha = first.get("epsilon_l1"), first.get("alpha")
+        threshold = ((1 - alpha) * epsilon if type(epsilon) in (float, int)
+                     and type(alpha) in (float, int) and math.isfinite(epsilon)
+                     and math.isfinite(alpha) and epsilon > 0 and 0 <= alpha < 1 else None)
+        profile_fractions = [r["adaptive_profile_ms"] / r["solve_wall_ms"] for r in good
+                             if len(_finite_values([r], "adaptive_profile_ms"))
+                             and len(_finite_values([r], "solve_wall_ms")) and r["solve_wall_ms"] > 0]
         summaries.append({k: first.get(k) for k in (
             "comparison_key", "graph_id", "query_hash", "backend", "device", "operator",
             "algorithm", "precision", "policy_kind", "policy", "scale", "batch_size", "evidence",
-            "adaptive_available_candidates", "adaptive_unavailable_candidates")}
+            "epsilon_l1", "alpha", "adaptive_available_candidates", "adaptive_unavailable_candidates")}
             | {"run_id": run_id, "case_id": case_id, "passed": len(good),
                "attempted": len(members), "expected": expected, "eligible": complete,
+               "residual_threshold": threshold,
+               "policy_variant": _policy_variant(first),
+               "policy_identity": identity(first.get("policy") or {"kind": first.get("policy_kind")}),
+               "adaptive_probe_strategy": _probe_strategy(first),
+               "inconsistent_fields": inconsistent,
+               "failure_class": _failure_class(members, complete),
                "status_counts": {s: sum(r["status"] == s for r in members) for s in sorted({r["status"] for r in members})},
                "median_solve_ms": statistics.median(times) if times else None,
                "min_solve_ms": min(times) if times else None,
                "max_solve_ms": max(times) if times else None,
                "median_iterations": statistics.median([r["iterations"] for r in good]) if good else None,
-               "median_adaptive_profile_ms": statistics.median([r.get("adaptive_profile_ms", 0.0) for r in good]) if good else None,
-               "median_adaptive_decisions": statistics.median([r.get("adaptive_decision_count", 0) for r in good]) if good else None,
-               "max_l1_error": max((r.get("l1_error_max", 0) for r in good), default=None),
+               "median_adaptive_profile_ms": _median(good, "adaptive_profile_ms", default=0.0),
+               "median_adaptive_profile_fraction": statistics.median(profile_fractions) if profile_fractions else None,
+               "median_adaptive_decisions": _median(good, "adaptive_decision_count", default=0),
+               "median_adaptive_full_search_count": _median(good, "adaptive_full_search_count"),
+               "median_adaptive_guard_only_count": _median(good, "adaptive_guard_only_count"),
+               "median_adaptive_guard_escalation_count": _median(good, "adaptive_guard_escalation_count"),
+               "median_adaptive_probe_step_count": _median(good, "adaptive_probe_step_count"),
+               "median_adaptive_timed_probe_step_count": _median(good, "adaptive_timed_probe_step_count"),
+               "median_adaptive_reference_reuse_count": _median(good, "adaptive_reference_reuse_count"),
+               "max_l1_error": max(_finite_values(good, "l1_error_max"), default=None),
+               "max_observed_l1_error": max(_finite_values(members, "l1_error_max"), default=None),
+               "max_observed_rho_l1": max(_finite_values(members, "max_rho_l1"), default=None),
+               "max_observed_mass_error": max(_finite_values(members, "mass_error_max"), default=None),
                "speedup": None, "comparison_reason": "no eligible baseline"})
     return summaries
 
 
 def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, baseline_alg=None,
-                   baseline_policy="fixed"):
+                   baseline_policy="fixed", *, baseline_probe_strategy=None):
     if baseline_policy not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost"}:
         raise ValueError("unknown baseline policy")
+    if baseline_probe_strategy not in {None, "legacy", "cached"}:
+        raise ValueError("unknown baseline probe strategy")
+    if baseline_probe_strategy is not None and not baseline_policy.startswith("adaptive_"):
+        raise ValueError("baseline probe strategy requires an adaptive baseline policy")
     for row in summaries:
         row["speedup"] = None
         row.pop("baseline_case", None)
         row.pop("baseline_policy", None)
+        row.pop("baseline_probe_strategy", None)
+        row.pop("baseline_policy_variant", None)
         if not row["eligible"]:
             row["comparison_reason"] = "not all registered repetitions passed"
             continue
         matches = [b for b in summaries if b["eligible"] and b["comparison_key"] == row["comparison_key"]
+                   and b.get("epsilon_l1") == row.get("epsilon_l1") and b.get("alpha") == row.get("alpha")
                    and b["precision"] == baseline_precision and b["policy_kind"] == baseline_policy
+                   and (baseline_probe_strategy is None or _probe_strategy(b) == baseline_probe_strategy)
                    and b["operator"] == (baseline_mode or row["operator"])
                    and (b["algorithm"] == baseline_alg if baseline_alg else
                         (b["algorithm"] == row["algorithm"] if not baseline_mode else True))]
@@ -126,6 +206,8 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
         row["speedup"] = baseline["median_solve_ms"] / row["median_solve_ms"]
         row["baseline_case"] = baseline["case_id"]
         row["baseline_policy"] = baseline_policy
+        row["baseline_probe_strategy"] = _probe_strategy(baseline)
+        row["baseline_policy_variant"] = baseline.get("policy_variant")
         row["comparison_reason"] = "same problem/quality/checker/environment; all repetitions passed"
         if row["backend"] != "flagsparse":
             row["comparison_reason"] += "; CPU diagnostic only"
@@ -133,12 +215,13 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
 
 
 def summarize(input_dir, output_dir, *, baseline_precision="fp32", baseline_mode=None,
-              baseline_alg=None, baseline_policy="fixed", plots=False):
+              baseline_alg=None, baseline_policy="fixed", plots=False, baseline_probe_strategy=None):
     paths = sorted(Path(input_dir).rglob("application.jsonl"))
     if not paths:
         raise ValueError("no application.jsonl found")
     rows = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    summaries = pair_summaries(aggregate(rows), baseline_precision, baseline_mode, baseline_alg, baseline_policy)
+    summaries = pair_summaries(aggregate(rows), baseline_precision, baseline_mode, baseline_alg, baseline_policy,
+                               baseline_probe_strategy=baseline_probe_strategy)
     if not summaries:
         raise ValueError("no solve records (operator smoke is not application performance)")
     out = create_output(output_dir)
@@ -146,13 +229,15 @@ def summarize(input_dir, output_dir, *, baseline_precision="fp32", baseline_mode
     write_json(out / "summary.json", {"source_files": [str(p.resolve()) for p in paths], "cases": summaries})
     text = ["# PageRank results", "", "Times are complete solve wall times. CPU runs are diagnostics only.",
             "Failed or incomplete repetitions never receive a speedup.", "",
+            "Each quality target is compared separately. Numerical failures (MAX_ITER/QUALITY_FAIL/NONFINITE) are distinguished from execution errors.", "",
+            f"Baseline: precision={baseline_precision}, policy={baseline_policy}, probe_strategy={baseline_probe_strategy or 'unspecified'}.", "",
             "Adaptive rows use FP64 as the initial precision; policy and decision traces describe the actual precision schedule.", "",
-            "| Graph | Operator | Algorithm | Policy | Initial/fixed precision | Scale | B | Passed/attempted | Median ms | Speedup |",
-            "|---|---|---|---|---|---:|---:|---:|---:|---:|"]
+            "| Graph | Epsilon L1 | Operator | Algorithm | Policy variant | Initial/fixed precision | Scale | B | Passed/attempted | Failure class | Median ms | Speedup |",
+            "|---|---:|---|---|---|---|---:|---:|---:|---|---:|---:|"]
     for r in summaries:
         ms = f'{r["median_solve_ms"]:.6g}' if r["median_solve_ms"] is not None else "N/A"
         sp = f'{r["speedup"]:.4g}' if r["speedup"] is not None else "N/A"
-        text.append(f'| {r["graph_id"]} | {r["operator"]} | {r["algorithm"]} | {r["policy_kind"]} | {r["precision"]} | {r["scale"]} | {r["batch_size"]} | {r["passed"]}/{r["attempted"]} | {ms} | {sp} |')
+        text.append(f'| {r["graph_id"]} | {r["epsilon_l1"]} | {r["operator"]} | {r["algorithm"]} | {r["policy_variant"]} | {r["precision"]} | {r["scale"]} | {r["batch_size"]} | {r["passed"]}/{r["attempted"]} | {r["failure_class"]} | {ms} | {sp} |')
     (out / "summary.md").write_text("\n".join(text) + "\n", encoding="utf-8")
     if plots:
         _plot(paths, summaries, out)
@@ -167,16 +252,27 @@ def _plot(paths, summaries, out):
     if valid:
         fig, ax = plt.subplots(figsize=(max(7, min(18, len(valid) * 0.6)), 5))
         ax.bar(range(len(valid)), [r["median_solve_ms"] for r in valid])
-        ax.set_xticks(range(len(valid)), [f'{r["graph_id"]}\n{r["operator"]}/{r["policy_kind"]}/{r["precision"]}\nB={r["batch_size"]}, s={r["scale"]}' for r in valid], rotation=60, ha="right")
+        ax.set_xticks(range(len(valid)), [f'{r["graph_id"]}\n{r["operator"]}/{r["policy_variant"]}/{r["precision"]}\nB={r["batch_size"]}, s={r["scale"]}, eps={r["epsilon_l1"]}' for r in valid], rotation=60, ha="right")
         ax.set_ylabel("Complete solve time (ms), median")
         fig.tight_layout()
         fig.savefig(out / "solve_times.png", dpi=180)
         fig.savefig(out / "solve_times.svg")
         plt.close(fig)
     traces = defaultdict(list)
+    trace_labels = {}
+    case_labels = {(r["run_id"], r["case_id"]):
+                   f'{r["graph_id"]}/{r["operator"]}/{r["policy_variant"]}/{r["precision"]}; '
+                   f'B={r["batch_size"]}, s={r["scale"]}, eps={r["epsilon_l1"]}'
+                   for r in summaries}
     for path in paths:
         trace_path = path.parent / "checkpoints.jsonl"
         if trace_path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    label = case_labels.get((row.get("run_id"), row.get("case_id")))
+                    if label:
+                        trace_labels[(str(path), row["case_id"])] = label
             for line in trace_path.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
                 if row.get("repeat") == 0 and row.get("max_rho_l1") is not None:
@@ -185,7 +281,8 @@ def _plot(paths, summaries, out):
         fig, ax = plt.subplots(figsize=(9, 5))
         for key, points in traces.items():
             points.sort(key=lambda p: p["iteration"])
-            ax.semilogy([p["iteration"] for p in points], [max(p["max_rho_l1"], 1e-18) for p in points], label=key[1][:12])
+            ax.semilogy([p["iteration"] for p in points], [max(p["max_rho_l1"], 1e-18) for p in points],
+                        label=trace_labels.get(key, key[1][:12]))
         ax.set(xlabel="Completed iterations", ylabel="Original-problem L1 residual")
         if len(traces) <= 12:
             ax.legend(fontsize="small")

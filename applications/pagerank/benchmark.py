@@ -63,6 +63,14 @@ def parser():
         p.add_argument("--adaptive-theta", type=float, help="per-column one-step error / original residual budget")
         p.add_argument("--adaptive-probe-repeats", type=int, help="same-state full-step samples per candidate")
         p.add_argument("--adaptive-horizon", type=int, help="switch-cost amortization horizon; default check_every")
+        p.add_argument("--adaptive-probe-strategy", choices=["legacy", "cached"],
+                       help="legacy probes all candidates each check; cached reuses timings with fresh error guards")
+        p.add_argument("--adaptive-probe-interval", type=int,
+                       help="cached full-search interval in completed iterations; multiple of check_every")
+        p.add_argument("--adaptive-timing-refresh-interval", type=int,
+                       help="cached timing age in completed iterations before remeasurement; default 50")
+        p.add_argument("--adaptive-min-gain", type=float,
+                       help="minimum relative cost improvement before leaving a feasible current mode; default 0")
         p.add_argument("--online-check", choices=["cpu", "device"])
         p.add_argument("--checker-alg", help="one fixed FP64 algorithm; independent of --alg")
         p.add_argument("--reference-epsilon", type=float)
@@ -80,6 +88,8 @@ def parser():
     p.add_argument("--baseline-mode", choices=["spmv", "spmm", "columnwise_spmv"])
     p.add_argument("--baseline-alg")
     p.add_argument("--baseline-policy", default="fixed", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost"])
+    p.add_argument("--baseline-probe-strategy", choices=["legacy", "cached"],
+                   help="disambiguate adaptive baseline variants")
     p.add_argument("--plots", action="store_true", help="export PNG/SVG using matplotlib")
     return root
 
@@ -144,6 +154,10 @@ def configuration(args):
         "candidates": args.adaptive_candidates.split(",") if args.adaptive_candidates is not None else None,
         "theta": args.adaptive_theta, "probe_repeats": args.adaptive_probe_repeats,
         "horizon": args.adaptive_horizon,
+        "probe_strategy": args.adaptive_probe_strategy,
+        "probe_interval": args.adaptive_probe_interval,
+        "timing_refresh_interval": args.adaptive_timing_refresh_interval,
+        "min_gain": args.adaptive_min_gain,
     }
     for key, value in adaptive_options.items():
         if value is not None:
@@ -418,6 +432,16 @@ def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_recor
                        adaptive_decision_count=len(result.decisions),
                        adaptive_available_candidates=list(modes),
                        adaptive_unavailable_candidates=unavailable)
+            row.update(
+                adaptive_probe_strategy=policy.probe_strategy,
+                adaptive_full_search_count=sum(d.get("probe_scope", "full") in ("full", "guard_escalated")
+                                               for d in result.decisions),
+                adaptive_guard_only_count=sum(d.get("probe_scope") == "current_only" for d in result.decisions),
+                adaptive_guard_escalation_count=sum(d.get("probe_scope") == "guard_escalated" for d in result.decisions),
+                adaptive_probe_step_count=sum(d.get("probe_step_count", 0) for d in result.decisions),
+                adaptive_timed_probe_step_count=sum(d.get("timed_probe_step_count", 0) for d in result.decisions),
+                adaptive_reference_reuse_count=sum(bool(d.get("reference_reused")) for d in result.decisions),
+            )
         # Count formal steps only; candidate probes are never iterations.
         used, last, active = {}, 0, precision
         for change in result.switches:
@@ -660,7 +684,8 @@ def main(argv=None):
         if args.command == "summarize":
             rows = summarize(args.input, args.output, baseline_precision=args.baseline_precision,
                              baseline_mode=args.baseline_mode, baseline_alg=args.baseline_alg,
-                             baseline_policy=args.baseline_policy, plots=args.plots)
+                             baseline_policy=args.baseline_policy, plots=args.plots,
+                             baseline_probe_strategy=args.baseline_probe_strategy)
             print(f"summarized {len(rows)} cases in {args.output}")
             return 0
         if args.command == "algorithms":

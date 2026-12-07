@@ -19,8 +19,8 @@ sbatch [Slurm options] tools/run_cuda_tests.sbatch [wrapper options] -- [test ar
 Wrapper options:
   --repo PATH       Repository (default: FLAGSPARSE_REPO, current repo, submission directory)
   --image PATH      Image (default: $HOME/run/images/flagtree.sif)
-  --venv PATH       Venv (default: FLAGSPARSE_VENV, then active VIRTUAL_ENV)
-                    Required explicitly when neither environment variable is set
+  --venv PATH       Venv (default: FLAGSPARSE_VENV, then active VIRTUAL_ENV,
+                    then /data/home/scwb320/run/gcx/vpy)
   --libcuda PATH    Triton libcuda directory (default: /usr/local/cuda/compat/lib.real)
   --entry PATH      Python entry relative to repo (default: run_flagsparse_pytest.py)
   --help           Show this help; no container or tests started
@@ -49,7 +49,8 @@ else
     repo=${SLURM_SUBMIT_DIR:-$PWD}
 fi
 image=${FLAGSPARSE_IMAGE:-$HOME/run/images/flagtree.sif}
-venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-}}
+# Keep the original cluster default when invoked from an unactivated host shell.
+venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-/data/home/scwb320/run/gcx/vpy}}
 libcuda=${FLAGSPARSE_LIBCUDA:-/usr/local/cuda/compat/lib.real}
 llvm_env=${FLAGSPARSE_LLVM_ENV:-/data/home/scwb320/run/soft/llvm/env.sh}
 entry=run_flagsparse_pytest.py
@@ -71,7 +72,7 @@ while (($#)); do
     esac
 done
 
-[[ -n "$venv" ]] || die "Specify --venv or activate a virtual environment (FLAGSPARSE_VENV/VIRTUAL_ENV is unset)"
+[[ -n "$venv" ]] || die "--venv must name a virtual environment"
 [[ -d "$repo" ]] || die "Repository does not exist: $repo"
 repo=$(cd "$repo" && pwd -P)
 [[ -f "$repo/run_flagsparse_pytest.py" ]] || die "Not a FlagSparse repository: $repo"

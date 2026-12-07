@@ -3160,6 +3160,15 @@ def _flagsparse_spmm_csr_run_impl(
             meta["transpose_strategy"] = (
                 "run_csr_rebuild" if op_name != "non" else "none"
             )
+        elif (_is_rocm_runtime()
+              and algorithm.name in ("alpha_alg1_tle_opt", "alpha_alg1_tle_opt2")
+              and route_meta.get("physical_wave_size") == 64):
+            # HCU Alpha uses the legacy registry path. Preserve its execution
+            # metadata without replacing the public op or full-run timings.
+            meta.update({key: route_meta[key] for key in (
+                "execution_path", "launch_version", "uses_tle", "uses_tle_raw",
+                "hardware_validation", "physical_wave_size", "num_warps",
+                "num_stages", "shared_bytes") if key in route_meta})
         if timing:
             meta["process_gpu_ms"] = process_gpu_ms
             meta["compute_ms"] = route_meta.get("compute_ms")

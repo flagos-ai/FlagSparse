@@ -65,30 +65,43 @@ def select_candidate(policy, reports, current_precision):
     current = next((report for report in feasible if report["precision"] == current_precision), None)
     if current is not None and current["cost_ms_per_iteration"] <= best["cost_ms_per_iteration"]:
         return current_precision, False, "current_feasible_no_positive_gain"
+    if current is not None and policy.min_gain > 0:
+        gain = current["cost_ms_per_iteration"] - best["cost_ms_per_iteration"]
+        if gain < policy.min_gain * current["cost_ms_per_iteration"]:
+            return current_precision, False, "current_feasible_below_min_gain"
     return best["precision"], False, "minimum_amortized_cost"
 
 
 def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangling,
-                     config, iterations, rho_l1_by_column):
-    """Probe all modes on the same accepted state in original probability units.
+                     config, iterations, rho_l1_by_column, reference=None,
+                     timing_cache=None, full_search=True):
+    """Probe fresh errors on one accepted state; optionally reuse timing only.
 
-    C measures only state conversion and next-state allocation. T starts with
-    that already converted state, and includes RHS packing/casting, product,
-    dangling reduction and vector update. Every repeated step starts from the
-    same state; errors use the per-column maximum across repeats, times medians.
+    Legacy probes every candidate ``probe_repeats`` times. Cached mode refreshes
+    timing estimates on expiry, but always executes at least one fresh step per
+    examined candidate. Between full searches it checks the current precision;
+    a failed guard immediately expands to every candidate on this same state.
+    ``reference`` must be the independent FP64 map from this checkpoint's check.
+    The solver owns the timing cache and resets it at the start of every solve.
     """
     import torch
 
     remaining = config.max_iter - iterations
     if remaining <= 0:
         raise ValueError("adaptive probing requires at least one remaining iteration")
+    if current_precision not in policy.candidates:
+        raise ValueError("current precision must be an adaptive candidate")
+    cached = policy.probe_strategy == "cached"
+    cache = timing_cache if timing_cache is not None else {}
     horizon = min(policy.horizon or config.check_every, remaining)
-    try:
-        reference = checker.reference_step(state, scale=config.scale)
-    except Exception as exc:
-        if hasattr(exc, "add_note"):
-            exc.add_note(f"adaptive reference_step at checkpoint={iterations}")
-        raise
+    reference_reused = reference is not None
+    if reference is None:
+        try:
+            reference = checker.reference_step(state, scale=config.scale)
+        except Exception as exc:
+            if hasattr(exc, "add_note"):
+                exc.add_note(f"adaptive reference_step at checkpoint={iterations}")
+            raise
     if (not torch.is_tensor(reference) or reference.dtype != torch.float64
             or reference.shape != state.shape or reference.device != state.device):
         raise ValueError("reference_step must return a same-shape/device FP64 tensor in probability units")
@@ -104,21 +117,39 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
         raise ValueError("adaptive probes require finite, nonnegative residuals for every column")
     budgets = tuple(policy.theta * value for value in rho)
     reference_finite = torch.isfinite(reference).all(dim=0)
-    reports = []
-    for name in policy.candidates:
+
+    def refresh(key):
+        entry = cache.get(key)
+        return (not cached or entry is None or iterations < entry["iteration"]
+                or iterations - entry["iteration"] >= policy.timing_refresh_interval)
+
+    def probe(name):
         mode = modes[name]
+        step_key, switch_key = ("step", name), ("switch", current_precision, name)
+        refresh_step = refresh(step_key)
+        refresh_switch = name != current_precision and refresh(switch_key)
+        repeats = policy.probe_repeats if refresh_step or refresh_switch else 1
         errors, step_times, switch_times = [], [], []
-        for repeat in range(policy.probe_repeats):
+        for repeat in range(repeats):
             try:
                 if name == current_precision:
                     trial_state, trial_next = state, torch.empty_like(state)
-                    switch_ms = 0.0
-                else:
+                    # Retaining a mode incurs no precision-switch cost.
+                    if not cached:
+                        switch_times.append(0.0)
+                elif refresh_switch:
                     (trial_state, trial_next), switch_ms = measure_ms(
                         lambda: switch_buffers(state, mode), state.device)
-                _, step_ms = measure_ms(
-                    lambda: iteration_step(trial_state, trial_next, mode, dangling,
-                                           alpha=config.alpha, scale=config.scale), state.device)
+                    switch_times.append(switch_ms)
+                else:
+                    trial_state, trial_next = switch_buffers(state, mode)
+                action = lambda: iteration_step(trial_state, trial_next, mode, dangling,
+                                                alpha=config.alpha, scale=config.scale)
+                if refresh_step:
+                    _, step_ms = measure_ms(action, state.device)
+                    step_times.append(step_ms)
+                else:
+                    action()
             except Exception as exc:
                 if hasattr(exc, "add_note"):
                     exc.add_note(f"adaptive candidate={name}, checkpoint={iterations}, probe_repeat={repeat}")
@@ -128,13 +159,25 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
                       & reference_finite & torch.isfinite(eta))
             eta = torch.where(finite, eta, torch.full_like(eta, math.inf))
             errors.append(tuple(float(value) for value in eta.reshape(-1).cpu().tolist()))
-            step_times.append(step_ms)
-            switch_times.append(switch_ms)
         eta = [max(values[column] for values in errors) for column in range(columns)]
         finite = all(math.isfinite(value) for value in eta)
         feasible_columns = [math.isfinite(value) and value <= budget for value, budget in zip(eta, budgets)]
-        step_ms, switch_ms = statistics.median(step_times), statistics.median(switch_times)
-        reports.append(dict(
+        if refresh_step:
+            step_entry = dict(ms=statistics.median(step_times), iteration=iterations)
+            if cached:
+                cache[step_key] = step_entry
+        else:
+            step_entry = cache[step_key]
+        if name == current_precision:
+            switch_entry = dict(ms=0.0, iteration=iterations)
+        elif refresh_switch:
+            switch_entry = dict(ms=statistics.median(switch_times), iteration=iterations)
+            if cached:
+                cache[switch_key] = switch_entry
+        else:
+            switch_entry = cache[switch_key]
+        step_ms, switch_ms = step_entry["ms"], switch_entry["ms"]
+        return dict(
             precision=name, eta_l1_by_column=eta, max_eta_l1=max(eta), finite=finite,
             feasible_by_column=feasible_columns, feasible=all(feasible_columns),
             reject_reason=None if all(feasible_columns) else "nonfinite" if not finite else "error_budget",
@@ -142,12 +185,34 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
             cost_ms_per_iteration=step_ms + switch_ms / horizon,
             step_samples_ms=step_times, switch_samples_ms=switch_times,
             eta_samples_l1_by_column=[list(values) for values in errors],
-        ))
-        # No trial iterate is carried into the accepted trajectory or next mode.
-        del trial_state, trial_next
+            probe_step_count=repeats, timed_probe_step_count=len(step_times),
+            step_timing_source="measured" if refresh_step else "cached",
+            switch_timing_source="current_no_switch" if name == current_precision else
+                                 "measured" if refresh_switch else "cached",
+            step_timing_iteration=step_entry["iteration"],
+            switch_timing_iteration=switch_entry["iteration"],
+        )
+
+    scope = "full"
+    by_name = {}
+    if cached and not full_search:
+        by_name[current_precision] = probe(current_precision)
+        if by_name[current_precision]["feasible"]:
+            scope = "current_only"
+        else:
+            scope = "guard_escalated"
+    if scope != "current_only":
+        for name in policy.candidates:
+            if name not in by_name:
+                by_name[name] = probe(name)
+    # Preserve the declared precision order for the error-first policy even
+    # when the current guard was probed first before emergency expansion.
+    reports = [by_name[name] for name in policy.candidates if name in by_name]
     selected, fallback, reason = select_candidate(policy, reports, current_precision)
-    selected_report = next(report for report in reports if report["precision"] == selected)
-    current_report = next(report for report in reports if report["precision"] == current_precision)
+    if scope == "current_only":
+        reason = "current_feasible_between_full_searches"
+    selected_report = by_name[selected]
+    current_report = by_name[current_precision]
     gain = (current_report["cost_ms_per_iteration"] - selected_report["cost_ms_per_iteration"]
             if current_report["feasible"] else None)
     return dict(
@@ -156,5 +221,9 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
         fallback=fallback, selection_reason=reason, theta=policy.theta,
         rho_l1_by_column=list(rho), error_budget_l1_by_column=list(budgets),
         horizon=horizon, remaining_iterations=remaining, candidates=reports,
-        estimated_gain_ms_per_iteration=gain,
+        estimated_gain_ms_per_iteration=gain, min_gain=policy.min_gain,
+        probe_strategy=policy.probe_strategy, probe_scope=scope,
+        reference_reused=reference_reused,
+        probe_step_count=sum(report["probe_step_count"] for report in reports),
+        timed_probe_step_count=sum(report["timed_probe_step_count"] for report in reports),
     )

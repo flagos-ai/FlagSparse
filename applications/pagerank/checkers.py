@@ -57,6 +57,34 @@ class CPUResidualChecker:
             # of the initial state, NumPy storage and all checker work buffers.
             return torch.tensor(mapped, dtype=torch.float64, device=state.device)
 
+    def evaluate_with_reference(self, state, *, scale=1.0):
+        """Check and return the same FP64 map, owning independent tensor storage.
+
+        No state is cached on the checker: this result is only valid for this
+        call's accepted state, and the solver passes it to that checkpoint's
+        probes. CPU/GPU transfers remain inside the caller's solve timer.
+        """
+        import numpy as np
+        import torch
+        from .reference import _step
+
+        _validate_number(scale, "scale")
+        if (not torch.is_tensor(state) or not state.is_floating_point()
+                or tuple(state.shape) != tuple(np.asarray(self._queries.V64).shape)):
+            raise ValueError("state must be a real floating tensor matching the original queries")
+        with torch.no_grad():
+            probabilities = state.detach().double().cpu().numpy() / scale
+            # Keep the exact arithmetic grouping of evaluate(), not merely an
+            # algebraically equivalent update: the residual protocol is shared
+            # with legacy/fixed policies and its comparison key must stay valid.
+            mapped = _step(probabilities, self._graph,
+                           np.asarray(self._queries.V64, dtype=np.float64), self._alpha)
+            rho = np.atleast_1d(np.abs(mapped - probabilities).sum(axis=0))
+            finite = np.atleast_1d(np.isfinite(probabilities).all(axis=0)) & np.isfinite(rho)
+            values = tuple(float(x) if ok else math.inf for x, ok in zip(rho, finite))
+            observation = ResidualObservation(values, max(values), all(math.isfinite(x) for x in values))
+            return observation, torch.tensor(mapped, dtype=torch.float64, device=state.device)
+
 
 class TorchResidualChecker:
     """Evaluate original P64 on the state's device using an independent product.
@@ -128,3 +156,10 @@ class TorchResidualChecker:
             # Only O(B) data is read back; the result is ready for a host branch.
             values = tuple(float(x) for x in residuals.reshape(-1).cpu().tolist())
         return ResidualObservation(values, max(values), all(math.isfinite(x) for x in values))
+
+    def evaluate_with_reference(self, state, *, scale=1.0):
+        """Use one FP64 product for both residual and this checkpoint's probes."""
+        observation = self.evaluate(state, scale=scale)
+        # evaluate has just populated _out. The clone must survive later calls
+        # and cannot alias this checker's mutable product/work buffers.
+        return observation, self._out.clone()
