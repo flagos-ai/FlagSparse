@@ -70,6 +70,10 @@ def _parse_args() -> argparse.Namespace:
         default="benchmark_results",
         help="Directory to write logs and generated CSV artifacts.",
     )
+    parser.add_argument("--require-flagtree", action="store_true",
+                        help="Require the current Python environment's FlagTree before CUDA/HIP benchmarks.")
+    parser.add_argument("--expected-triton-version",
+                        help="Expected Triton major.minor, e.g. 3.6; enables the FlagTree check.")
     return parser.parse_args()
 
 
@@ -256,6 +260,8 @@ def _gpu_metadata() -> Dict[str, object]:
     metadata: Dict[str, object] = {
         "platform": platform.platform(),
         "python": sys.version,
+        "executable": sys.executable,
+        "prefix": sys.prefix,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
     try:
@@ -314,6 +320,15 @@ def main() -> int:
     (results_dir / "metadata.json").write_text(
         json.dumps(metadata, indent=2), encoding="utf-8"
     )
+    if args.require_flagtree or args.expected_triton_version:
+        check = ["tools/ci/check_gpu_environment.py", "--require-gpu", "--require-flagtree",
+                 "--expected-python-prefix", sys.prefix,
+                 "--metadata", str(results_dir / "compiler_environment.json")]
+        if args.expected_triton_version:
+            check.extend(("--expected-triton-version", args.expected_triton_version))
+        result = _run_command("compiler_preflight", check, results_dir / "compiler_environment.log")
+        if result:
+            return result
 
     failures: List[Dict[str, object]] = []
     for name, argv in commands:

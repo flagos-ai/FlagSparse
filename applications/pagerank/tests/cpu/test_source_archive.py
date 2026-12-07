@@ -6,6 +6,13 @@ import pytest
 from applications.pagerank import benchmark
 
 
+def test_kernel_hash_is_part_of_run_identity_and_stability():
+    before = dict(commit="unversioned", tracked_patch_sha256="same",
+                  application_source_hash="same", operator_source_hash="kernel_v1")
+    after = {**before, "operator_source_hash": "kernel_v2"}
+    assert benchmark.snapshot_identity(before) != benchmark.snapshot_identity(after)
+
+
 def test_source_archive_contains_exact_snapshotted_bytes(tmp_path, monkeypatch):
     source = tmp_path / "project"
     source.mkdir()

@@ -71,12 +71,12 @@ validate-wheel:
 	$(PYTHON) tools/ci/check_installed_wheel.py --expected-version $(EXPECTED_VERSION)
 
 test-ci:
-	pytest tests/ci -q
+	$(PYTHON) -m pytest tests/ci -q
 
 smoke: test-ci
 
 triton-smoke:
-	FLAGSPARSE_TRITON_SMOKE=1 pytest tests/ci -q
+	FLAGSPARSE_TRITON_SMOKE=1 $(PYTHON) -m pytest tests/ci -q
 
 gpu-env-check:
 	$(PYTHON) tools/ci/check_gpu_environment.py --require-cuda

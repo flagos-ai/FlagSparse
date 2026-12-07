@@ -6,10 +6,28 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import venv
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 LAUNCHER = REPO_ROOT / "tools" / "run_pagerank_experiments.py"
+
+
+def test_launched_plan_children_stay_in_actual_virtual_environment(tmp_path):
+    root = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(root)
+    python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    output = tmp_path / "plan"
+    result = subprocess.run([str(python), str(LAUNCHER), "--stage", "gpu-smoke",
+                             "--output", str(output), "--dry-run", "--no-archive"],
+                            cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads((output / "commands.json").read_text(encoding="utf-8"))
+    interpreters = {c["argv"][0] for c in plan["commands"]}
+    assert interpreters == {str(python)}
+    child = subprocess.run([interpreters.pop(), "-c", "import sys; print(sys.prefix)"],
+                           capture_output=True, text=True, check=True)
+    assert Path(child.stdout.strip()) == root
 
 
 def test_launcher_help_from_unrelated_cwd_overrides_shadow_package(tmp_path):

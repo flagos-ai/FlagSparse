@@ -49,4 +49,4 @@ jobs:
         run: python tools/ci/check_installed_wheel.py --expected-version auto
 
       - name: Run triton smoke tests
-        run: FLAGSPARSE_TRITON_SMOKE=1 pytest tests/ci -q
+        run: FLAGSPARSE_TRITON_SMOKE=1 python -m pytest tests/ci -q

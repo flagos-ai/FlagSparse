@@ -83,6 +83,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", default="auto", choices=["auto", "hip", "dcu", *backend_choices()])
     parser.add_argument("--dry-run", action="store_true", help="Print the resolved command without requiring or executing a GPU runtime.")
+    parser.add_argument("--require-flagtree", action="store_true", help="Require this Python environment's FlagTree before CUDA/HIP tests.")
+    parser.add_argument("--expected-triton-version", help="Optional expected Triton major.minor, e.g. 3.6; enables the FlagTree check.")
     parser.add_argument(
         "--phase", choices=("accuracy", "benchmark", "both"), default="accuracy"
     )
@@ -162,12 +164,18 @@ def main() -> int:
             check = [sys.executable, str(ROOT / "tools/ci/check_gpu_environment.py"),
                      "--require-hip" if suite["backend"] == "rocm" else "--require-cuda",
                      "--require-triton"]
+            if args.require_flagtree or args.expected_triton_version:
+                check.extend(("--require-flagtree", "--expected-python-prefix", sys.prefix))
+                if args.expected_triton_version:
+                    check.extend(("--expected-triton-version", args.expected_triton_version))
             if args.results_dir:
                 name = "gpu_environment.json" if len(gpu_ids) == 1 else f"gpu_environment_{gpu_id}.json"
                 check.extend(("--metadata", str(Path(args.results_dir) / name)))
             result = subprocess.run(check, cwd=ROOT, env=child_env, check=False)
             if result.returncode:
                 return result.returncode
+    elif args.require_flagtree or args.expected_triton_version:
+        parser.error("--require-flagtree/--expected-triton-version preflight currently supports CUDA/HIP profiles only")
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
 
 

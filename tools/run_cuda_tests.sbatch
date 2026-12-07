@@ -19,7 +19,8 @@ sbatch [Slurm options] tools/run_cuda_tests.sbatch [wrapper options] -- [test ar
 Wrapper options:
   --repo PATH       Repository (default: FLAGSPARSE_REPO, current repo, submission directory)
   --image PATH      Image (default: $HOME/run/images/flagtree.sif)
-  --venv PATH       Venv (default: /data/home/scwb320/run/gcx/vpy)
+  --venv PATH       Venv (default: FLAGSPARSE_VENV, then active VIRTUAL_ENV)
+                    Required explicitly when neither environment variable is set
   --libcuda PATH    Triton libcuda directory (default: /usr/local/cuda/compat/lib.real)
   --entry PATH      Python entry relative to repo (default: run_flagsparse_pytest.py)
   --help           Show this help; no container or tests started
@@ -48,7 +49,7 @@ else
     repo=${SLURM_SUBMIT_DIR:-$PWD}
 fi
 image=${FLAGSPARSE_IMAGE:-$HOME/run/images/flagtree.sif}
-venv=${FLAGSPARSE_VENV:-/data/home/scwb320/run/gcx/vpy}
+venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-}}
 libcuda=${FLAGSPARSE_LIBCUDA:-/usr/local/cuda/compat/lib.real}
 llvm_env=${FLAGSPARSE_LLVM_ENV:-/data/home/scwb320/run/soft/llvm/env.sh}
 entry=run_flagsparse_pytest.py
@@ -70,6 +71,7 @@ while (($#)); do
     esac
 done
 
+[[ -n "$venv" ]] || die "Specify --venv or activate a virtual environment (FLAGSPARSE_VENV/VIRTUAL_ENV is unset)"
 [[ -d "$repo" ]] || die "Repository does not exist: $repo"
 repo=$(cd "$repo" && pwd -P)
 [[ -f "$repo/run_flagsparse_pytest.py" ]] || die "Not a FlagSparse repository: $repo"
@@ -187,13 +189,15 @@ if [[ -z "${VIRTUAL_ENV:-}" || ! "$VIRTUAL_ENV" -ef "$venv" ||
 fi
 {
     printf 'Python=%s\nTRITON_LIBCUDA_PATH=%s\nCUDA_VISIBLE_DEVICES=%s\n' \
-        "$(command -v python)" "$TRITON_LIBCUDA_PATH" "${CUDA_VISIBLE_DEVICES-<unset>}"
+        "$python_command" "$TRITON_LIBCUDA_PATH" "${CUDA_VISIBLE_DEVICES-<unset>}"
     printf 'LLVM_ENV=%s (%s)\n' "$llvm_env" "$llvm_env_status"
     if [[ -n ${CLANG:-} ]]; then printf 'CLANG=%s\n' "$CLANG"; fi
-    python --version
-    printf 'Command:'; printf ' %q' python "$entry" "$@"; printf '\n'
+    "$python_command" --version
+    printf 'Command:'; printf ' %q' "$python_command" "$entry" "$@"; printf '\n'
 } | tee "$job_dir/launch.txt"
+"$python_command" tools/ci/check_gpu_environment.py --require-cuda --require-flagtree \
+    --metadata "$job_dir/gpu_environment.json" 2>&1 | tee "$job_dir/environment.log"
 # pipefail preserves the Python exit status while keeping a per-job log.
 # Accuracy statuses must still be read from the runner's JSON/CSV reports.
-python "$entry" "$@" 2>&1 | tee "$job_dir/test.log"
+"$python_command" "$entry" "$@" 2>&1 | tee "$job_dir/test.log"
 CONTAINER

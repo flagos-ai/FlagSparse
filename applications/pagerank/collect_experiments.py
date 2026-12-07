@@ -44,6 +44,7 @@ def parser():
     p.add_argument("--spmv-alg", default=DEFAULT_SPMV)
     p.add_argument("--spmm-alg", default=DEFAULT_SPMM)
     p.add_argument("--device", default="cuda:0")
+    p.add_argument("--expected-triton-version", help="GPU stages require current-environment FlagTree; optionally pin its actual Triton series, e.g. 3.6")
     p.add_argument("--repeat", type=int, default=5)
     p.add_argument("--batch-sizes", default="1,8,32")
     p.add_argument("--personalization", choices=["seed", "random"], default="seed", help="PPR queries; ordinary PR remains uniform")
@@ -99,8 +100,8 @@ def _validate(args):
     if not candidates or len(candidates) != len(set(candidates)) or set(candidates) - set(PRECISIONS) or "fp64" not in candidates:
         raise ValueError("--adaptive-candidates must contain unique known precision names including fp64")
     args.adaptive_candidates = ",".join(candidates)
-    if not math.isfinite(args.adaptive_theta) or args.adaptive_theta <= 0:
-        raise ValueError("--adaptive-theta must be finite and positive")
+    if not math.isfinite(args.adaptive_theta) or not 0 < args.adaptive_theta < 1:
+        raise ValueError("--adaptive-theta must be finite and satisfy 0 < theta < 1")
     if args.adaptive_probe_repeats < 1:
         raise ValueError("--adaptive-probe-repeats must be positive")
     if args.adaptive_horizon is not None and args.adaptive_horizon < 1:
@@ -157,7 +158,10 @@ def build_plan(args):
     sources = _sources(args)
     commands = []
     stages = ["cpu", "gpu-smoke", "pr", "ppr"] if args.stage == "all" else [args.stage]
-    python = str(Path(sys.executable).resolve())
+    # A POSIX venv's Python is commonly a symlink to the system binary. Resolving
+    # it drops pyvenv.cfg discovery and silently changes every child's packages.
+    # Preserve the executable entry point, even when its target is the same file.
+    python = sys.executable
     cli = [python, "-m", "applications.pagerank"]
 
     def add(stage, kind, name, argv, output=None, junit=None):
@@ -175,7 +179,9 @@ def build_plan(args):
         junit = out / "junit" / f"{folder}.xml"
         add(stage, "gpu_pytest" if folder == "gpu" else "pytest", f"pytest_{folder}",
             [python, "-m", "pytest", "-c", "applications/pagerank/pytest.ini",
-             f"applications/pagerank/tests/{folder}", "-q", f"--junitxml={junit}"], junit=junit)
+             f"applications/pagerank/tests/{folder}", "-q", f"--junitxml={junit}"] +
+            (["--require-flagtree"] + (["--expected-triton-version", args.expected_triton_version]
+             if args.expected_triton_version else []) if folder == "gpu" else []), junit=junit)
 
     def summary(stage, source, root, mode, algorithm, label, *, policy="fixed", precisions=("fp32", "fp64")):
         for precision in precisions:
@@ -201,8 +207,10 @@ def build_plan(args):
         common += ["--save-scores"]
     if any(stage != "cpu" for stage in stages):
         add("gpu-environment", "environment_probe", "gpu_environment",
-            [python, "tools/ci/check_gpu_environment.py", "--require-gpu", "--require-triton",
-             "--metadata", str(out / "gpu_environment.json")])
+            [python, "tools/ci/check_gpu_environment.py", "--require-gpu", "--require-triton", "--require-flagtree",
+             "--expected-python-prefix", sys.prefix,
+             "--metadata", str(out / "gpu_environment.json")] +
+            (["--expected-triton-version", args.expected_triton_version] if args.expected_triton_version else []))
     if "cpu" in stages:
         for folder in ("cpu", "solver_cpu"):
             pytest("cpu", folder)

@@ -36,6 +36,21 @@ def test_default_is_independent_cpu_small_graph(tmp_path):
     assert all(c["online_check"]["placement"] == "cpu" for c in cfgs)
 
 
+def test_every_stage_preserves_venv_python_entrypoint(tmp_path, monkeypatch):
+    entrypoint = tmp_path / "vpy" / "bin" / "python"
+    system_python = tmp_path / "system" / "python"
+    original_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        return system_python if path == entrypoint else original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(collector.sys, "executable", str(entrypoint))
+    monkeypatch.setattr(Path, "resolve", resolve)
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "all"))
+    assert plan["commands"]
+    assert all(c["argv"][0] == str(entrypoint) for c in plan["commands"])
+
+
 @pytest.mark.parametrize("stage", ["cpu", "gpu-smoke", "pr", "ppr", "all"])
 def test_generated_argv_matches_existing_runner(stage, tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", stage))
@@ -51,6 +66,18 @@ def test_generated_argv_matches_existing_runner(stage, tmp_path):
     if stage != "cpu":
         probes = [c for c in plan["commands"] if c["kind"] == "environment_probe"]
         assert len(probes) == 1 and "--require-triton" in probes[0]["argv"]
+        assert "--require-flagtree" in probes[0]["argv"]
+        assert probes[0]["argv"][probes[0]["argv"].index("--expected-python-prefix") + 1] == sys.prefix
+
+
+def test_gpu_plan_requires_flagtree_and_propagates_expected_version(tmp_path):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "all", "--expected-triton-version", "3.6"))
+    guarded = [c for c in plan["commands"] if c["kind"] in {"environment_probe", "gpu_pytest"}]
+    assert len(guarded) == 2
+    for command in guarded:
+        assert "--require-flagtree" in command["argv"]
+        assert command["argv"][command["argv"].index("--expected-triton-version") + 1] == "3.6"
+    assert all("--require-flagtree" not in c["argv"] for c in plan["commands"] if c["kind"] == "pytest")
 
 
 def test_weighted_matrix_orientation_and_repeat_sources_are_preserved(tmp_path):
@@ -111,6 +138,7 @@ def test_algorithm_override_is_never_silently_replaced(selector, normalized, bas
     ["--batch-sizes", "1,1"], ["--spmv-alg", "all,auto"], ["--repeat", "0"],
     ["--adaptive-candidates", "fp16_fp32,fp32"], ["--adaptive-candidates", "fp64,fp64"],
     ["--adaptive-candidates", "fp64,made_up"], ["--adaptive-theta", "nan"], ["--adaptive-theta", "0"],
+    ["--adaptive-theta", "1"], ["--adaptive-theta", "1.1"],
     ["--adaptive-probe-repeats", "0"], ["--adaptive-horizon", "0"],
 ])
 def test_invalid_protocol_is_rejected_before_execution(flags, tmp_path):

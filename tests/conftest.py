@@ -23,6 +23,8 @@ do not, and collection would fail on that import alone.
 import sys
 from pathlib import Path
 
+pytest_plugins = ["tools.ci.pytest_flagtree"]
+
 _TESTS_ROOT = str(Path(__file__).resolve().parent)
 if _TESTS_ROOT not in sys.path:
     sys.path.insert(0, _TESTS_ROOT)

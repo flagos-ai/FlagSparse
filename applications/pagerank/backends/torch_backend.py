@@ -40,7 +40,11 @@ class TorchBackend:
         shape = _form_shape(n, form, batch_size)
         dtype = getattr(torch, precision.storage_dtype)
         values = torch.as_tensor(data, dtype=dtype, device=self.device)
-        cols = torch.as_tensor(indices, dtype=torch.int64, device=self.device)
+        # NumPy empty arrays have stride 0; as_tensor, clone and contiguous
+        # preserve that stride. Older torch CSR validators require stride 1
+        # even when nnz == 0, so create the empty index tensor explicitly.
+        cols = (torch.empty(0, dtype=torch.int64, device=self.device) if indices.size == 0 else
+                torch.as_tensor(indices, dtype=torch.int64, device=self.device))
         ptr = torch.as_tensor(indptr, dtype=torch.int64, device=self.device)
         matrix = torch.sparse_csr_tensor(ptr, cols, values, size=(n, n), device=self.device,
                                          check_invariants=True)

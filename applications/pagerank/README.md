@@ -2,6 +2,29 @@
 
 本模块提供图审计、独立 FP64 参考、PageRank/PPR 求解、FlagSparse CSR SpMV/SpMM 接入、六组精度、缩放、固定切换、残差/单步误差自适应、切换成本选择、结果记录及等质量汇总。
 
+## 2026-12-06 集群回传结果修复
+
+同日入口审计补充：GPU 采集阶段现在默认验证实际加载的 Triton 属于当前 Python 环境的 FlagTree；不是仅检查安装列表。wheel 安装核对入口和 FlagTree 标识文件的 RECORD 哈希，editable 安装核对源码归属。可以追加 `--expected-triton-version 3.6`，版本或环境不符就在 JIT 前失败。直接 PageRank GPU `run/smoke` 也检查 FlagTree 身份；直接 pytest 可用 `--require-flagtree --expected-triton-version 3.6` 在测试收集前检查，防止环境错误变成全 skip。
+
+```bash
+python tools/run_pagerank_experiments.py --stage gpu-smoke --expected-triton-version 3.6 --output results/pagerank/flagtree36_smoke_03
+```
+
+两处 SpMM 条件表达式保留为等价兼容写法：官方 Triton 3.6 已支持原来的 constexpr `max`，此次改动不是修复 3.6 缺陷，不改变累加精度或循环步长。入口审计范围、3.6 源码依据及完整复测命令见工作区 `PageRank应用创新/PageRank_入口环境审计与FlagTree36复测_20261206.md`。同步源码时包括 `tools/ci/flagtree_environment.py` 和 `tools/ci/pytest_flagtree.py`。
+
+此次回传 GPU 数据在预热阶段遇到解释器、驱动查找及 SpMM 编译问题，没有形成有效的大图精度/性能对比。CPU 小图 40 条应用求解达标，另有 4 个空图测试触发旧版 Torch 的空索引步长要求。详细证据、结论边界和后续命令见工作区 `PageRank应用创新/PageRank_集群测试分析与修复及后续实验_20261206.md`。
+
+采集器现在保留 `sys.executable` 原路径，避免 POSIX 虚拟环境的 Python 符号链接被解析为系统解释器；GPU 环境检查会真正编译、启动原生 Triton 内核并验证结果。PyTorch CPU 后端显式构造单位步长的空 CSR 索引；SpMM panel 内核使用整数条件表达式生成编译期循环步长。失败异常进入采集日志，运行快照增加算子源码哈希，且只读取本仓库的 Git 信息。
+
+先运行下列两个阶段，两者通过后再运行大图 `pr` / `ppr`。结果目录每次换新名称：
+
+```bash
+python tools/run_pagerank_experiments.py --stage cpu --repeat 2 --output results/pagerank/fix_cpu_02
+python tools/run_pagerank_experiments.py --stage gpu-smoke --output results/pagerank/fix_gpu_smoke_02
+```
+
+检查 `bundle_manifest.json` 中所有命令是否通过，并确认 `gpu_environment.json` 的 `triton_smoke.status` 为 `PASS`。环境探针通过只证明基础编译/启动可用，算子专用编译和数值验收由 GPU pytest 与非空图 smoke 完成。不要用算法列表成功或空图成功代替这一步。本地 CPU 回归不能代替目标 CUDA/DCU 环境复测。
+
 **求解器不依赖 FlagSparse 内部实现。** `pagerank.py` 只调用 `SparseProduct.apply(rhs, out=...)` 和原问题检查器。FlagSparse 的算法名、公共 prepare/run 调用、索引和设备处理都在 `backends/flagsparse_backend.py` 中。算法优化后重新做接入回归；不需要在 PageRank 公式中添加算法分支。
 
 ## 统一采集测试结果（2026-12-05）

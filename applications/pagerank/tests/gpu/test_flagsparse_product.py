@@ -66,6 +66,33 @@ def test_actual_adapter_rejects_aliases_and_wrong_dimensions():
         product.apply(rhs.half(), out=torch.empty_like(rhs))
 
 
+@pytest.mark.parametrize("algorithm", ["csr_row_panel", "csr_panel_staged_mixed"])
+@pytest.mark.parametrize("load_nnz,accumulators", [(1, 4), (4, 4), (8, 1)])
+def test_panel_compile_time_chunk_and_output(algorithm, load_nnz, accumulators):
+    # Exercise both sides and equality of the compile-time chunk selection.
+    # The former max(...) lowered to tl.maximum, causing a Triton 3.3 compile
+    # error before any output could be computed. No compile errors are skipped.
+    backend = FlagSparseBackend(profile={"batch": {"algorithm": algorithm, "config": {
+        "panel_load_nnz": load_nnz, "panel_accumulators": accumulators}}})
+    # A 17-entry row crosses every tested chunk boundary, plus an empty row
+    # and tail row/column panels. This tests loop behavior beyond compilation.
+    values = np.zeros((17, 17), dtype=np.float64)
+    values[0, :] = np.arange(1, 18) / 32
+    values[1, :9] = .25
+    values[16, 16] = .5
+    matrix = sp.csr_matrix(values)
+    product = backend.bind_product(matrix, PRECISIONS["fp16_fp32"], form="batch", batch_size=7,
+                                   algorithm=algorithm)
+    source = torch.arange(119, dtype=torch.float32).reshape(17, 7).div(128).half()
+    rhs = source.to(backend.device)
+    out = torch.full((17, 7), float("nan"), dtype=torch.float32, device=backend.device)
+    assert product.apply(rhs, out=out) is out
+    backend.synchronize()
+    reference = torch.from_numpy(matrix.toarray()).half().double() @ source.double()
+    torch.testing.assert_close(out.cpu().double(), reference, rtol=2e-3, atol=2e-3)
+    assert torch.equal(out[3], torch.zeros_like(out[3]))
+
+
 @pytest.mark.parametrize("batch_size", [1, 8])
 def test_spmm_and_separate_spmv_ppr_steps(batch_size):
     backend = FlagSparseBackend()

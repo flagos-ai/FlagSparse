@@ -109,7 +109,7 @@ for key in TMPDIR TMP TEMP; do
     [[ -d "${!key:-}" ]] || export "$key=/tmp"
 done
 print_launch | tee "$FLAGSPARSE_JOB_DIR/launch.txt"
-"$python_bin" tools/ci/check_gpu_environment.py --require-hcu --require-triton \
+"$python_bin" tools/ci/check_gpu_environment.py --require-hcu --require-flagtree \
     --min-device-count "$device_count" --metadata "$FLAGSPARSE_JOB_DIR/environment.json" \
     2>&1 | tee "$FLAGSPARSE_JOB_DIR/environment.log"
 # pipefail preserves preflight/test failure even when tee succeeds.

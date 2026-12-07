@@ -366,7 +366,9 @@ def row_panel_kernel(A, I, P, B, C, M, N,
     i1 = tl.zeros((R, BN), ACC)
     i2 = tl.zeros((R, BN), ACC)
     i3 = tl.zeros((R, BN), ACC)
-    CHUNK: tl.constexpr = max(LOAD_NNZ, ACCUMULATORS)
+    # Triton 3.3 maps max to a device tensor; 3.6 supports constexpr max.
+    # This equivalent constexpr selection works on both without a device branch.
+    CHUNK: tl.constexpr = LOAD_NNZ if LOAD_NNZ >= ACCUMULATORS else ACCUMULATORS
     for base in range(0, longest, CHUNK):
         if LOAD_NNZ > 1:
             offsets = starts[:, None] + base + tl.arange(0, CHUNK)[None, :]
@@ -497,7 +499,7 @@ def panel_staged_mixed_kernel(A, I, P, B, C, M, N,
     a2 = tl.zeros((R, BN), tl.float32)
     a3 = tl.zeros((R, BN), tl.float32)
     # LOAD and ACCS are powers of two, so max is their least common multiple.
-    U: tl.constexpr = max(LOAD, ACCS)
+    U: tl.constexpr = LOAD if LOAD >= ACCS else ACCS
     for base in range(0, longest, U):
         for group in tl.static_range(U // LOAD):
             pos = start[:, None] + base + group * LOAD + tl.arange(0, LOAD)[None, :]

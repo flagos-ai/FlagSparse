@@ -8,7 +8,6 @@ import json
 import math
 import platform
 import random
-import subprocess
 import sys
 import time
 import traceback
@@ -178,17 +177,14 @@ def configuration(args):
 
 
 def code_snapshot():
-    def git(*args):
-        result = subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, check=False)
-        return result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else "unknown"
-    diff = git("diff", "--binary", "HEAD")
-    source = {str(p.relative_to(REPO_ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in (REPO_ROOT / "applications" / "pagerank").rglob("*")
-              if p.is_file() and p.suffix in {".py", ".json", ".ini", ".txt"} and "__pycache__" not in p.parts}
-    return {"commit": git("rev-parse", "HEAD").strip(), "status": git("status", "--short"),
-            "tracked_patch_sha256": hashlib.sha256(diff.encode()).hexdigest(),
-            "application_source_hash": identity(source), "application_files": source,
-            "python": sys.version, "platform": platform.platform()}, diff
+    from .source_snapshot import build_code_snapshot
+
+    return build_code_snapshot(REPO_ROOT)
+
+
+def snapshot_identity(snapshot):
+    return {key: snapshot.get(key) for key in (
+        "commit", "tracked_patch_sha256", "application_source_hash", "operator_source_hash")}
 
 
 def archive_application(out, snapshot):
@@ -574,7 +570,7 @@ def run_experiments(cfg, args):
                           "precision": precision, "policy_kind": cfg["policy"]["kind"],
                           "policy": cfg["policy"], "scale": solve_config(cfg, graph.n).scale,
                           "backend": cfg["execution"]["provider"], "device": cfg["execution"]["device"],
-                          "code_identity": identity({k: snapshot[k] for k in ("commit", "tracked_patch_sha256", "application_source_hash")}),
+                          "code_identity": identity(snapshot_identity(snapshot)),
                           "evidence": "REAL_GPU" if cfg["execution"]["provider"] == "flagsparse" else "CPU_SOLVER",
                           "reference_wall_ms": reference_ms, "epsilon_l1": cfg["epsilon_l1"], "alpha": cfg["alpha"]}
                 record["case_id"] = identity({k: v for k, v in record.items() if k != "run_id"})[:20]
@@ -594,6 +590,9 @@ def run_experiments(cfg, args):
                                   comparison_key=None)
                     append_jsonl(out / "failures.jsonl", {**failed, "traceback": traceback.format_exc()})
                     append_jsonl(out / "application.jsonl", failed)
+                    # pytest captures this even when its temporary result directory
+                    # is not returned with a collector bundle.
+                    print(f'{record["case_id"]} repeat={failed_repeat}: {failed["reason"]}', file=sys.stderr, flush=True)
                     current = completed + [failed]
                 rows.extend(current)
                 write_csv(out / "application.csv", rows)
@@ -605,12 +604,19 @@ def run_experiments(cfg, args):
         if path.exists():
             write_csv(out / f"{stem}.csv", [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()])
     final_snapshot, _ = code_snapshot()
-    stable = all(snapshot[k] == final_snapshot[k] for k in ("commit", "tracked_patch_sha256", "application_source_hash"))
+    stable = snapshot_identity(snapshot) == snapshot_identity(final_snapshot)
     write_json(out / "run_timing.json", {"command_wall_ms": (time.perf_counter()-command_start)*1000,
                "includes": "all selected cases, input loading, independent references, setup, solves, verification and output",
                "code_stable": stable, "isolated_cold_start_measured": False})
     for row in rows:
         row["code_stable"] = stable
+    failures_path = out / "failures.jsonl"
+    if failures_path.exists():
+        failures = [json.loads(line) for line in failures_path.read_text(encoding="utf-8").splitlines()]
+        failures_path.write_text("", encoding="utf-8")
+        for failure in failures:
+            failure["code_stable"] = stable
+            append_jsonl(failures_path, failure)
     (out / "application.jsonl").write_text("", encoding="utf-8")
     for row in rows:
         append_jsonl(out / "application.jsonl", row)

@@ -1,0 +1,220 @@
+"""Launch boundaries preserve venv entry points and requested compiler guards."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+import venv
+
+import pytest
+
+import run_flagsparse_pytest as runner
+from tools import run_backend_tests as backend_runner
+from tools.ci import run_gpu_benchmark as benchmark_runner
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_worker_compiler_probe_uses_original_python_and_each_device_mask(tmp_path, monkeypatch):
+    executable = str(tmp_path / "venv" / "bin" / "python")
+    calls = []
+    monkeypatch.setattr(runner.sys, "executable", executable)
+    monkeypatch.setattr(runner, "_base_env", lambda root, gpu: {"DEVICE": str(gpu)})
+
+    def launch(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", launch)
+    assert runner._compiler_preflight(ROOT, [1, 3], tmp_path, "3.6") == 0
+    assert len(calls) == 2
+    for (argv, kwargs), gpu in zip(calls, [1, 3]):
+        assert argv[0] == executable
+        assert argv[argv.index("--expected-python-prefix") + 1] == sys.prefix
+        assert argv[argv.index("--expected-triton-version") + 1] == "3.6"
+        assert "--require-flagtree" in argv
+        assert kwargs["env"] == {"DEVICE": str(gpu)}
+
+
+def test_worker_compiler_probe_stops_on_first_failure(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runner, "_base_env", lambda root, gpu: {})
+
+    def launch(argv, **kwargs):
+        calls.append(argv)
+        kwargs["stdout"].write("wrong compiler\n")
+        return SimpleNamespace(returncode=19)
+
+    monkeypatch.setattr(runner.subprocess, "run", launch)
+    assert runner._compiler_preflight(ROOT, [0, 1], tmp_path) == 19
+    assert len(calls) == 1
+    assert "wrong compiler" in (tmp_path / "compiler_environment_0.log").read_text()
+
+
+def test_shared_runner_gate_failure_never_reaches_test_setup(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["run_flagsparse_pytest", "--ops", "spmv_csr",
+                                    "--gpus", "0,1", "--results-dir", str(tmp_path),
+                                    "--require-flagtree", "--expected-triton-version", "3.6"])
+    monkeypatch.setattr(runner, "warn_if_backend_fell_back", lambda: None)
+
+    def probe(root, gpus, output, expected):
+        calls.append((gpus, output, expected))
+        return 23
+
+    monkeypatch.setattr(runner, "_compiler_preflight", probe)
+    monkeypatch.setattr(runner, "collect_env_info", lambda *a: pytest.fail("test setup after failed compiler gate"))
+    assert runner.main() == 23
+    assert calls == [([0, 1], tmp_path, "3.6")]
+
+
+def test_shared_runner_listing_does_not_start_compiler_probe(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["run_flagsparse_pytest", "--ops", "spmv_csr", "--list-ops",
+                                    "--require-flagtree", "--expected-triton-version", "3.6"])
+    monkeypatch.setattr(runner, "warn_if_backend_fell_back", lambda: None)
+    monkeypatch.setattr(runner, "_compiler_preflight", lambda *a: pytest.fail("listing launched preflight"))
+    assert runner.main() == 0
+
+
+def test_worker_preflight_actual_child_preserves_virtual_environment(tmp_path, monkeypatch):
+    environment = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(environment)
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    root = tmp_path / "repo"
+    tool = root / "tools/ci/check_gpu_environment.py"
+    tool.parent.mkdir(parents=True)
+    # A stdlib-only process boundary fixture, not a simulated GPU acceptance.
+    tool.write_text(
+        "import json,pathlib,sys\n"
+        "p=pathlib.Path(sys.argv[sys.argv.index('--metadata')+1])\n"
+        "p.write_text(json.dumps(dict(executable=sys.executable,prefix=sys.prefix)))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner.sys, "executable", str(python))
+    monkeypatch.setattr(runner, "_base_env", lambda root, gpu: os.environ.copy())
+    assert runner._compiler_preflight(root, [0], tmp_path) == 0
+    metadata = json.loads((tmp_path / "compiler_environment_0.json").read_text())
+    assert Path(metadata["prefix"]) == environment
+    assert Path(metadata["executable"]) == python
+
+
+def test_backend_runner_forwards_compiler_requirements_and_prefix(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["run_backend_tests", "--backend", "cuda",
+                                    "--require-flagtree", "--expected-triton-version", "3.6"])
+    monkeypatch.setattr(runner, "_base_env", lambda *a, **kw: kw["source_env"])
+
+    def launch(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(backend_runner.subprocess, "run", launch)
+    assert backend_runner.main() == 0
+    assert len(calls) == 2
+    assert all(argv[0] == sys.executable for argv in calls)
+    assert "--require-flagtree" in calls[0]
+    assert calls[0][calls[0].index("--expected-triton-version") + 1] == "3.6"
+    assert calls[0][calls[0].index("--expected-python-prefix") + 1] == sys.prefix
+
+
+def test_backend_dry_run_with_compiler_requirements_launches_nothing(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["run_backend_tests", "--backend", "cuda", "--dry-run",
+                                    "--require-flagtree", "--expected-triton-version", "3.6"])
+    monkeypatch.setattr(backend_runner.subprocess, "run", lambda *a, **kw: pytest.fail("launched process"))
+    assert backend_runner.main() == 0
+
+
+def test_synthetic_benchmark_gate_failure_prevents_cases(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["run_gpu_benchmark", "--results-dir", str(tmp_path),
+                                    "--require-flagtree", "--expected-triton-version", "3.6"])
+    monkeypatch.setattr(benchmark_runner, "_gpu_metadata", lambda: {})
+
+    def launch(name, argv, log):
+        calls.append((name, argv))
+        return 17
+
+    monkeypatch.setattr(benchmark_runner, "_run_command", launch)
+    assert benchmark_runner.main() == 17
+    assert len(calls) == 1 and calls[0][0] == "compiler_preflight"
+    assert "--require-flagtree" in calls[0][1]
+    assert calls[0][1][calls[0][1].index("--expected-triton-version") + 1] == "3.6"
+
+
+def test_synthetic_child_uses_original_executable(tmp_path, monkeypatch):
+    executable = str(tmp_path / "vpy" / "bin" / "python")
+    calls = []
+    monkeypatch.setattr(benchmark_runner.sys, "executable", executable)
+
+    def launch(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(stdout=[], wait=lambda: 0)
+
+    monkeypatch.setattr(benchmark_runner.subprocess, "Popen", launch)
+    assert benchmark_runner._run_command("case", ["case.py"], tmp_path / "case.log") == 0
+    assert calls == [[executable, "case.py"]]
+
+
+def test_shell_and_make_test_entries_keep_selected_interpreter():
+    make = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "\n\tpytest " not in make
+    assert "$(PYTHON) -m pytest tests/ci -q" in make
+    cuda = (ROOT / "tools/run_cuda_tests.sbatch").read_text(encoding="utf-8")
+    assert '"$python_command" "$entry" "$@"' in cuda
+    assert '--require-cuda --require-flagtree' in cuda
+    assert 'venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-}}' in cuda
+    assert '[[ -n "$venv" ]] || die "Specify --venv' in cuda
+    assert '/data/home/scwb320/run/gcx/vpy' not in cuda
+    hip = (ROOT / "tools/run_hip_tests.sbatch").read_text(encoding="utf-8")
+    assert '--require-hcu --require-flagtree' in hip
+    musa = (ROOT / "tools/diagnose_musa.sh").read_text(encoding="utf-8")
+    assert '1800 "$python_bin"' in musa and '2400 "$python_bin"' in musa
+    assert "python3 tools/" not in musa
+
+
+@pytest.mark.parametrize("selection", ["active", "override", "explicit", "missing"])
+def test_cuda_wrapper_selects_current_or_explicit_venv(tmp_path, selection):
+    bash = os.environ.get("FLAGSPARSE_TEST_BASH")
+    if not bash and os.name != "nt":
+        bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("Bash unavailable; Windows may set FLAGSPARSE_TEST_BASH to Git Bash")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "run_flagsparse_pytest.py").write_text("", encoding="utf-8")
+    image = tmp_path / "test.sif"
+    image.touch()
+    environments = {name: tmp_path / name for name in ("active", "override", "explicit")}
+    for path in environments.values():
+        (path / "bin").mkdir(parents=True)
+        (path / "bin/activate").write_text("", encoding="utf-8")
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    for name, body in (("module", "exit 0"), ("apptainer", "cat >/dev/null\nexit 0")):
+        path = helpers / name
+        path.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    env = os.environ.copy()
+    for name in ("FLAGSPARSE_VENV", "VIRTUAL_ENV", "FLAGSPARSE_REPO", "FLAGSPARSE_IMAGE", "SLURM_JOB_ID"):
+        env.pop(name, None)
+    env["PATH"] = str(helpers) + os.pathsep + env["PATH"]
+    args = []
+    if selection != "missing":
+        env["VIRTUAL_ENV"] = str(environments["active"])
+    if selection in ("override", "explicit"):
+        env["FLAGSPARSE_VENV"] = str(environments["override"])
+    if selection == "explicit":
+        args += ["--venv", environments["explicit"].as_posix()]
+    process = subprocess.run([bash, (ROOT / "tools/run_cuda_tests.sbatch").as_posix(),
+                              "--repo", repo.as_posix(), "--image", image.as_posix(), *args],
+                             env=env, capture_output=True, text=True, check=False, timeout=30)
+    if selection == "missing":
+        assert process.returncode == 2 and "Specify --venv" in process.stderr
+        assert not (repo / "slurm_results").exists()
+    else:
+        assert process.returncode == 0, process.stderr
+        assert f"Venv={environments[selection].as_posix()}" in process.stdout

@@ -81,6 +81,7 @@ def _requirements(**kwargs):
 
 def test_preflight_distinguishes_cuda_and_hip():
     metadata = dict(backend="rocm", cuda_available=True, cuda_device_count=1,
+                    triton_smoke={"status": "PASS"},
                     triton={"target": {"backend": "hip", "warp_size": 64}})
     assert not checker.validation_errors(metadata, _requirements(require_hip=True, require_triton=True))
     assert checker.validation_errors(metadata, _requirements(require_cuda=True))
@@ -94,6 +95,7 @@ def test_preflight_missing_runtime_cannot_pass():
 
 def test_hcu_tle_and_raw_preflight_distinguish_compiler_and_toolchain():
     metadata = dict(backend="rocm", cuda_available=True, cuda_device_count=1,
+                    triton_smoke={"status": "PASS"},
                     flagtree="0.7.1a1+hcu3.6",
                     triton=dict(compiler_backend="hcu", target=dict(backend="hip", warp_size=64),
                                 tle_primitives=["gpu.alloc", "gpu.local_ptr", "gpu.set_layout", "raw.call"]))

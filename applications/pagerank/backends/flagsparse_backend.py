@@ -115,6 +115,7 @@ class FlagSparseBackend:
         self._torch = None
         self._fs = None
         self._backend = None
+        self._compiler_identity = None
 
     def _ensure_runtime(self):
         if self._fs is not None:
@@ -131,6 +132,13 @@ class FlagSparseBackend:
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.get_device_properties(device)  # Invalid ordinals are real errors.
+        # Direct `python -m applications.pagerank run/smoke` must obey the same
+        # compiler contract as the collector, before importing native kernels.
+        from tools.ci.flagtree_environment import collect_flagtree_identity, flagtree_identity_errors
+        compiler_identity = collect_flagtree_identity()
+        errors = flagtree_identity_errors(compiler_identity)
+        if errors:
+            raise RuntimeError("PageRank GPU execution requires current-environment FlagTree: " + "; ".join(errors))
         try:
             fs = import_module("flagsparse")
         except ImportError as exc:
@@ -140,6 +148,7 @@ class FlagSparseBackend:
         if actual != expected.resolve():
             raise RuntimeError(f"wrong FlagSparse import: {actual}; expected {expected}")
         self._torch, self._fs = torch, fs
+        self._compiler_identity = compiler_identity
         self.device = device
         self._backend = "rocm" if torch.version.hip else "cuda"
 
@@ -240,4 +249,5 @@ class FlagSparseBackend:
                     device_name=torch.cuda.get_device_name(self.device), torch_version=str(torch.__version__),
                     cuda_version=torch.version.cuda, hip_version=torch.version.hip,
                     flagsparse_version=str(getattr(self._fs, "__version__", "unknown")),
-                    flagsparse_import_path=str(self._fs.__file__), gpu_available=True)
+                    flagsparse_import_path=str(self._fs.__file__), gpu_available=True,
+                    compiler_identity=deepcopy(self._compiler_identity))

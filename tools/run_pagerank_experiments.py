@@ -23,11 +23,14 @@ REQUIRED_FILES = (
     "applications/pagerank/models.py", "applications/pagerank/pagerank.py",
     "applications/pagerank/precision_policy.py", "applications/pagerank/checkers.py",
     "applications/pagerank/adaptive.py",
+    "applications/pagerank/source_snapshot.py",
     "applications/pagerank/interfaces.py", "applications/pagerank/columnwise_product.py",
     "applications/pagerank/inputs.py", "applications/pagerank/graph_loader.py",
     "applications/pagerank/reference.py", "applications/pagerank/results.py",
     "applications/pagerank/backends/__init__.py", "applications/pagerank/backends/torch_backend.py",
     "applications/pagerank/backends/flagsparse_backend.py",
+    "tools/ci/flagtree_environment.py", "tools/ci/pytest_flagtree.py",
+    "tools/ci/check_gpu_environment.py",
 )
 
 

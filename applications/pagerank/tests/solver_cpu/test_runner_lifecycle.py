@@ -21,7 +21,7 @@ def command(output):
             "--online-check", "cpu", "--output", str(output)]
 
 
-def test_later_repeat_failure_preserves_prior_rows_and_actual_repeat_index(tmp_path, monkeypatch):
+def test_later_repeat_failure_preserves_prior_rows_and_actual_repeat_index(tmp_path, monkeypatch, capsys):
     original = pagerank.solve
     calls = 0
 
@@ -40,6 +40,11 @@ def test_later_repeat_failure_preserves_prior_rows_and_actual_repeat_index(tmp_p
         table = list(csv.DictReader(stream))
     assert [(row["repeat"], row["status"]) for row in records] == [(0, "PASS"), (1, "ERROR")]
     assert [(int(row["repeat"]), row["status"]) for row in table] == [(0, "PASS"), (1, "ERROR")]
+    failures = [json.loads(line) for line in (output / "failures.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(failures) == 1 and failures[0]["code_stable"] == records[1]["code_stable"]
+    assert failures[0]["code_stable"]
+    assert "injected second-repeat failure" in failures[0]["traceback"]
+    assert "injected second-repeat failure" in capsys.readouterr().err
 
 
 def test_repeat_does_not_retain_previous_device_score_tensor(tmp_path, monkeypatch):

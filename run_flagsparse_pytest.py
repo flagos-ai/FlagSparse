@@ -4938,6 +4938,25 @@ def _configure_scaled_baseline(
     )
 
 
+def _compiler_preflight(project_root, gpus, results_dir, expected_triton_version=None):
+    """Validate the exact interpreter and device mask used by each worker."""
+    for gpu_id in gpus:
+        command = [sys.executable, str(project_root / "tools/ci/check_gpu_environment.py"),
+                   "--require-gpu", "--require-flagtree", "--expected-python-prefix", sys.prefix,
+                   "--metadata", str(results_dir / f"compiler_environment_{gpu_id}.json")]
+        if expected_triton_version:
+            command.extend(("--expected-triton-version", expected_triton_version))
+        log = results_dir / f"compiler_environment_{gpu_id}.log"
+        with log.open("w", encoding="utf-8") as stream:
+            result = subprocess.run(command, cwd=project_root,
+                                    env=_base_env(project_root, gpu_id),
+                                    stdout=stream, stderr=subprocess.STDOUT, check=False)
+        if result.returncode:
+            print(f"Compiler preflight failed for GPU {gpu_id}; see {log}", file=sys.stderr)
+            return result.returncode
+    return 0
+
+
 def main(
     default_phase: str = "both",
     expose_phase_arg: bool = True,
@@ -5057,6 +5076,10 @@ def main(
         action="store_true",
         help="Print resolved operators and configured phases, then exit.",
     )
+    parser.add_argument("--require-flagtree", action="store_true",
+                        help="Require this Python environment's FlagTree on every CUDA/HIP worker before tests.")
+    parser.add_argument("--expected-triton-version",
+                        help="Optional expected Triton major.minor, e.g. 3.6; enables the FlagTree check.")
     args = parser.parse_args()
     phase_arg = args.phase if expose_phase_arg else default_phase
 
@@ -5087,6 +5110,10 @@ def main(
         else project_root / f"pytest_results_{now_ts()}"
     )
     ensure_dir(results_dir)
+    if args.require_flagtree or args.expected_triton_version:
+        preflight = _compiler_preflight(project_root, gpus, results_dir, args.expected_triton_version)
+        if preflight:
+            return preflight
 
     mode = args.mode if include_accuracy_args else "quick"
     benchmark_input = (

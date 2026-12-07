@@ -12,13 +12,14 @@
 #   export PYTHONPATH=$PWD/src FLAGSPARSE_BACKEND=mthreads
 #   bash tools/diagnose_musa.sh [outdir]
 set -u
+python_bin=$(command -v "${PYTHON_BIN:-${FLAGSPARSE_PYTHON:-python}}") || exit 1
 OUT="${1:-musa_diag_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$OUT"
 echo "输出目录: $OUT"
 
 echo
 echo "############ 1/3  能力探针（含新加的 indexing 检查）############"
-timeout -s KILL 1800 python3 tools/probe_accel_capabilities.py \
+timeout -s KILL 1800 "$python_bin" tools/probe_accel_capabilities.py \
     --json "$OUT/musa_caps.json" 2>&1 | tee "$OUT/probe.log"
 echo "  -> $OUT/probe.log , $OUT/musa_caps.json"
 
@@ -27,7 +28,7 @@ echo "  -> $OUT/probe.log , $OUT/musa_caps.json"
 for MARK in spgemm_csr spmm_coo; do
   echo
   echo "############ 卡死定位: $MARK ############"
-  timeout -s KILL 2400 python3 tools/bisect_hang.py \
+  timeout -s KILL 2400 "$python_bin" tools/bisect_hang.py \
       --marker "$MARK" --timeout 60 --json "$OUT/hang_$MARK.json" \
       2>&1 | tee "$OUT/hang_$MARK.log"
   echo "  -> $OUT/hang_$MARK.log"
