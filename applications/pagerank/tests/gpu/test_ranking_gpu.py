@@ -20,6 +20,31 @@ pytestmark = [pytest.mark.gpu,
 SEEDS = [0, 7, 31]
 
 
+@pytest.mark.parametrize("runtime", ["optimized", "controlled"])
+@pytest.mark.parametrize("operator", ["spmv", "spmm"])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_real_gpu_runtime_variants(tmp_path, runtime, operator, adaptive):
+    out = tmp_path / "runtime"
+    flags = (["--policy", "adaptive_rank_cost", "--adaptive-candidates", "fp16_fp32,fp32,fp64",
+              "--adaptive-probe-repeats", "1"] if adaptive else ["--precisions", "fp32"])
+    assert main(arguments(out, operator) + ["--rank-runtime", runtime, *flags]) == 0
+    row, = rows(out / "application.jsonl")
+    assert row["ranking_quality"] == "PASS" and row["execution_status"] == "OK"
+    assert row["rank_timing_contract"] == "registered_query_device_materialization_v2"
+    assert row["runtime_counters"]["topk_cache_hits"] > 0
+    assert row["phase_timings"]["fp64_checker_ms"] > 0
+    assert row["rank_query_wall_ms"] >= row["rank_solve_wall_ms"] > 0
+    artifact = json.loads((out / row["ranking_details_file"]).read_text(encoding="utf-8"))
+    for col in artifact["topk_details"]:
+        assert len(set(col["ids"])) == 100
+        if operator == "spmm":
+            assert SEEDS[col["column"]] not in col["ids"]
+    if adaptive:
+        assert "fp16_fp32" in row["adaptive_available_candidates"]
+        decisions = rows(out / "adaptive_decisions.jsonl")
+        assert any(d["search_budget_enabled"] for d in decisions) == (runtime == "controlled")
+
+
 def rows(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 

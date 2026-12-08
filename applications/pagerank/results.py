@@ -148,7 +148,7 @@ def _ranking_aggregate(run_id, case_id, members):
     repeats, expected = [r.get("repeat") for r in members], first.get("expected_repeats")
     invariants = ("comparison_key", "goal", "graph_id", "graph_hash", "query_hash", "alpha",
                   "backend", "device", "operator", "algorithm", "precision", "policy_kind", "policy",
-                  "scale", "batch_size", "max_iter", "check_every", "adaptive_probe_strategy", "code_identity", "ranking_protocol", *_RANKING_IDENTITIES)
+                  "scale", "batch_size", "max_iter", "check_every", "rank_runtime", "adaptive_probe_strategy", "code_identity", "ranking_protocol", *_RANKING_IDENTITIES)
     inconsistent = [name for name in invariants if any(r.get(name) != first.get(name) for r in members)]
     complete = (type(expected) is int and expected > 0 and len(good) == expected == len(members)
                 and all(type(i) is int for i in repeats) and set(repeats) == set(range(expected))
@@ -200,7 +200,7 @@ def _ranking_aggregate(run_id, case_id, members):
     percentiles = statistics.quantiles(times, n=4, method="inclusive") if len(times) > 1 else None
     row = {k: first.get(k) for k in (
         "comparison_key", "graph_id", "graph_hash", "query_hash", "backend", "device", "operator", "algorithm",
-        "precision", "policy_kind", "policy", "scale", "batch_size", "max_iter", "check_every", "evidence", "alpha", "epsilon_l1",
+        "precision", "policy_kind", "policy", "scale", "batch_size", "max_iter", "check_every", "rank_runtime", "evidence", "alpha", "epsilon_l1",
         "code_identity", "adaptive_available_candidates", "adaptive_unavailable_candidates", "ranking_protocol", *_RANKING_IDENTITIES)}
     row.update(goal="ranking", run_id=run_id, case_id=case_id, passed=len(good), attempted=len(members),
                expected=expected, eligible=bool(complete), inconsistent_fields=inconsistent,
@@ -242,6 +242,12 @@ def _ranking_aggregate(run_id, case_id, members):
                max_observed_rho_l1=max(_finite_values(members, "max_rho_l1"), default=None),
                max_observed_mass_error=max(_finite_values(members, "mass_error_max"), default=None),
                speedup=None, comparison_reason="no eligible ranking baseline")
+    for field in ('query_cpu_materialization_ms','query_device_materialization_ms','query_bind_ms'):
+        row[f'median_{field}'] = _median(good,field)
+    row['median_phase_timings'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('phase_timings',{})})
+        if (v := [r['phase_timings'][k] for r in good if type(r.get('phase_timings',{}).get(k)) in (float,int) and math.isfinite(r['phase_timings'][k])])}
+    row['median_runtime_counters'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('runtime_counters',{})})
+        if (v := [r['runtime_counters'][k] for r in good if type(r.get('runtime_counters',{}).get(k)) in (float,int)])}
     for field in ("adaptive_profile_ms", "adaptive_decision_count", "adaptive_full_search_count", "adaptive_guard_only_count",
                   "adaptive_guard_escalation_count", "adaptive_probe_step_count", "adaptive_timed_probe_step_count",
                   "adaptive_reference_reuse_count"):

@@ -79,3 +79,5 @@ class SolveResult:
     rank_confirm_ms: float = 0.0
     rank_output_ms: float = 0.0
     ranking_output: dict | None = None
+    phase_timings: dict = field(default_factory=dict)
+    runtime_counters: dict = field(default_factory=dict)

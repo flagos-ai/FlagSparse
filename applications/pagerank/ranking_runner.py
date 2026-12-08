@@ -23,7 +23,8 @@ STOP_RULE = "three_or_configured_noninitial_exact_lists_then_fp64_step_v1"
 def protocol_identity(cfg):
     return identity({"ranking": cfg["ranking"], "check_every": cfg["check_every"],
                      "stop_rule": STOP_RULE, "confirmation": "same_state_fp64_step_probe_only",
-                     "metric": "tie_recall_linear_gain_ndcg_v1"})
+                     "metric": "tie_recall_linear_gain_ndcg_v1",
+                     "runtime": cfg.get("rank_runtime")})
 
 
 def excluded_indices(graph, queries, protocol):
@@ -108,6 +109,16 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
     from .ranking_runtime import RankingMonitor
     from .reference import check_original_residual, compare_solution
 
+    runtime = cfg['rank_runtime']
+    timing_contract = RANK_TIMING_CONTRACT if runtime['preparation']=='legacy' else 'registered_query_device_materialization_v2'
+    if runtime['profile_phases']:
+        timing_contract += '_synchronized_profile'
+    if runtime['engine']=='optimized':
+        from .ranking_optimized import OptimizedRankingMonitor
+        make_monitor = lambda: OptimizedRankingMonitor(protocol,excluded_nodes=excluded,
+            stop_rule=runtime['stop_rule'],confirm_backoff=runtime['confirm_backoff'])
+    else:
+        make_monitor = lambda: RankingMonitor(protocol,excluded_nodes=excluded)
     backend, policy = _backend(cfg), _policy(cfg, precision)
     adaptive = isinstance(policy, AdaptivePolicy)
     protocol = RankingProtocol(**cfg["ranking"])
@@ -152,7 +163,12 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
     checker.reference_step(initial)
     if check_product is not None:
         check_product.report["capability_status"] = "preflight_executed"
-    RankingMonitor(protocol, excluded_nodes=excluded).extract(initial)
+    make_monitor().extract(initial)
+    prepared_checker = checker
+    query_runtime = None
+    if runtime['preparation']=='compact':
+        from .query_runtime import QueryRuntime
+        query_runtime = QueryRuntime(graph,queries,cfg,backend.device)
     backend.synchronize()
     setup_ms = (time.perf_counter() - setup_start) * 1000
     environment = _environment(backend)
@@ -163,14 +179,14 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         "initial_check": sc.initial_check, "checker": cfg["online_check"],
         "extra_checks": sorted({s["after_iterations"] for s in cfg["policy"].get("switches", [])
                                 if s["after_iterations"] < sc.max_iter and s["after_iterations"] % sc.check_every}),
-        "timing": RANK_TIMING_CONTRACT, "environment": environment,
+        "timing": timing_contract, "environment": environment,
         "repeat": cfg["repeat"], "code": base_record["code_identity"]})
     append_jsonl(out_dir / "backend.jsonl", {
         "case_id": base_record["case_id"], "environment": environment, "products": reports,
         "checker": None if check_product is None else check_product.report,
         "setup_wall_ms": setup_ms, "adaptive_available_candidates": list(modes) if adaptive else [],
         "adaptive_unavailable_candidates": unavailable,
-        "query_timing": RANK_TIMING_CONTRACT})
+        "query_timing": timing_contract})
 
     # Shared, O(K B) reference output. Full reference stays in memory for audit.
     # Residual-derived L1 bound is a sensitivity diagnostic, not a proof of
@@ -195,24 +211,36 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
             torch.cuda.reset_peak_memory_stats(backend.device)
         backend.synchronize()
         query_start = time.perf_counter()
-        # Deliberately include each request's materialization and transfers.
-        request = queries_for(graph, cfg, base_record["batch_size"])
-        if request.input_hash != queries.input_hash:
-            raise RuntimeError("query materialization changed between registered repetitions")
-        initial = torch.tensor(np.array(request.initial64, copy=True), dtype=torch.float64, device=backend.device)
-        v64 = torch.tensor(np.array(request.V64, copy=True), dtype=torch.float64, device=backend.device)
+        materialize_start = time.perf_counter()
+        if query_runtime is None:
+            request = queries_for(graph,cfg,base_record['batch_size'])
+            if request.input_hash != queries.input_hash:
+                raise RuntimeError('query materialization changed between registered repetitions')
+            query_cpu_ms = (time.perf_counter()-materialize_start)*1000
+            upload_start = time.perf_counter()
+            initial = torch.tensor(np.array(request.initial64,copy=True),dtype=torch.float64,device=backend.device)
+            v64 = torch.tensor(np.array(request.V64,copy=True),dtype=torch.float64,device=backend.device)
+            backend.synchronize()
+            query_device_ms = (time.perf_counter()-upload_start)*1000
+        else:
+            request = queries
+            initial,v64,query_device_ms = query_runtime.materialize()
+            query_cpu_ms = 0.0  # registered descriptor; no dense hashing online
+        bind_start = time.perf_counter()
         for mode in modes.values():
             mode.personalization.copy_(v64)
-        checker = (CPUResidualChecker(graph, request, sc.alpha) if check_product is None else
-                   TorchResidualChecker(check_product, v64, dangling, sc.alpha))
-        monitor = RankingMonitor(protocol, excluded_nodes=excluded_indices(graph, request, protocol))
+        checker = prepared_checker if query_runtime is not None else (
+            CPUResidualChecker(graph,request,sc.alpha) if check_product is None else
+            TorchResidualChecker(check_product,v64,dangling,sc.alpha))
+        monitor = make_monitor()
         backend.synchronize()
+        query_bind_ms = (time.perf_counter()-bind_start)*1000
         solve_start = time.perf_counter()
         prepare_ms = (solve_start - query_start) * 1000
         events = []
         try:
             result = solve(initial_state=initial, dangling=dangling, modes=modes, checker=checker,
-                           policy=policy, config=sc, ranking_monitor=monitor,
+                           policy=policy, config=sc, ranking_monitor=monitor, runtime=runtime,
                            event_sink=lambda kind, point: events.append((kind, point)))
             backend.synchronize()
             solve_end = time.perf_counter()
@@ -248,7 +276,10 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
                    ranking_protocol=asdict(protocol), candidate_mask_hash=candidate_hash,
                    reference_id=reference_id, reference_artifact=os.path.relpath(reference_path, out_dir),
                    ranking_stop_rule_id=identity({"rule": STOP_RULE, "protocol": rank_protocol_id}),
-                   rank_timing_contract=RANK_TIMING_CONTRACT,
+                   rank_timing_contract=timing_contract, rank_runtime=runtime,
+                   phase_timings=result.phase_timings, runtime_counters=result.runtime_counters,
+                   query_cpu_materialization_ms=query_cpu_ms, query_device_materialization_ms=query_device_ms,
+                   query_bind_ms=query_bind_ms,
                    reason=result.reason, iterations=result.iterations,
                    max_iter=sc.max_iter, check_every=sc.check_every,
                    stopped_before_budget=(result.termination_reason == "RANK_RULE" and result.iterations < sc.max_iter),

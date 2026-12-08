@@ -51,6 +51,8 @@ def parser():
         p.add_argument("--alpha", type=float)
         p.add_argument("--epsilon", type=float)
         p.add_argument("--goal", choices=["numerical", "ranking"])
+        p.add_argument("--rank-runtime", choices=["legacy", "optimized", "controlled"])
+        p.add_argument("--profile-phases", action="store_true")
         p.add_argument("--rank-k", type=int)
         p.add_argument("--rank-min-recall", type=float)
         p.add_argument("--rank-min-ndcg", type=float)
@@ -110,6 +112,11 @@ def configuration(args):
     for arg, key in simple.items():
         if getattr(args, arg) is not None:
             overrides[key] = getattr(args, arg)
+    if args.rank_runtime is not None:
+        from .ranking_options import preset
+        overrides["rank_runtime"] = preset(args.rank_runtime)
+    if args.profile_phases:
+        overrides.setdefault("rank_runtime", {})["profile_phases"] = True
     if args.goal is not None:
         overrides["goal"] = args.goal
     for arg, key in (("rank_k", "k"), ("rank_min_recall", "min_recall"),

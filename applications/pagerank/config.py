@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 from .models import PRECISIONS, SolveConfig
+from .ranking_options import LEGACY, validate as validate_runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULTS = {
@@ -20,6 +21,7 @@ DEFAULTS = {
     "reference": {"epsilon_l1": 1e-12, "max_iter": 2000},
     "online_check": {"placement": "device", "algorithm": "auto"},
     "goal": "numerical",
+    "rank_runtime": dict(LEGACY),
     "ranking": {"k": 100, "min_recall": 0.99, "min_ndcg": 0.99,
                 "stable_checks": 3, "exclude_seeds": True},
 }
@@ -86,6 +88,7 @@ def validate_config(cfg):
         "reference": {"kind", "epsilon_l1", "max_iter"},
         "online_check": {"kind", "placement", "algorithm"},
         "ranking": set(DEFAULTS["ranking"]),
+        "rank_runtime": set(LEGACY),
         "policy": {"kind", "start_precision", "switches", "candidates", "theta", "probe_repeats", "horizon",
                    "probe_strategy", "probe_interval", "timing_refresh_interval", "min_gain"},
     }
@@ -100,6 +103,9 @@ def validate_config(cfg):
         raise ValueError("goal must be numerical or ranking")
     from .ranking import RankingProtocol
     RankingProtocol(**cfg["ranking"])
+    validate_runtime(cfg["rank_runtime"])
+    if cfg["goal"] != "ranking" and cfg["rank_runtime"] != LEGACY:
+        raise ValueError("rank_runtime requires goal=ranking")
     alpha = cfg["alpha"]
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or not 0 <= alpha < 1:
         raise ValueError("alpha must satisfy 0 <= alpha < 1")

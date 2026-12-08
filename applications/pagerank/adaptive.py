@@ -74,7 +74,8 @@ def select_candidate(policy, reports, current_precision):
 
 def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangling,
                      config, iterations, rho_l1_by_column, reference=None,
-                     timing_cache=None, full_search=True, ranking_monitor=None):
+                     timing_cache=None, full_search=True, ranking_monitor=None,
+                     search_control=None, search_horizon=10):
     """Probe fresh errors on one accepted state; optionally reuse timing only.
 
     Legacy probes every candidate ``probe_repeats`` times. Cached mode refreshes
@@ -127,6 +128,7 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
                 or iterations - entry["iteration"] >= policy.timing_refresh_interval)
 
     def probe(name):
+        probe_started = time.perf_counter()
         mode = modes[name]
         step_key, switch_key = ("step", name), ("switch", current_precision, name)
         refresh_step = refresh(step_key)
@@ -225,7 +227,29 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
                 rank_probe_ms=sum(rank_times), rank_probe_samples_ms=rank_times,
                 feasibility_rule="same_state_rank_step",
             )
+        if search_control is not None:
+            synchronize(state.device)
+            report['probe_wall_ms'] = (time.perf_counter()-probe_started)*1000
+            report['guard_ms_per_check'] = sum(rank_times)/repeats
+            report['cost_ms_per_iteration'] += report['guard_ms_per_check']/config.check_every
         return report
+
+    search_started = time.perf_counter()
+    requested_full = full_search
+    predicted_gain = predicted_cost = None
+    search_deferred = False
+    if (search_control is not None and cached and full_search and search_control.get('step_estimates')
+            and iterations-search_control.get('last_full_iteration',0) < policy.timing_refresh_interval):
+        estimates = search_control['step_estimates']
+        if current_precision in estimates:
+            horizon_budget = min(search_horizon,remaining)
+            predicted_gain = horizon_budget * max(0.0, estimates[current_precision]-min(estimates.values()))
+            predicted_cost = search_control.get('full_search_ms',0.0) + search_control.get('switch_ms',0.0)
+            # Before searching, include its predicted cost. After paying for it,
+            # selection below does not charge the sunk search cost again.
+            search_deferred = predicted_gain <= predicted_cost * (1+policy.min_gain)
+            if search_deferred:
+                full_search = False
 
     scope = "full"
     by_name = {}
@@ -242,6 +266,15 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
     # Preserve the declared precision order for the error-first policy even
     # when the current guard was probed first before emergency expansion.
     reports = [by_name[name] for name in policy.candidates if name in by_name]
+    if search_control is not None:
+        if search_deferred and scope=='current_only':
+            search_control['deferred'] = search_control.get('deferred',0)+1
+        search_control.setdefault('step_estimates',{}).update({r['precision']:r['step_ms']+r.get('guard_ms_per_check',0)/config.check_every for r in reports})
+        search_control['switch_ms'] = max((r['switch_estimate_ms'] for r in reports),default=0.0)
+        if scope!='current_only':
+            synchronize(state.device)
+            search_control['full_search_ms'] = max(0.0,(time.perf_counter()-search_started)*1000-by_name[current_precision].get('probe_wall_ms',0))
+            search_control['last_full_iteration'] = iterations
     selected, fallback, reason = select_candidate(policy, reports, current_precision)
     if scope == "current_only":
         reason = "current_feasible_between_full_searches"
@@ -259,6 +292,9 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
         estimated_gain_ms_per_iteration=gain, min_gain=policy.min_gain,
         probe_strategy=policy.probe_strategy, probe_scope=scope,
         reference_reused=reference_reused,
+        search_budget_enabled=search_control is not None, search_requested=requested_full,
+        search_deferred=search_deferred, predicted_search_gain_ms=predicted_gain,
+        predicted_search_cost_ms=predicted_cost,
         probe_step_count=sum(report["probe_step_count"] for report in reports),
         timed_probe_step_count=sum(report["timed_probe_step_count"] for report in reports),
         rank_probe_ms=sum(report.get("rank_probe_ms", 0.0) for report in reports),

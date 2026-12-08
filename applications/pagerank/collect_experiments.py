@@ -76,6 +76,9 @@ def parser():
     quality.add_argument("--epsilon", type=float, default=1e-6, help="single quality target (backward-compatible default)")
     quality.add_argument("--epsilons", nargs="?", const=DEFAULT_EPSILONS,
                          help=f"quality sweep, including strict 1e-6; without a value uses {DEFAULT_EPSILONS}")
+    p.add_argument("--rank-runtime", choices=["legacy","optimized","controlled"], default=None,
+                   help="ranking runtime; legacy preserves the original implementation as a control")
+    p.add_argument("--profile-phases", action="store_true", help="diagnostic synchronized phase timings; separate from primary timings")
     p.add_argument("--rank-k", type=int, default=100)
     p.add_argument("--rank-min-recall", type=float, default=0.99)
     p.add_argument("--rank-min-ndcg", type=float, default=0.99)
@@ -123,6 +126,10 @@ def _quality_levels(args):
 
 def _validate(args):
     ranking = args.suite == "ranking"
+    if ranking and args.rank_runtime is None:
+        args.rank_runtime = 'optimized'
+    if not ranking and (args.rank_runtime is not None or args.profile_phases):
+        raise ValueError('--rank-runtime/--profile-phases require --suite ranking')
     for name, default in (("batch_sizes", "32" if ranking else "1,8,32"),
                           ("max_iter", 500 if ranking else 200),
                           ("scale", "1" if ranking else "1024"),
@@ -476,14 +483,14 @@ def _build_ranking_plan(args):
         add(stage, "gpu_pytest" if folder == "gpu" else "pytest", f"pytest_{folder}", argv,
             junit=junit, gpu=folder == "gpu")
 
-    common = ["--goal", "ranking", "--rank-k", str(args.rank_k),
+    common = ["--goal", "ranking", "--rank-runtime", args.rank_runtime, "--rank-k", str(args.rank_k),
               "--rank-min-recall", str(args.rank_min_recall), "--rank-min-ndcg", str(args.rank_min_ndcg),
               "--rank-stable-checks", str(args.rank_stable_checks),
               "--max-iter", str(args.max_iter), "--check-every", str(args.check_every),
               "--repeat", str(args.repeat), "--warmup", str(args.warmup), "--seed", str(args.seed),
               "--alpha", str(args.alpha), "--epsilon", str(args.epsilon), "--scale", "1",
               "--artifact-root", str(out / "shared")]
-    for flag, enabled in (("--rank-include-seed", args.rank_include_seed),
+    for flag, enabled in (("--profile-phases", args.profile_phases), ("--rank-include-seed", args.rank_include_seed),
                           ("--save-scores", args.save_scores), ("--save-reference-scores", args.save_reference_scores)):
         if enabled:
             common.append(flag)
@@ -571,7 +578,7 @@ def _build_ranking_plan(args):
                      "--online-check", "device", "--checker-alg", DEFAULT_SPMV if stage == "pr" else DEFAULT_SPMM, *common]
             groups(stage, f"{stage}_{source['id']}_{mode}", flags, root / mode)
             summaries(stage, source["id"], mode, baselines[mode], root / mode)
-    return dict(schema_version=1, suite="ranking", stage=args.stage, dry_run=args.dry_run, output=str(out),
+    return dict(schema_version=1, suite="ranking", rank_runtime=args.rank_runtime, profile_phases=args.profile_phases, stage=args.stage, dry_run=args.dry_run, output=str(out),
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=["cached"] if policies else [], quality_levels=[], quality_sweep=False,
                 numerical_diagnostic_epsilon=args.epsilon, fp32_switch_after=boundary,

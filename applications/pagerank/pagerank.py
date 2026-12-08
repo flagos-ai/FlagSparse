@@ -64,7 +64,7 @@ def _validate_mode(mode, name, initial, torch):
 
 
 def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink=None,
-          ranking_monitor=None):
+          ranking_monitor=None, runtime=None):
     """Solve PR (N,) or PPR (N,B), checking the original problem periodically.
 
     ``initial_state`` is the unscaled probability input. Each Mode owns a
@@ -80,6 +80,8 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
     """
     import torch
 
+    from .ranking_options import LEGACY
+    runtime = dict(LEGACY) if runtime is None else runtime
     _validate_config(config)
     is_adaptive = isinstance(policy, AdaptivePolicy)
     rank_policy = is_adaptive and policy.kind == "adaptive_rank_cost"
@@ -121,6 +123,15 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 raise TypeError(f"ranking monitor must implement {method}")
         ranking_monitor.reset()
 
+    timed_checker = None
+    if ranking_monitor is not None:
+        from .runtime_timing import TimedChecker
+        timed_checker = TimedChecker(checker, initial_state.device)
+        checker = timed_checker
+    phase = dict(formal_iteration_ms=0.0 if runtime['profile_phases'] else None,
+                 fixed_switch_ms=0.0 if runtime["profile_phases"] else None, final_score_materialization_ms=None,
+                 checker_inside_confirmation_ms=0.0)
+    probe_control = {}
     trace, switches, decisions = [], [], []
     adaptive_profile_ms = 0.0
     ranking_trace = []
@@ -146,8 +157,24 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 if not ranking_output.get("valid", False):
                     status, reason = "INVALID_STATE", "ranking output has invalid scores or candidates"
             termination = ("RANK_RULE" if ranking_monitor is not None else "NUMERICAL_TARGET") if status == "PASS" else status
+            scores, score_ms = adaptive.measure_ms(lambda: state.double() / config.scale, state.device) if runtime['profile_phases'] else (state.double() / config.scale, None)
+            phase['final_score_materialization_ms'] = score_ms
+            phase['fp64_checker_ms'] = timed_checker.ms if timed_checker else None
+            phase['ranking_observe_ms'] = rank_check_ms
+            phase['ranking_confirm_inclusive_ms'] = rank_confirm_ms
+            phase['ranking_confirm_exclusive_ms'] = max(0.0,rank_confirm_ms-phase['checker_inside_confirmation_ms'])
+            phase['adaptive_inclusive_ms'] = adaptive_profile_ms
+            phase['adaptive_switch_ms'] = sum(s.get('switch_ms',0.0) for s in switches) if is_adaptive else 0.0
+            phase['adaptive_probing_selection_ms'] = max(0.0,adaptive_profile_ms-phase['adaptive_switch_ms'])
+            phase['ranking_output_ms'] = output_ms
+            counters = dict(fp64_checker_calls=timed_checker.calls if timed_checker else None,
+                topk_extractions=getattr(ranking_monitor,'extractions',None),
+                topk_cache_hits=getattr(ranking_monitor,'cache_hits',None),
+                confirmation_attempts=getattr(ranking_monitor,'confirm_attempts',None),
+                confirmation_deferred=getattr(ranking_monitor,'confirm_skips',None),
+                cost_deferred_searches=probe_control.get('deferred',0))
             return SolveResult(
-                status=status, scores=state.double() / config.scale,
+                status=status, scores=scores, phase_timings=dict(phase),runtime_counters=counters,
                 iterations=iterations, trace=trace, switches=switches, reason=reason,
                 decisions=decisions, adaptive_profile_ms=adaptive_profile_ms,
                 termination_reason=termination, ranking_trace=ranking_trace,
@@ -157,6 +184,28 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
 
         def observe(iterations):
             nonlocal checkpoint_reference, rank_check_ms, rank_confirm_ms
+            if callable(getattr(ranking_monitor,'begin_checkpoint',None)):
+                ranking_monitor.begin_checkpoint()
+                ranking_monitor.force_confirmation = iterations == config.max_iter
+            # Fixed policies need a FP64 map only when confirming or at budget end.
+            if (ranking_monitor is not None and runtime['check_policy']=='on_demand'
+                    and not is_adaptive and iterations < config.max_iter):
+                checkpoint_reference = None
+                checker_before = timed_checker.ms
+                observed = ranking_monitor.observe(state,iteration=iterations,scale=config.scale,checker=checker)
+                phase['checker_inside_confirmation_ms'] += timed_checker.ms-checker_before
+                rank_check_ms += observed['rank_check_ms']
+                rank_confirm_ms += observed['rank_confirm_ms']
+                trace.append(dict(iteration=iterations,precision=current_precision,
+                    rho_l1_by_column=[None]*columns,max_rho_l1=None,finite=observed['finite'],
+                    residual_evaluated=False,state_dtype=str(state.dtype).removeprefix('torch.')))
+                ranking_trace.append(dict(observed['checkpoint'],precision=current_precision))
+                if event_sink is not None:
+                    event_sink('checkpoint',deepcopy(trace[-1]))
+                    event_sink('rank_checkpoint',deepcopy(ranking_trace[-1]))
+                if not observed['valid']:
+                    return 'INVALID_STATE'
+                return 'PASS' if observed['ready'] else None
             # Checkpoint-only host decisions; no per-step .item() synchronization.
             finite_columns = torch.isfinite(state).all(dim=0).reshape(-1).cpu().tolist()
             checkpoint_reference = None
@@ -188,8 +237,10 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
             if not finite:
                 return "NONFINITE"
             if ranking_monitor is not None:
+                checker_before = timed_checker.ms if timed_checker else 0.0
                 observed = ranking_monitor.observe(state, iteration=iterations, scale=config.scale,
                                                    checker=checker, reference=checkpoint_reference)
+                phase["checker_inside_confirmation_ms"] += (timed_checker.ms if timed_checker else 0.0)-checker_before
                 rank_check_ms += observed["rank_check_ms"]
                 rank_confirm_ms += observed["rank_confirm_ms"]
                 ranking_trace.append(dict(observed["checkpoint"], precision=current_precision))
@@ -212,6 +263,8 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 reference=checkpoint_reference, timing_cache=timing_cache,
                 full_search=not cached_probes or iterations % probe_interval == 0,
                 ranking_monitor=ranking_monitor if rank_policy else None,
+                search_control=probe_control if rank_policy and runtime["search_budget"] else None,
+                search_horizon=runtime["search_horizon"],
             )
             checkpoint_reference = None
             selected = decision["selected_precision"]
@@ -244,8 +297,13 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
             adapt(0)
 
         for iterations in range(1, config.max_iter + 1):
-            adaptive.iteration_step(state, next_state, mode, dangling,
-                                    alpha=config.alpha, scale=config.scale)
+            if runtime['profile_phases']:
+                _, step_ms = adaptive.measure_ms(lambda: adaptive.iteration_step(state,next_state,mode,dangling,
+                    alpha=config.alpha,scale=config.scale),state.device)
+                phase['formal_iteration_ms'] += step_ms
+            else:
+                adaptive.iteration_step(state, next_state, mode, dangling,
+                                        alpha=config.alpha, scale=config.scale)
             state, next_state = next_state, state
 
             if is_adaptive:
@@ -268,8 +326,12 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 switches.append(dict(after_iterations=iterations, **{"from": current_precision, "to": next_precision}))
                 current_precision = next_precision
                 mode = modes[current_precision]
-                state = state.to(dtype=getattr(torch, mode.spec.state_dtype))
-                next_state = torch.empty_like(state)
+                if runtime['profile_phases']:
+                    (state,next_state),switch_ms = adaptive.measure_ms(lambda: adaptive.switch_buffers(state,mode),state.device)
+                    phase['fixed_switch_ms'] += switch_ms
+                else:
+                    state = state.to(dtype=getattr(torch, mode.spec.state_dtype))
+                    next_state = torch.empty_like(state)
 
         return finish("MAX_ITER", config.max_iter,
                       "ranking rule did not trigger within the iteration budget" if ranking_monitor is not None
