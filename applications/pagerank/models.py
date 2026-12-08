@@ -73,3 +73,9 @@ class SolveResult:
     reason: str = ""
     decisions: list[dict] = field(default_factory=list)
     adaptive_profile_ms: float = 0.0
+    termination_reason: str = ""
+    ranking_trace: list[dict] = field(default_factory=list)
+    rank_check_ms: float = 0.0
+    rank_confirm_ms: float = 0.0
+    rank_output_ms: float = 0.0
+    ranking_output: dict | None = None

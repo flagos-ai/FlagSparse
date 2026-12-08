@@ -19,6 +19,9 @@ DEFAULTS = {
     "policy": {"kind": "fixed"}, "scale": {"kind": "none"},
     "reference": {"epsilon_l1": 1e-12, "max_iter": 2000},
     "online_check": {"placement": "device", "algorithm": "auto"},
+    "goal": "numerical",
+    "ranking": {"k": 100, "min_recall": 0.99, "min_ndcg": 0.99,
+                "stable_checks": 3, "exclude_seeds": True},
 }
 
 
@@ -82,6 +85,7 @@ def validate_config(cfg):
         "personalization": {"kind", "seed_nodes"}, "initialization": {"kind"},
         "reference": {"kind", "epsilon_l1", "max_iter"},
         "online_check": {"kind", "placement", "algorithm"},
+        "ranking": set(DEFAULTS["ranking"]),
         "policy": {"kind", "start_precision", "switches", "candidates", "theta", "probe_repeats", "horizon",
                    "probe_strategy", "probe_interval", "timing_refresh_interval", "min_gain"},
     }
@@ -92,6 +96,10 @@ def validate_config(cfg):
         raise ValueError("only schema_version=1 is supported")
     if cfg["task"] not in {"pr", "ppr"}:
         raise ValueError("task must be pr or ppr")
+    if cfg["goal"] not in {"numerical", "ranking"}:
+        raise ValueError("goal must be numerical or ranking")
+    from .ranking import RankingProtocol
+    RankingProtocol(**cfg["ranking"])
     alpha = cfg["alpha"]
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or not 0 <= alpha < 1:
         raise ValueError("alpha must satisfy 0 <= alpha < 1")
@@ -140,7 +148,7 @@ def validate_config(cfg):
         raise ValueError("the checker must use one fixed algorithm")
     cfg["online_check"]["algorithm"] = check_tokens[0]
     policy = cfg["policy"]
-    if policy["kind"] not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost"}:
+    if policy["kind"] not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost", "adaptive_rank_cost"}:
         raise ValueError("unknown precision policy")
     if policy["kind"] == "fixed_switch":
         if set(policy) - {"kind", "start_precision", "switches"}:
@@ -154,11 +162,15 @@ def validate_config(cfg):
         if not cfg["initial_check"]:
             raise ValueError("adaptive policies require the initial original-problem residual check")
         from .precision_policy import AdaptivePolicy
-        policy.setdefault("candidates", ["fp16_fp32", "bf16_fp32", "fp32", "fp64"])
+        rank_policy = policy["kind"] == "adaptive_rank_cost"
+        if rank_policy and cfg["goal"] != "ranking":
+            raise ValueError("adaptive_rank_cost requires goal=ranking")
+        policy.setdefault("candidates", ["fp16_fp32", "fp32", "fp64"] if rank_policy else
+                          ["fp16_fp32", "bf16_fp32", "fp32", "fp64"])
         policy.setdefault("theta", 0.05)
         policy.setdefault("probe_repeats", 2)
         policy.setdefault("horizon", None)
-        policy.setdefault("probe_strategy", "legacy")
+        policy.setdefault("probe_strategy", "cached" if rank_policy else "legacy")
         policy.setdefault("probe_interval", None)
         policy.setdefault("timing_refresh_interval", 50)
         policy.setdefault("min_gain", 0.0)

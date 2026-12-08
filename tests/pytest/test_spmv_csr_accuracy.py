@@ -2768,7 +2768,16 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
         monkeypatch.setattr(kernels, name, forbidden)
     lengths = ([0] * 17 + [1, 2, 3, 4, 7, 8, 9, 31, 63, 64, 127, 128, 255, 256, 257, 2049, 0, 1]
                if case == "boundary" else [] if case == "zero_rows" else [0] * 35)
-    if case == "boundary" and not _MIXED_QUICK_MODE:
+    # HCU's classified fragment path previously failed only on this long row.
+    # Keep it in quick for both default and no-fastpath classified runs; CUDA's
+    # quick matrix and every tolerance retain their existing coverage/contract.
+    hcu_classified_boundary = (
+        _MIXED_QUICK_MODE and case == "boundary"
+        and alg == "csr_merge_classified_atomic"
+        and spmv_mod._csr_config.is_hcu_caps(
+            spmv_mod._spmv_backend_caps(accelerator_device()))
+    )
+    if case == "boundary" and (not _MIXED_QUICK_MODE or hcu_classified_boundary):
         lengths += [65537] + [0] * 129 + [1, 257, 0, 1]
     if case == "event_gap":
         # Empty event tiles, a mixed-owner tile spanning empty rows, and a long
@@ -2811,7 +2820,19 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
             out.fill_(float("nan"))
             actual, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, timing=timing, return_meta=True)
             expected = golden_csr(a.to(ref_type), i, p, x.to(ref_type), shape, op).to(output_dtype)
-            torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+            actual_host = actual.cpu()
+            try:
+                torch.testing.assert_close(actual_host, expected, rtol=rtol, atol=atol)
+            except AssertionError:
+                diagnostic = dict(timing=timing, config=dict(prepared.config),
+                                  actual_shape=list(actual_host.shape), expected_shape=list(expected.shape))
+                if actual_host.shape == expected.shape:
+                    mismatches = (~torch.isclose(actual_host, expected, rtol=rtol, atol=atol)).nonzero().flatten()
+                    indices = mismatches[:8].tolist()
+                    diagnostic.update(mismatch_count=mismatches.numel(), indices=indices,
+                                      actual=actual_host[indices].tolist(), expected=expected[indices].tolist())
+                record_property("abc_failure", diagnostic)
+                raise
             assert actual is out and meta["alg_resolved"] == alg
             assert meta["ms"] == meta["gpu_ms"] + meta["process_cpu_ms"]
             assert meta["process_cpu_ms"] == 0 and meta["descriptor_peak_bytes"] == 0
@@ -2848,6 +2869,111 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
     assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
     for value, original in zip((a, i, p, x), originals):
         torch.testing.assert_close(value, original, rtol=0, atol=0)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES[:6])
+@pytest.mark.parametrize("alg,strategy", [
+    pytest.param("csr_merge_classified_atomic", "cta_segmented_scan", id="classified-scan"),
+    pytest.param("csr_merge_classified_atomic", "strip_atomics", id="classified-strip"),
+    pytest.param("csr_merge_smem_atomic", "smem", id="tle-smem"),
+])
+@pytest.mark.parametrize("strips,events", [
+    pytest.param(64, 4, id="q256-c64-l4"),
+    pytest.param(64, 2, id="q128-c64-l2"),
+    pytest.param(32, 4, id="q128-c32-l4"),
+    pytest.param(32, 2, id="q64-c32-l2"),
+])
+@pytest.mark.parametrize("warps", [pytest.param(1, id="w1"), pytest.param(2, id="w2")])
+def test_spmv_csr_hcu_merge_block_sweep(dtype, output_dtype, alg, strategy,
+                                      strips, events, warps, record_property):
+    """Compare production HCU merge routes at fixed input/precision/FAST settings.
+
+    These are compilation and repeated accuracy checks, not performance samples.
+    Failures remain failures so every launch geometry can be compared in JUnit.
+    """
+    caps = spmv_mod._spmv_backend_caps(accelerator_device())
+    if not spmv_mod._csr_config.is_hcu_caps(caps):
+        pytest.skip("HCU wave64 block-size diagnostic")
+    config = dict(strips_per_program=strips, events_per_strip=events,
+                  num_warps=warps, single_row_fastpath=True)
+    if alg == "csr_merge_classified_atomic":
+        config["hcu_fragment_merge"] = strategy
+    lengths = [0] * 17 + [1, 2, 3, 4, 7, 8, 9, 31, 63, 64, 127, 128,
+                           255, 256, 257, 2049, 0, 1]
+    if not _MIXED_QUICK_MODE:
+        lengths += [65537] + [0] * 129 + [1, 257, 0, 1]
+    repetitions = 1 if _MIXED_QUICK_MODE else 3
+    case = dict(algorithm=alg, strategy=strategy, mode="quick" if _MIXED_QUICK_MODE else "normal",
+                config=config, events_per_program=strips * events,
+                threads_per_program=warps * caps.subgroup_width,
+                a_dtype=str(dtype), rhs_dtype=str(dtype), output_dtype=str(output_dtype),
+                compute_dtype=spmv_mod._csr_config.compute_dtype(alg, dtype),
+                index_dtype="int32", indptr_dtype="int32", op="non", x_stride=3, y_stride=3,
+                backend=caps.backend, compiler_backend=caps.compiler_backend, arch=caps.arch,
+                subgroup_width=caps.subgroup_width, shape=[len(lengths), 19],
+                nnz=sum(lengths), longest_row=max(lengths), repetitions=repetitions)
+    record_property("block_sweep_case", json.dumps(case, sort_keys=True))
+    reason = spmv_mod._csr_config.abc_tle_reason(alg, backend=spmv_mod._backend_name())
+    if reason:
+        pytest.skip(reason)
+
+    a, i, p, _, shape = _native_case(lengths, dtype, torch.int32, torch.int32, n=19)
+    a.copy_(((torch.arange(a.numel(), device=a.device) % 7 - 3).float() / 16).to(dtype))
+    x_storage = torch.empty(shape[1] * 3, dtype=dtype, device=a.device)
+    x = x_storage[::3]
+    x.copy_(((torch.arange(shape[1], device=a.device) % 5 - 2).float() / 8).to(dtype))
+    backing = torch.full((shape[0] * 3,), float("nan"), dtype=output_dtype, device=a.device)
+    out = backing[::3]
+    originals = [value.clone() for value in (a, i, p, x)]
+    prepared = _new_prepared(a, i, p, shape, alg, config=config)
+    record_property("block_sweep_resolved", json.dumps(prepared.config, sort_keys=True))
+    assert prepared.config["strips_per_program"] == strips
+    assert prepared.config["events_per_strip"] == events and prepared.config["num_warps"] == warps
+    expected = golden_csr(a.double(), i, p, x.double(), shape, "non").to(output_dtype)
+    rtol, atol = close_tolerances(output_dtype)
+    runs = []
+    try:
+        for repetition in range(repetitions):
+            for timing in (False, True):
+                run = dict(repetition=repetition, timing=timing, status="ERROR")
+                runs.append(run)
+                out.fill_(float("nan"))
+                actual, meta = spmv_mod.flagsparse_spmv_csr_run(
+                    prepared, x, out=out, timing=timing, return_meta=True)
+                run["fragment_merge_strategy"] = meta.get("fragment_merge_strategy")
+                actual_host = actual.cpu()
+                mismatch = (~torch.isclose(actual_host, expected, rtol=rtol, atol=atol)).nonzero().flatten()
+                indices = mismatch[:8].tolist()
+                run.update(mismatch_count=mismatch.numel(), indices=indices,
+                           actual=actual_host[indices].tolist(), expected=expected[indices].tolist())
+                if not _MIXED_QUICK_MODE:
+                    run.update(long_row_actual=actual_host[35].item(), long_row_expected=expected[35].item())
+                run["status"] = "FAIL"
+                try:
+                    torch.testing.assert_close(actual_host, expected, rtol=rtol, atol=atol)
+                    assert actual is out and meta["alg_resolved"] == alg
+                    assert meta["execution_path"] == "native_" + alg
+                    if alg == "csr_merge_classified_atomic":
+                        assert meta["fragment_merge_strategy"] == strategy
+                    assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
+                    for value, original in zip((a, i, p, x), originals):
+                        torch.testing.assert_close(value, original, rtol=0, atol=0)
+                except AssertionError as exc:
+                    # Preserve repeated failures/successes of the same launch
+                    # shape, instead of hiding intermittent errors after run 1.
+                    run.update(error_type=type(exc).__name__, error=str(exc)[:2000])
+                else:
+                    run["status"] = "PASS"
+    except Exception as exc:
+        if runs:
+            runs[-1].update(error_type=type(exc).__name__, error=str(exc)[:2000])
+        raise
+    finally:
+        record_property("block_sweep_runs", json.dumps(runs, sort_keys=True))
+    failed = sum(run["status"] != "PASS" for run in runs)
+    if failed:
+        pytest.fail(f"{failed}/{len(runs)} block-sweep runs failed; see block_sweep_runs JUnit property")
 
 
 @pytest.mark.spmv_csr

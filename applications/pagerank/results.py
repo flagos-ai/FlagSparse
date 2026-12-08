@@ -104,6 +104,161 @@ def _failure_class(members, eligible):
     return "none" if eligible else "incomplete_or_inconsistent"
 
 
+_RANKING_IDENTITIES = ("ranking_protocol_id", "candidate_mask_hash", "reference_id",
+                       "ranking_stop_rule_id", "rank_timing_contract")
+
+
+def _ranking_columns(row):
+    columns = row.get("ranking_quality_by_column")
+    batch = row.get("batch_size")
+    if (type(batch) is not int or batch < 1 or not isinstance(columns, list)
+            or len(columns) != batch or any(not isinstance(s, str) for s in columns)):
+        return None
+    return columns
+
+
+def _ranking_row_good(row):
+    columns = _ranking_columns(row)
+    if (row.get("execution_status") != "OK" or row.get("ranking_quality") != "PASS"
+            or row.get("status") in {"ERROR", "OOM", "NONFINITE", "UNSUPPORTED"}
+            or columns is None or any(s != "PASS" for s in columns)):
+        return False
+    protocol = row.get("ranking_protocol")
+    if not isinstance(protocol, dict):
+        return False
+    for field, threshold_name in (("recall_tie_at_k_by_column", "min_recall"),
+                                  ("ndcg_ref_at_k_by_column", "min_ndcg")):
+        threshold = protocol.get(threshold_name)
+        if type(threshold) not in (int, float) or not math.isfinite(threshold) or not 0 < threshold <= 1:
+            return False
+        values = row.get(field)
+        if (not isinstance(values, list) or len(values) != row["batch_size"]
+                or any(type(v) not in (int, float) or not math.isfinite(v) or not threshold <= v <= 1 for v in values)):
+            return False
+    return True
+
+
+def _ranking_aggregate(run_id, case_id, members):
+    """Ranking qualification never inherits the numerical PASS/MAX_ITER gate."""
+    first = members[0]
+    good = [r for r in members if _ranking_row_good(r)]
+    times = [r["rank_query_wall_ms"] for r in good
+             if type(r.get("rank_query_wall_ms")) in (float, int)
+             and math.isfinite(r["rank_query_wall_ms"]) and r["rank_query_wall_ms"] > 0]
+    repeats, expected = [r.get("repeat") for r in members], first.get("expected_repeats")
+    invariants = ("comparison_key", "goal", "graph_id", "graph_hash", "query_hash", "alpha",
+                  "backend", "device", "operator", "algorithm", "precision", "policy_kind", "policy",
+                  "scale", "batch_size", "max_iter", "check_every", "adaptive_probe_strategy", "code_identity", "ranking_protocol", *_RANKING_IDENTITIES)
+    inconsistent = [name for name in invariants if any(r.get(name) != first.get(name) for r in members)]
+    complete = (type(expected) is int and expected > 0 and len(good) == expected == len(members)
+                and all(type(i) is int for i in repeats) and set(repeats) == set(range(expected))
+                and all(r.get("expected_repeats") == expected and r.get("code_stable") is True for r in members)
+                and all(isinstance(first.get(name), str) and first[name] for name in (
+                    *_RANKING_IDENTITIES, "code_identity", "comparison_key", "graph_hash", "query_hash"))
+                and len(times) == expected and not inconsistent)
+    statuses = {str(r.get("status", "UNKNOWN")) for r in members}
+    executions = {str(r.get("execution_status", "UNKNOWN")) for r in members}
+    quality_statuses = {str(r.get("ranking_quality", "NOT_EVALUATED")) for r in members}
+    if executions & {"ERROR", "OOM", "NONFINITE"} or statuses & {"ERROR", "OOM", "NONFINITE"}:
+        failure = "execution"
+    elif "UNSUPPORTED" in executions or "UNSUPPORTED" in statuses:
+        failure = "unsupported"
+    elif "FAIL" in quality_statuses:
+        failure = "ranking"
+    elif quality_statuses & {"NOT_APPLICABLE", "REFERENCE_AMBIGUOUS", "REFERENCE_INVALID", "NOT_EVALUATED"}:
+        failure = "ranking_unassessed"
+    else:
+        failure = "none" if complete else "incomplete_or_inconsistent"
+    # Coverage counts registered queries, not duplicated/corrupt observations.
+    # Ambiguous repetitions are excluded from coverage while attempted/status
+    # counts above retain every source record for diagnosis.
+    registered = defaultdict(list)
+    invalid_repeat_records = 0
+    for record in members:
+        index = record.get("repeat")
+        if type(expected) is int and expected > 0 and type(index) is int and 0 <= index < expected:
+            registered[index].append(record)
+        else:
+            invalid_repeat_records += 1
+    coverage_rows = [group[0] for group in registered.values() if len(group) == 1]
+    duplicate_repeat_records = sum(len(group) - 1 for group in registered.values())
+    column_statuses = [s for r in coverage_rows for s in (_ranking_columns(r) or [])]
+    returned = [s for r in coverage_rows if r.get("termination_reason") == "RANK_RULE"
+                for s in (_ranking_columns(r) or [])]
+    early = [s for r in coverage_rows if r.get("termination_reason") == "RANK_RULE"
+             and r.get("stopped_before_budget") is True for s in (_ranking_columns(r) or [])]
+    boundary_rule = [s for r in coverage_rows if r.get("termination_reason") == "RANK_RULE"
+                     and type(r.get("max_iter")) is int and r.get("iterations") == r["max_iter"]
+                     for s in (_ranking_columns(r) or [])]
+    budget = [s for r in coverage_rows if r.get("termination_reason") == "MAX_ITER"
+              for s in (_ranking_columns(r) or [])]
+    expected_queries = expected * first["batch_size"] if type(expected) is int and type(first.get("batch_size")) is int else None
+    def metric_values(field):
+        return [v for r in members if isinstance(r.get(field), list) for v in r[field]
+                if type(v) in (int, float) and math.isfinite(v)]
+    recalls, ndcgs = metric_values("recall_tie_at_k_by_column"), metric_values("ndcg_ref_at_k_by_column")
+    percentiles = statistics.quantiles(times, n=4, method="inclusive") if len(times) > 1 else None
+    row = {k: first.get(k) for k in (
+        "comparison_key", "graph_id", "graph_hash", "query_hash", "backend", "device", "operator", "algorithm",
+        "precision", "policy_kind", "policy", "scale", "batch_size", "max_iter", "check_every", "evidence", "alpha", "epsilon_l1",
+        "code_identity", "adaptive_available_candidates", "adaptive_unavailable_candidates", "ranking_protocol", *_RANKING_IDENTITIES)}
+    row.update(goal="ranking", run_id=run_id, case_id=case_id, passed=len(good), attempted=len(members),
+               expected=expected, eligible=bool(complete), inconsistent_fields=inconsistent,
+               policy_variant=_policy_variant(first), policy_identity=identity(first.get("policy") or {"kind": first.get("policy_kind")}),
+               adaptive_probe_strategy=_probe_strategy(first), failure_class=failure,
+               status_counts={s: sum(str(r.get("status", "UNKNOWN")) == s for r in members) for s in sorted(statuses)},
+               ranking_status_counts={s: sum(str(r.get("ranking_quality", "NOT_EVALUATED")) == s for r in members) for s in sorted(quality_statuses)},
+               numerical_status_counts={s: sum(r.get("numerical_quality", "NOT_EVALUATED") == s for r in members)
+                                        for s in sorted({r.get("numerical_quality", "NOT_EVALUATED") for r in members})},
+               termination_counts={s: sum(r.get("termination_reason", "UNKNOWN") == s for r in members)
+                                   for s in sorted({r.get("termination_reason", "UNKNOWN") for r in members})},
+               comparison_time_field="rank_query_wall_ms",
+               median_comparison_ms=statistics.median(times) if times else None,
+               median_rank_query_ms=statistics.median(times) if times else None,
+               iqr_rank_query_ms=percentiles[2] - percentiles[0] if percentiles else 0.0 if times else None,
+               median_rank_solve_ms=_median(good, "rank_solve_wall_ms"),
+               median_solve_ms=_median(good, "solve_wall_ms"),
+               min_solve_ms=min(_finite_values(good, "solve_wall_ms"), default=None),
+               max_solve_ms=max(_finite_values(good, "solve_wall_ms"), default=None),
+               median_rank_check_ms=_median(good, "rank_check_ms"),
+               median_rank_confirm_ms=_median(good, "rank_confirm_ms"),
+               median_output_transfer_ms=_median(good, "output_transfer_ms"),
+               median_iterations=_median(good, "iterations"),
+               registered_query_count=expected_queries, observed_query_count=len(column_statuses),
+               duplicate_repeat_records=duplicate_repeat_records, invalid_repeat_records=invalid_repeat_records,
+               passed_query_count=column_statuses.count("PASS"),
+               failed_query_count=column_statuses.count("FAIL"),
+               unassessed_query_count=sum(s not in {"PASS", "FAIL"} for s in column_statuses),
+               query_pass_rate=column_statuses.count("PASS") / expected_queries if expected_queries and len(column_statuses) <= expected_queries else None,
+               missing_query_records=max(0, expected_queries - len(column_statuses)) if expected_queries is not None else None,
+               rule_returned_query_count=len(returned), false_stop_query_count=returned.count("FAIL"),
+               false_stop_rate=returned.count("FAIL") / len(returned) if returned else None,
+               rule_unassessed_query_count=sum(s not in {"PASS", "FAIL"} for s in returned),
+               early_returned_query_count=len(early), early_passed_query_count=early.count("PASS"),
+               budget_boundary_rule_query_count=len(boundary_rule),
+               budget_returned_query_count=len(budget), budget_passed_query_count=budget.count("PASS"),
+               worst_recall_tie_at_k=min(recalls, default=None), worst_ndcg_ref_at_k=min(ndcgs, default=None),
+               max_observed_l1_error=max(_finite_values(members, "l1_error_max"), default=None),
+               max_observed_rho_l1=max(_finite_values(members, "max_rho_l1"), default=None),
+               max_observed_mass_error=max(_finite_values(members, "mass_error_max"), default=None),
+               speedup=None, comparison_reason="no eligible ranking baseline")
+    for field in ("adaptive_profile_ms", "adaptive_decision_count", "adaptive_full_search_count", "adaptive_guard_only_count",
+                  "adaptive_guard_escalation_count", "adaptive_probe_step_count", "adaptive_timed_probe_step_count",
+                  "adaptive_reference_reuse_count"):
+        row[f"median_{field}"] = _median(good, field)
+    return row
+
+
+def _same_quality(left, right):
+    goal = left.get("goal", "numerical")
+    if goal != right.get("goal", "numerical") or left.get("alpha") != right.get("alpha"):
+        return False
+    if goal == "ranking":
+        return all(left.get(k) and left.get(k) == right.get(k) for k in _RANKING_IDENTITIES) and all(
+            left.get(k) == right.get(k) for k in ("graph_hash", "query_hash", "backend", "device", "batch_size", "max_iter", "check_every", "code_identity", "ranking_protocol"))
+    return left.get("epsilon_l1") == right.get("epsilon_l1")
+
+
 def aggregate(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -112,6 +267,9 @@ def aggregate(rows):
     summaries = []
     for (run_id, case_id), members in groups.items():
         first = members[0]
+        if first.get("goal") == "ranking":
+            summaries.append(_ranking_aggregate(run_id, case_id, members))
+            continue
         good = [r for r in members if r["status"] == "PASS"]
         times = [r["solve_wall_ms"] for r in good if type(r.get("solve_wall_ms")) in (float, int)
                  and math.isfinite(r["solve_wall_ms"]) and r["solve_wall_ms"] > 0]
@@ -122,7 +280,7 @@ def aggregate(rows):
         invariant_fields = (
             "comparison_key", "graph_id", "graph_hash", "query_hash", "alpha", "epsilon_l1",
             "backend", "device", "operator", "algorithm", "precision", "policy_kind", "policy",
-            "scale", "batch_size", "adaptive_probe_strategy", "code_identity",
+            "scale", "batch_size", "adaptive_probe_strategy", "code_identity", "goal",
         )
         inconsistent = [name for name in invariant_fields
                         if any(r.get(name) != first.get(name) for r in members)]
@@ -142,7 +300,7 @@ def aggregate(rows):
             "comparison_key", "graph_id", "query_hash", "backend", "device", "operator",
             "algorithm", "precision", "policy_kind", "policy", "scale", "batch_size", "evidence",
             "epsilon_l1", "alpha", "adaptive_available_candidates", "adaptive_unavailable_candidates")}
-            | {"run_id": run_id, "case_id": case_id, "passed": len(good),
+            | {"goal": "numerical", "run_id": run_id, "case_id": case_id, "passed": len(good),
                "attempted": len(members), "expected": expected, "eligible": complete,
                "residual_threshold": threshold,
                "policy_variant": _policy_variant(first),
@@ -152,6 +310,8 @@ def aggregate(rows):
                "failure_class": _failure_class(members, complete),
                "status_counts": {s: sum(r["status"] == s for r in members) for s in sorted({r["status"] for r in members})},
                "median_solve_ms": statistics.median(times) if times else None,
+               "comparison_time_field": "solve_wall_ms",
+               "median_comparison_ms": statistics.median(times) if times else None,
                "min_solve_ms": min(times) if times else None,
                "max_solve_ms": max(times) if times else None,
                "median_iterations": statistics.median([r["iterations"] for r in good]) if good else None,
@@ -174,7 +334,7 @@ def aggregate(rows):
 
 def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, baseline_alg=None,
                    baseline_policy="fixed", *, baseline_probe_strategy=None):
-    if baseline_policy not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost"}:
+    if baseline_policy not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost", "adaptive_rank_cost"}:
         raise ValueError("unknown baseline policy")
     if baseline_probe_strategy not in {None, "legacy", "cached"}:
         raise ValueError("unknown baseline probe strategy")
@@ -190,7 +350,7 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
             row["comparison_reason"] = "not all registered repetitions passed"
             continue
         matches = [b for b in summaries if b["eligible"] and b["comparison_key"] == row["comparison_key"]
-                   and b.get("epsilon_l1") == row.get("epsilon_l1") and b.get("alpha") == row.get("alpha")
+                   and _same_quality(row, b)
                    and b["precision"] == baseline_precision and b["policy_kind"] == baseline_policy
                    and (baseline_probe_strategy is None or _probe_strategy(b) == baseline_probe_strategy)
                    and b["operator"] == (baseline_mode or row["operator"])
@@ -203,7 +363,7 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
             row["comparison_reason"] = "ambiguous baseline" if matches else "no eligible baseline"
             continue
         baseline = matches[0]
-        row["speedup"] = baseline["median_solve_ms"] / row["median_solve_ms"]
+        row["speedup"] = baseline.get("median_comparison_ms", baseline["median_solve_ms"]) / row.get("median_comparison_ms", row["median_solve_ms"])
         row["baseline_case"] = baseline["case_id"]
         row["baseline_policy"] = baseline_policy
         row["baseline_probe_strategy"] = _probe_strategy(baseline)
@@ -227,17 +387,19 @@ def summarize(input_dir, output_dir, *, baseline_precision="fp32", baseline_mode
     out = create_output(output_dir)
     write_csv(out / "summary.csv", summaries)
     write_json(out / "summary.json", {"source_files": [str(p.resolve()) for p in paths], "cases": summaries})
-    text = ["# PageRank results", "", "Times are complete solve wall times. CPU runs are diagnostics only.",
+    text = ["# PageRank results", "", "Numerical rows compare solve_wall_ms; ranking rows compare rank_query_wall_ms. CPU runs are diagnostics only.",
             "Failed or incomplete repetitions never receive a speedup.", "",
-            "Each quality target is compared separately. Numerical failures (MAX_ITER/QUALITY_FAIL/NONFINITE) are distinguished from execution errors.", "",
+            "Each quality target is compared separately. Ranking eligibility is independent of numerical convergence; budget returns are not early-stop successes.",
+            "Ranking quality is required for every query and repetition; unassessed and failed queries remain in coverage counts.", "",
             f"Baseline: precision={baseline_precision}, policy={baseline_policy}, probe_strategy={baseline_probe_strategy or 'unspecified'}.", "",
             "Adaptive rows use FP64 as the initial precision; policy and decision traces describe the actual precision schedule.", "",
-            "| Graph | Epsilon L1 | Operator | Algorithm | Policy variant | Initial/fixed precision | Scale | B | Passed/attempted | Failure class | Median ms | Speedup |",
-            "|---|---:|---|---|---|---|---:|---:|---:|---|---:|---:|"]
+            "| Graph | Goal | Epsilon L1 | Operator | Algorithm | Policy variant | Initial/fixed precision | Scale | B | Passed/attempted | Failure class | Compared time | Median ms | Speedup | Worst recall | Worst NDCG | Query coverage |",
+            "|---|---|---:|---|---|---|---|---:|---:|---:|---|---|---:|---:|---:|---:|---|"]
     for r in summaries:
-        ms = f'{r["median_solve_ms"]:.6g}' if r["median_solve_ms"] is not None else "N/A"
+        ms = f'{r["median_comparison_ms"]:.6g}' if r["median_comparison_ms"] is not None else "N/A"
         sp = f'{r["speedup"]:.4g}' if r["speedup"] is not None else "N/A"
-        text.append(f'| {r["graph_id"]} | {r["epsilon_l1"]} | {r["operator"]} | {r["algorithm"]} | {r["policy_variant"]} | {r["precision"]} | {r["scale"]} | {r["batch_size"]} | {r["passed"]}/{r["attempted"]} | {r["failure_class"]} | {ms} | {sp} |')
+        coverage = f'{r["passed_query_count"]}/{r["registered_query_count"]}' if r.get("goal") == "ranking" else "N/A"
+        text.append(f'| {r["graph_id"]} | {r["goal"]} | {r["epsilon_l1"]} | {r["operator"]} | {r["algorithm"]} | {r["policy_variant"]} | {r["precision"]} | {r["scale"]} | {r["batch_size"]} | {r["passed"]}/{r["attempted"]} | {r["failure_class"]} | {r["comparison_time_field"]} | {ms} | {sp} | {r.get("worst_recall_tie_at_k", "N/A")} | {r.get("worst_ndcg_ref_at_k", "N/A")} | {coverage} |')
     (out / "summary.md").write_text("\n".join(text) + "\n", encoding="utf-8")
     if plots:
         _plot(paths, summaries, out)
@@ -251,9 +413,9 @@ def _plot(paths, summaries, out):
     valid = [r for r in summaries if r["eligible"]]
     if valid:
         fig, ax = plt.subplots(figsize=(max(7, min(18, len(valid) * 0.6)), 5))
-        ax.bar(range(len(valid)), [r["median_solve_ms"] for r in valid])
-        ax.set_xticks(range(len(valid)), [f'{r["graph_id"]}\n{r["operator"]}/{r["policy_variant"]}/{r["precision"]}\nB={r["batch_size"]}, s={r["scale"]}, eps={r["epsilon_l1"]}' for r in valid], rotation=60, ha="right")
-        ax.set_ylabel("Complete solve time (ms), median")
+        ax.bar(range(len(valid)), [r["median_comparison_ms"] for r in valid])
+        ax.set_xticks(range(len(valid)), [f'{r["graph_id"]}\n{r["operator"]}/{r["policy_variant"]}/{r["precision"]}\nB={r["batch_size"]}, {r["goal"]}; {r["comparison_time_field"]}' for r in valid], rotation=60, ha="right")
+        ax.set_ylabel("Declared application time (ms), median")
         fig.tight_layout()
         fig.savefig(out / "solve_times.png", dpi=180)
         fig.savefig(out / "solve_times.svg")

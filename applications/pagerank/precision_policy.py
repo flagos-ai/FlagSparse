@@ -91,7 +91,11 @@ class AdaptivePolicy:
 
     ``adaptive_error`` chooses the first feasible candidate in the supplied
     order. ``adaptive_cost`` minimizes step_ms + switch_ms / horizon, retaining
-    a feasible current mode on ties. Neither policy predicts future residuals.
+    a feasible current mode on ties. ``adaptive_rank_cost`` uses that same cost
+    rule with fresh per-column, same-state ranking guards instead of the L1
+    error budget. It requires cached probing and a solver ranking monitor;
+    its local guard does not certify final-reference ranking quality.
+    These policies do not predict future residuals or final ranking quality.
     Cached probing retains fresh per-column error checks while reusing only
     timing estimates. A longer full-search interval never suppresses the
     current-mode guard at a residual checkpoint. ``min_gain`` is a fractional
@@ -112,8 +116,8 @@ class AdaptivePolicy:
     def __init__(self, kind="adaptive_error", candidates=None, theta=0.05,
                  probe_repeats=2, horizon=None, probe_strategy="legacy",
                  probe_interval=None, timing_refresh_interval=50, min_gain=0.0):
-        if kind not in ("adaptive_error", "adaptive_cost"):
-            raise ValueError("adaptive kind must be adaptive_error or adaptive_cost")
+        if kind not in ("adaptive_error", "adaptive_cost", "adaptive_rank_cost"):
+            raise ValueError("adaptive kind must be adaptive_error, adaptive_cost or adaptive_rank_cost")
         if candidates is None:
             candidates = ["fp16_fp32", "bf16_fp32", "fp32", "fp64"]
         if not isinstance(candidates, (list, tuple)) or not candidates:
@@ -129,6 +133,8 @@ class AdaptivePolicy:
             _iteration(horizon, positive=True)
         if probe_strategy not in ("legacy", "cached"):
             raise ValueError("probe_strategy must be legacy or cached")
+        if kind == "adaptive_rank_cost" and probe_strategy != "cached":
+            raise ValueError("adaptive_rank_cost requires cached probing")
         if probe_interval is not None:
             _iteration(probe_interval, positive=True)
             if probe_strategy == "legacy":

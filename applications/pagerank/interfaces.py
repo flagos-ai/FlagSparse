@@ -45,3 +45,28 @@ class CombinedAdaptiveResidualChecker(AdaptiveResidualChecker, Protocol):
         does not permit reusing errors from a previous state.
         """
         ...
+
+
+class RankingObserver(Protocol):
+    """Online observations never receive the converged offline reference.
+
+    Confirmation uses only an independent one-step map of the current state.
+    It is a probe, not an accepted iterate or a proof of final ranking quality.
+    """
+
+    def reset(self) -> None:
+        """Clear per-solve stability history before a new solve/repetition."""
+        ...
+
+    def observe(self, state: Any, *, iteration: int, scale: float,
+                checker: AdaptiveResidualChecker, reference: Any = None) -> dict:
+        """Return ready/valid, a compact checkpoint and per-call wall times."""
+        ...
+
+    def compare_step(self, candidate: Any, reference: Any, *, scale: float = 1.0) -> dict:
+        """Compare candidate/scale with a same-state FP64 step in probability units."""
+        ...
+
+    def extract(self, state: Any, *, scale: float = 1.0) -> dict:
+        """Materialize only the compact ranking output, including transfer cost."""
+        ...

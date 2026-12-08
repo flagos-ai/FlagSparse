@@ -32,7 +32,7 @@ def parser():
         p.add_argument("--config")
         p.add_argument("--manifest")
         p.add_argument("--graph-ids")
-        p.add_argument("--synthetic", nargs="?", const="tiny4", choices=["tiny4", "sink3", "all_dangling"])
+        p.add_argument("--synthetic", nargs="?", const="tiny4", choices=["tiny4", "sink3", "all_dangling", "ranktoy"])
         p.add_argument("--weighted", action="store_true", help="preserve nonnegative weights; default unweighted")
         p.add_argument("--orientation", choices=["row_to_col", "col_to_row"])
         p.add_argument("--task", choices=["pr", "ppr"])
@@ -50,6 +50,13 @@ def parser():
         p.add_argument("--seed", type=int)
         p.add_argument("--alpha", type=float)
         p.add_argument("--epsilon", type=float)
+        p.add_argument("--goal", choices=["numerical", "ranking"])
+        p.add_argument("--rank-k", type=int)
+        p.add_argument("--rank-min-recall", type=float)
+        p.add_argument("--rank-min-ndcg", type=float)
+        p.add_argument("--rank-stable-checks", type=int)
+        p.add_argument("--rank-include-seed", action="store_true", help="include PPR query seeds in ranking candidates")
+        p.add_argument("--artifact-root", help="shared small reference/source artifacts; no full score arrays are stored here")
         p.add_argument("--max-iter", type=int)
         p.add_argument("--check-every", type=int)
         p.add_argument("--no-initial-check", action="store_true")
@@ -58,7 +65,7 @@ def parser():
         p.add_argument("--scale", help="positive multiplier or n (explicitly experimental)")
         p.add_argument("--start-precision", choices=list(PRECISIONS))
         p.add_argument("--switches", help="e.g. 10:fp32,40:fp64; completed iterations before switch")
-        p.add_argument("--policy", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost"])
+        p.add_argument("--policy", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost", "adaptive_rank_cost"])
         p.add_argument("--adaptive-candidates", help="ordered precision names; must include fp64")
         p.add_argument("--adaptive-theta", type=float, help="per-column one-step error / original residual budget")
         p.add_argument("--adaptive-probe-repeats", type=int, help="same-state full-step samples per candidate")
@@ -75,6 +82,8 @@ def parser():
         p.add_argument("--checker-alg", help="one fixed FP64 algorithm; independent of --alg")
         p.add_argument("--reference-epsilon", type=float)
         p.add_argument("--save-scores", action="store_true")
+        p.add_argument("--save-reference-scores", action="store_true",
+                       help="save full FP64 reference arrays for run; quality checks always use the reference, even without this flag")
         p.add_argument("--fail-fast", action="store_true")
         p.add_argument("--output", required=True, help="new/empty output directory")
     p = commands.add_parser("algorithms", help="list public registered algorithms (not a device verification)")
@@ -87,7 +96,7 @@ def parser():
     p.add_argument("--baseline-precision", default="fp32", choices=list(PRECISIONS))
     p.add_argument("--baseline-mode", choices=["spmv", "spmm", "columnwise_spmv"])
     p.add_argument("--baseline-alg")
-    p.add_argument("--baseline-policy", default="fixed", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost"])
+    p.add_argument("--baseline-policy", default="fixed", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost", "adaptive_rank_cost"])
     p.add_argument("--baseline-probe-strategy", choices=["legacy", "cached"],
                    help="disambiguate adaptive baseline variants")
     p.add_argument("--plots", action="store_true", help="export PNG/SVG using matplotlib")
@@ -101,6 +110,14 @@ def configuration(args):
     for arg, key in simple.items():
         if getattr(args, arg) is not None:
             overrides[key] = getattr(args, arg)
+    if args.goal is not None:
+        overrides["goal"] = args.goal
+    for arg, key in (("rank_k", "k"), ("rank_min_recall", "min_recall"),
+                     ("rank_min_ndcg", "min_ndcg"), ("rank_stable_checks", "stable_checks")):
+        if getattr(args, arg) is not None:
+            overrides.setdefault("ranking", {})[key] = getattr(args, arg)
+    if args.rank_include_seed:
+        overrides.setdefault("ranking", {})["exclude_seeds"] = False
     execution = {}
     for arg, key in [("backend", "provider"), ("device", "device"), ("alg", "algorithm"),
                      ("operator", "product_mode"), ("profile", "profile")]:
@@ -182,6 +199,10 @@ def configuration(args):
     if args.graph_ids:
         overrides["graph_ids"] = args.graph_ids.split(",")
     cfg = load_config(args.config, overrides)
+    if cfg["goal"] != "ranking" and "ranking" in overrides:
+        raise ValueError("ranking options require --goal ranking (or goal=ranking in config)")
+    if cfg["goal"] == "ranking" and args.command not in {"run", "audit", "reference"}:
+        raise ValueError("ranking goal applies to full run, not operator smoke")
     if cfg["policy"]["kind"].startswith("adaptive_"):
         if args.command != "run":
             raise ValueError("adaptive policies apply to full run, not audit/reference/smoke")
@@ -301,7 +322,11 @@ def _checker(backend, graph, queries, cfg):
     return TorchResidualChecker(product, v, dangling, cfg["alpha"]), product
 
 
-def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_record, out_dir, save_scores):
+def _solve_case(graph, queries, cfg, precision, algorithm, reference, base_record, out_dir, save_scores, artifact_root=None):
+    if cfg.get("goal") == "ranking":
+        from .ranking_runner import run_ranking_case
+        return run_ranking_case(graph, queries, cfg, precision, algorithm, reference,
+                                base_record, out_dir, save_scores, artifact_root=artifact_root)
     import numpy as np
     import torch
     from .pagerank import solve
@@ -533,8 +558,13 @@ def run_experiments(cfg, args):
     command_start = time.perf_counter()
     out = create_output(args.output)
     snapshot, patch = code_snapshot()
-    archive_application(out, snapshot)
-    (out / "tracked_changes.patch").write_text(patch, encoding="utf-8")
+    if cfg.get("goal") == "ranking" and not smoke:
+        from .ranking_runner import save_shared_source
+        saved_snapshot = save_shared_source(out, getattr(args, "artifact_root", None), snapshot, patch)
+    else:
+        archive_application(out, snapshot)
+        (out / "tracked_changes.patch").write_text(patch, encoding="utf-8")
+        saved_snapshot = snapshot
     run_id = uuid.uuid4().hex
     cfg = copy.deepcopy(cfg)
     profile_snapshot = None
@@ -542,10 +572,10 @@ def run_experiments(cfg, args):
         profile_snapshot = json.loads(resolve_path(cfg["execution"]["profile"]).read_text(encoding="utf-8"))
         write_json(out / "backend_profile.json", profile_snapshot)
         cfg["execution"]["profile"] = str((out / "backend_profile.json").resolve())
-    write_json(out / "run.json", {"run_id": run_id, "configuration": cfg, "snapshot": snapshot,
+    write_json(out / "run.json", {"run_id": run_id, "configuration": cfg, "snapshot": saved_snapshot,
                                   "profile_snapshot": profile_snapshot,
                                   "kind": "operator_smoke" if smoke else "solve",
-                                  "timing": "setup includes all candidate binding/JIT; solve includes casts, updates, checks, all adaptive reference/candidate probes, decisions, switches and synchronization; offline verification separate; setup_plus_first_solve_ms is not an isolated cold-start measurement"})
+                                  "timing": "setup includes all candidate binding/JIT; solve includes casts, updates, checks, all adaptive reference/candidate probes, decisions, switches and synchronization; ranking query time also includes per-query materialization, upload and host Top-K output; offline verification separate; setup_plus_first_solve_ms is not an isolated cold-start measurement"})
     selector = algorithm_tokens(cfg["execution"]["algorithm"])
     rows, audits, queries_log = [], [], []
     # Do not hide unavailable runtimes as a list of successful skips.
@@ -576,10 +606,15 @@ def run_experiments(cfg, args):
                 directory.mkdir(exist_ok=True)
                 ref_key = identity({"graph": graph.graph_hash, "query": queries.input_hash,
                                     "alpha": cfg["alpha"], "reference": cfg["reference"]})
-                np.save(directory / f"{ref_key}.npy", reference.scores, allow_pickle=False)
+                scores_file = f"{ref_key}.npy" if getattr(args, "save_reference_scores", False) else None
+                if scores_file is not None:
+                    np.save(directory / scores_file, reference.scores, allow_pickle=False)
                 write_json(directory / f"{ref_key}.json", {"reference_wall_ms": reference_ms,
                            "trace": reference.trace, "status": reference.status, "graph_hash": graph.graph_hash,
-                           "input_hash": queries.input_hash, "configuration": cfg["reference"], "alpha": cfg["alpha"]})
+                           "input_hash": queries.input_hash, "configuration": cfg["reference"], "alpha": cfg["alpha"],
+                           "reference_id": ref_key, "scores_file": scores_file,
+                           "scores_shape": list(reference.scores.shape), "scores_dtype": str(reference.scores.dtype),
+                           "scores_bytes": int(reference.scores.nbytes)})
             precisions = (cfg["precisions"] if cfg["policy"]["kind"] == "fixed" or smoke else
                           ["fp64"] if cfg["policy"]["kind"].startswith("adaptive_") else [cfg["policy"]["start_precision"]])
             cases = [(p, a) for p in precisions for a in algorithms]
@@ -597,11 +632,16 @@ def run_experiments(cfg, args):
                           "code_identity": identity(snapshot_identity(snapshot)),
                           "evidence": "REAL_GPU" if cfg["execution"]["provider"] == "flagsparse" else "CPU_SOLVER",
                           "reference_wall_ms": reference_ms, "epsilon_l1": cfg["epsilon_l1"], "alpha": cfg["alpha"]}
+                if cfg.get("goal") == "ranking":
+                    from .ranking_runner import protocol_identity
+                    record.update(goal="ranking", ranking_protocol=cfg["ranking"],
+                                  ranking_protocol_id=protocol_identity(cfg), reference_id=ref_key)
                 record["case_id"] = identity({k: v for k, v in record.items() if k != "run_id"})[:20]
                 start = time.perf_counter()
                 try:
                     current = (_smoke_case(graph, queries, cfg, precision, algorithm, record, out) if smoke else
-                               _solve_case(graph, queries, cfg, precision, algorithm, reference, record, out, args.save_scores))
+                               _solve_case(graph, queries, cfg, precision, algorithm, reference, record, out, args.save_scores,
+                                           artifact_root=getattr(args, "artifact_root", None)))
                 except Exception as exc:
                     error_name = type(exc).__name__
                     status = "UNSUPPORTED" if isinstance(exc, UnsupportedError) else "OOM" if isinstance(exc, MemoryError) or error_name == "OutOfMemoryError" else "ERROR"
@@ -612,6 +652,9 @@ def run_experiments(cfg, args):
                     failed = dict(record, status=status, reason=f"{error_name}: {exc}", repeat=failed_repeat,
                                   expected_repeats=cfg["repeat"], elapsed_failure_wall_ms=(time.perf_counter()-start)*1000,
                                   comparison_key=None)
+                    if cfg.get("goal") == "ranking":
+                        failed.update(execution_status=status, termination_reason="EXECUTION_ERROR",
+                                      numerical_quality="NOT_EVALUATED", ranking_quality="NOT_EVALUATED")
                     append_jsonl(out / "failures.jsonl", {**failed, "traceback": traceback.format_exc()})
                     append_jsonl(out / "application.jsonl", failed)
                     # pytest captures this even when its temporary result directory
@@ -619,11 +662,14 @@ def run_experiments(cfg, args):
                     print(f'{record["case_id"]} repeat={failed_repeat}: {failed["reason"]}', file=sys.stderr, flush=True)
                     current = completed + [failed]
                 rows.extend(current)
-                write_csv(out / "application.csv", rows)
+                if cfg.get("goal") != "ranking":
+                    write_csv(out / "application.csv", rows)
                 print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {cfg["policy"]["kind"]}/{precision}: ' + ",".join(r["status"] for r in current), flush=True)
                 if args.fail_fast and any(r["status"] != "PASS" for r in current):
                     return 2
     for stem in ("ppr_columns", "adaptive_decisions", "adaptive_capabilities"):
+        if cfg.get("goal") == "ranking":
+            continue  # Detailed JSONL is authoritative; avoid duplicate nested CSV traces.
         path = out / f"{stem}.jsonl"
         if path.exists():
             write_csv(out / f"{stem}.csv", [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()])
@@ -644,7 +690,8 @@ def run_experiments(cfg, args):
     (out / "application.jsonl").write_text("", encoding="utf-8")
     for row in rows:
         append_jsonl(out / "application.jsonl", row)
-    write_csv(out / "application.csv", rows)
+    if cfg.get("goal") != "ranking":
+        write_csv(out / "application.csv", rows)
     ok = any(r["status"] == "PASS" for r in rows)
     bad = any(r["status"] not in {"PASS", "UNSUPPORTED"} for r in rows)
     explicit_unsupported = selector != ["all"] and any(r["status"] == "UNSUPPORTED" for r in rows)

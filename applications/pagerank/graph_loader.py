@@ -58,6 +58,14 @@ def _synthetic(spec: dict) -> tuple[sparse.coo_matrix, dict, str]:
         n, rows, cols = 4, [0, 0, 1, 2], [1, 2, 2, 0]
     elif name == "sink3":
         n, rows, cols = 3, [0, 1], [1, 2]
+    elif name == "ranktoy":
+        # Connected, asymmetric, deterministic graph with >100 candidates.
+        # Unequal in-degrees make global/PPR ranking meaningful without files.
+        n, rows, cols = 128, [], []
+        for i in range(n):
+            for j in {(i + 1) % n, (i * 7 + 3) % n, i % 17, (i * i + 11) % n}:
+                rows.append(i)
+                cols.append(j)
     elif name == "all_dangling":
         n = spec.get("n", 4)
         if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n <= 0:

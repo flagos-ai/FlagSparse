@@ -400,3 +400,281 @@ def test_queue_wave_adjustment_leaves_cuda_and_generic_hip_defaults_unchanged(al
         cfg, _ = policy.resolve_config(algorithm, target)
         assert cfg["producer_num_warps"] == 2 and cfg["num_warps"] == 4
 
+
+def _merge_kernel_functions(names, namespace):
+    """Execute selected production functions; do not duplicate their algorithm."""
+    tree = ast.parse((SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8"))
+    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert {n.name for n in functions} == set(names)
+    for function in functions:
+        function.decorator_list = []
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "merge-kernel", "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("compiler,algorithm", [
+    ("hcu", "csr_merge_classified_atomic"),
+    ("amd", "csr_merge_classified_atomic"),
+    ("nvidia", "csr_merge_classified_atomic"),
+    ("hcu", "csr_merge_smem_atomic"),
+    ("nvidia", "csr_merge_smem_atomic"),
+])
+@pytest.mark.parametrize("dtype,accumulator", [("float16", "float32"), ("float32", "float64")])
+def test_classified_fragment_specialization_is_hcu_only(monkeypatch, compiler, algorithm, dtype, accumulator):
+    _assert_merge_launch(monkeypatch, compiler, algorithm, dtype, accumulator)
+
+
+def _assert_merge_launch(monkeypatch, compiler, algorithm, dtype, accumulator, overrides=None):
+    import types
+
+    target = hcu_caps()
+    if compiler == "amd":
+        target = replace(target, compiler_backend=compiler, arch="gfx90a")
+    elif compiler == "nvidia":
+        target = replace(target, backend="cuda", target="cuda", arch="80",
+                         subgroup_width=32, compiler_backend=compiler)
+    config, _ = policy.resolve_config(algorithm, target, overrides)
+    package = types.ModuleType("_merge_dispatch_test")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, package.__name__ + "._spmv_csr_config", policy)
+
+    class Tensor:
+        device = "test-device"
+        def __init__(self, dtype, size=19):
+            self.dtype, self.size, self.zero_calls = dtype, size, 0
+        def is_complex(self):
+            return False
+        def resolve_conj(self):
+            return self
+        resolve_neg = resolve_conj
+        def numel(self):
+            return self.size
+        def stride(self, axis=None):
+            return 3 if axis is not None else (3,)
+        def zero_(self):
+            self.zero_calls += 1
+
+    launches = []
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((self.name, grid, args, kwargs))
+
+    torch = SimpleNamespace(**{name: name for name in ("float32", "float64", "complex64", "complex128")})
+    namespace = _merge_kernel_functions({"run_abc"}, dict(
+        __package__=package.__name__, torch=torch,
+        tl=SimpleNamespace(float32="float32", float64="float64"),
+        triton=SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+        abc_merge_classified_kernel=Kernel("classified"), abc_merge_smem_kernel=Kernel("smem")))
+    prepared = SimpleNamespace(
+        alg=algorithm, config=config, backend_caps=target, n_rows=7,
+        data=Tensor(dtype, 65537), kernel_indices=Tensor("int32"),
+        kernel_indptr=Tensor("int64"), compiler_environment={})
+    vector, output = Tensor(dtype), Tensor(accumulator, 7)
+    actual, metadata = namespace["run_abc"](
+        prepared, vector, output, True, lambda fn, timing: (fn(), .25))
+    assert actual is output and output.zero_calls == 1 and len(launches) == 1
+    name, grid, args, keywords = launches[0]
+    assert name == ("classified" if algorithm == "csr_merge_classified_atomic" else "smem")
+    assert keywords["ACC"] == accumulator and keywords["enable_fp_fusion"] is False
+    assert keywords["num_warps"] == config["num_warps"]
+    assert keywords["FAST"] is config["single_row_fastpath"]
+    assert args[3] is vector and args[4] is output
+    tile = config["strips_per_program"] * config["events_per_strip"]
+    assert grid == ((prepared.n_rows + prepared.data.numel() + tile - 1) // tile,)
+    if name == "classified":
+        fragment_atomics = compiler == "hcu" and config["hcu_fragment_merge"] == "strip_atomics"
+        assert keywords["HCU_FRAGMENT_ATOMICS"] is fragment_atomics
+        assert metadata["fragment_merge_strategy"] == (
+            "strip_atomics" if fragment_atomics else "cta_segmented_scan")
+        assert metadata["atomic_scope"] == (
+            "strip_boundary_fragments" if fragment_atomics else "cross_program_row_fragments")
+    else:
+        assert "HCU_FRAGMENT_ATOMICS" not in keywords
+        assert metadata["fragment_merge_strategy"] == "native"
+
+
+@pytest.mark.parametrize("strips,events", [(64, 4), (64, 2), (32, 4), (32, 2)])
+@pytest.mark.parametrize("warps", [1, 2])
+@pytest.mark.parametrize("strategy", ["strip_atomics", "cta_segmented_scan"])
+@pytest.mark.parametrize("dtype,accumulator", [("float16", "float32"), ("float32", "float64")])
+def test_hcu_classified_block_shapes_and_fragment_strategies(
+        monkeypatch, strips, events, warps, strategy, dtype, accumulator):
+    overrides = dict(strips_per_program=strips, events_per_strip=events,
+                     num_warps=warps, hcu_fragment_merge=strategy)
+    config, source = policy.resolve_config("csr_merge_classified_atomic", hcu_caps(), overrides)
+    assert source == "explicit" and all(config[key] == value for key, value in overrides.items())
+    _assert_merge_launch(monkeypatch, "hcu", "csr_merge_classified_atomic", dtype, accumulator, overrides)
+
+
+def test_classified_block_experiments_preserve_backend_defaults_and_validate_scope():
+    hcu = hcu_caps()
+    targets = [hcu, replace(hcu, compiler_backend="amd", arch="gfx90a"),
+               replace(hcu, compiler_backend="nvidia", backend="cuda", target="cuda",
+                       subgroup_width=32, arch="80")]
+    for target in targets:
+        hcu_target = target.compiler_backend == "hcu"
+        config, _ = policy.resolve_config("csr_merge_classified_atomic", target)
+        assert (config["strips_per_program"], config["events_per_strip"], config["num_warps"]) == (
+            (64, 4, 2) if hcu_target else (128, 4, 4))
+        if hcu_target:
+            assert config["hcu_fragment_merge"] == "strip_atomics"
+        else:
+            assert "hcu_fragment_merge" not in config
+            with pytest.raises(ValueError, match="unused"):
+                policy.resolve_config("csr_merge_classified_atomic", target,
+                                      {"hcu_fragment_merge": "cta_segmented_scan"})
+    for algorithm in ("csr_aligned_vector_reduce", "csr_merge_smem_atomic"):
+        with pytest.raises(ValueError, match="unused"):
+            policy.resolve_config(algorithm, hcu, {"hcu_fragment_merge": "strip_atomics"})
+    for invalid in ("invalid", None, 1, True):
+        with pytest.raises(ValueError, match="hcu_fragment_merge"):
+            policy.resolve_config("csr_merge_classified_atomic", hcu, {"hcu_fragment_merge": invalid})
+
+
+def _numpy_classified_kernel():
+    """Minimal eager TL surface for the actual kernel, not a GPU/compiler emulator."""
+    import numpy as np
+
+    class Tensor(np.ndarray):
+        def to(self, dtype):
+            return array(np.asarray(self).astype(dtype))
+        def __getitem__(self, key):
+            return array(super().__getitem__(key))
+    def array(value):
+        return np.asarray(value).view(Tensor)
+    class Pointer:
+        def __init__(self, data, index=0):
+            self.data, self.index = data, np.asarray(index)
+        def __add__(self, offset):
+            return Pointer(self.data, self.index + offset)
+
+    class Language:
+        int64, int32, int1 = np.int64, np.int32, np.bool_
+        float64, float32, constexpr = np.float64, np.float32, object
+        arange = staticmethod(lambda a, b: array(np.arange(a, b)))
+        full = staticmethod(lambda shape, value, dtype: array(np.full(shape, value, dtype)))
+        zeros = staticmethod(lambda shape, dtype: array(np.zeros(shape, dtype)))
+        cast = staticmethod(lambda value, dtype: array(value).to(dtype))
+        sum = staticmethod(lambda value, axis: array(np.sum(value, axis=axis)))
+        min = staticmethod(lambda value, axis: array(np.min(value, axis=axis)))
+        max = staticmethod(lambda value, axis: array(np.max(value, axis=axis)))
+        minimum = staticmethod(lambda a, b: array(np.minimum(a, b)))
+        maximum = staticmethod(lambda a, b: array(np.maximum(a, b)))
+        where = staticmethod(lambda condition, a, b: array(np.where(condition, a, b)))
+        reshape = staticmethod(lambda value, shape: array(np.reshape(value, shape)))
+        join = staticmethod(lambda a, b: array(np.stack((a, b), axis=-1)))
+        gather = staticmethod(lambda value, index, axis: array(np.take_along_axis(value, np.asarray(index), axis)))
+        static_range = staticmethod(range)
+        @classmethod
+        def program_id(cls, axis):
+            return array(cls.pid)
+        @staticmethod
+        def load(pointer, mask=True, other=0):
+            index, mask = np.broadcast_arrays(pointer.index, np.asarray(mask, dtype=bool))
+            assert np.all((index[mask] >= 0) & (index[mask] < len(pointer.data)))
+            value = np.full(index.shape, other, dtype=pointer.data.dtype)
+            value[mask] = pointer.data[index[mask]]
+            return array(value)
+        @classmethod
+        def write(cls, pointer, value, mask, atomic):
+            index, value, mask = np.broadcast_arrays(pointer.index, value, np.asarray(mask, dtype=bool))
+            assert np.all((index[mask] >= 0) & (index[mask] < len(pointer.data)))
+            for offset, item in zip(index[mask], value[mask]):
+                cls.writes.append((cls.pid, int(offset), atomic))
+                if atomic:
+                    pointer.data[offset] += item
+                else:
+                    pointer.data[offset] = item
+        @classmethod
+        def store(cls, pointer, value, mask):
+            cls.write(pointer, value, mask, False)
+        @classmethod
+        def atomic_add(cls, pointer, value, mask, **kwargs):
+            cls.write(pointer, value, mask, True)
+        @classmethod
+        def associative_scan(cls, values, axis, combine):
+            assert not cls.forbid_scan, "HCU mixed-owner path must not invoke the CTA segmented scan"
+            assert axis == 0
+            cls.scan_calls += 1
+            result = [np.asarray(value).copy() for value in values]
+            previous = tuple(array(value[0]) for value in values)
+            for i in range(1, len(values[0])):
+                previous = combine(*previous, *(array(value[i]) for value in values))
+                for destination, value in zip(result, previous):
+                    destination[i] = value
+            return tuple(array(value) for value in result)
+
+    names = {"abc_merge_classified_kernel", "_csr_direct_store", "_nnz_local_owner",
+             "_nnz_local_write", "_short_row_product", "_merge_event_corank", "_merge_event_scan"}
+    namespace = _merge_kernel_functions(names, {"tl": Language})
+    return namespace["abc_merge_classified_kernel"], Language, Pointer
+
+
+@pytest.mark.parametrize("case,dtype,fast,strips,events", [
+    ("boundary", "float32", True, 64, 4), ("boundary", "float64", True, 64, 4),
+    ("boundary", "float64", False, 64, 4), ("boundary", "complex128", True, 64, 4),
+    ("two_fragments", "float64", False, 64, 4), ("event_gap", "float32", False, 64, 4),
+    ("empty_rows", "float32", True, 64, 4),
+    ("boundary", "float64", True, 64, 2), ("boundary", "float64", True, 32, 4),
+    ("boundary", "float64", True, 32, 2),
+    ("two_fragments", "float64", False, 64, 2), ("two_fragments", "float64", False, 32, 4),
+    ("two_fragments", "float64", False, 32, 2),
+])
+def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dtype, fast, strips, events):
+    import numpy as np
+
+    kernel, language, pointer = _numpy_classified_kernel()
+    lengths = {
+        "boundary": [0] * 17 + [1, 2, 3, 4, 7, 8, 9, 31, 63, 64, 127, 128,
+                                  255, 256, 257, 2049, 0, 1] + [65537] + [0] * 129 + [1, 257, 0, 1],
+        "two_fragments": [3, 5, 1, 9, 0, 15, 2, 11] * 70,
+        "event_gap": [1] + [0] * 4097 + [1, 2, 513, 0],
+        "empty_rows": [0] * 257,
+    }[case]
+    indptr = np.r_[0, np.cumsum(lengths)].astype(np.int64)
+    positions = np.arange(indptr[-1])
+    columns = (positions % 19).astype(np.int32)
+    data = ((positions % 7 - 3) / 16).astype(dtype)
+    vector = np.full(19 * 3, 991, dtype=dtype)
+    vector[::3] = (np.arange(19) % 5 - 2) / 8
+    complex_input = np.issubdtype(data.dtype, np.complexfloating)
+    accumulator = np.float64 if dtype in ("float64", "complex128") else np.float32
+    if complex_input:
+        data += 1j * ((positions % 3 - 1) / 32)
+        vector[::3] += 1j * ((np.arange(19) % 7 - 3) / 16)
+    original = [value.copy() for value in (data, columns, indptr, vector)]
+    products = data * vector[columns * 3]
+    expected = np.array([np.sum(products[indptr[row]:indptr[row + 1]], dtype=dtype)
+                         for row in range(len(lengths))], dtype=dtype)
+    if case == "boundary" and not complex_input:
+        assert expected[35] == 7 / 128
+    tile = strips * events
+    grid = range((len(lengths) + len(data) + tile - 1) // tile)
+    for hcu in (False, True):
+        backing = np.full(len(lengths) * 3, 777, dtype=dtype)
+        backing[::3] = 0
+        language.writes, language.scan_calls, language.forbid_scan = [], 0, hcu
+        arrays = [value.view(accumulator).reshape(-1) if complex_input else value
+                  for value in (data, vector, backing)]
+        # Different CTA submission orders also expose accidental store/atomic overlap.
+        for pid in reversed(grid) if hcu else grid:
+            language.pid = pid
+            kernel(pointer(arrays[0]), pointer(columns), pointer(indptr), pointer(arrays[1]),
+                   pointer(arrays[2]), len(lengths), len(data), 3, 3,
+                   strips, events, fast, hcu, complex_input, accumulator)
+        np.testing.assert_array_equal(backing[::3], expected)
+        assert np.all(backing[1::3] == 777) and np.all(backing[2::3] == 777)
+        direct = [offset for _, offset, atomic in language.writes if not atomic]
+        atomic = {offset for _, offset, atomic in language.writes if atomic}
+        assert len(direct) == len(set(direct)), "complete row stored more than once"
+        assert set(direct).isdisjoint(atomic), "direct store races with fragment atomics"
+        if hcu or case == "empty_rows":
+            assert language.scan_calls == 0
+        else:
+            assert language.scan_calls > 0
+    for value, saved in zip((data, columns, indptr, vector), original):
+        np.testing.assert_array_equal(value, saved)
+

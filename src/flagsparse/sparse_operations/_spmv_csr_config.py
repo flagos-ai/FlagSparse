@@ -193,6 +193,10 @@ def resolve_abc_config(alg, caps, config=None):
             cfg.update(rows_per_group=16, lanes_per_row=8)
         elif alg in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
             cfg["strips_per_program"] = 64
+        if alg == "csr_merge_classified_atomic":
+            # Keep the pre-workaround scan selectable on HCU so tile/warp
+            # sweeps can isolate launch geometry from fragment aggregation.
+            cfg["hcu_fragment_merge"] = "strip_atomics"
     cfg.update(num_warps=max((w for w in warps if w <= desired), default=min(warps)), num_stages=1)
     if alg in ABC_ATOMIC_ALGORITHMS:
         cfg["workspace_limit_bytes"] = 268435456
@@ -209,6 +213,9 @@ def resolve_abc_config(alg, caps, config=None):
         elif key == "layout_mode":
             if value not in ("compiler", "explicit"):
                 raise ValueError("invalid layout_mode")
+        elif key == "hcu_fragment_merge":
+            if value not in ("strip_atomics", "cta_segmented_scan"):
+                raise ValueError("invalid hcu_fragment_merge")
         elif type(value) is not int:
             raise ValueError(f"{key} must be an integer")
     for key, candidates in abc_config_candidates(alg).items():

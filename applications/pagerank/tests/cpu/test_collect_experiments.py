@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import zipfile
 
 import pytest
 
@@ -28,6 +27,8 @@ def runner_configs(plan, command="run"):
 def test_default_is_independent_cpu_small_graph(tmp_path):
     plan = collector.build_plan(arguments(tmp_path))
     assert plan["stage"] == "cpu" and not plan["sources"]
+    assert plan["quality_levels"] == [1e-6] and not plan["quality_sweep"]
+    assert not plan["save_reference_scores"]
     assert all(c["stage"] == "cpu" for c in plan["commands"])
     cfgs = runner_configs(plan)
     assert {c["execution"]["product_mode"] for c in cfgs} == {"spmv", "spmm", "columnwise_spmv"}
@@ -165,7 +166,7 @@ def test_output_inside_application_is_rejected(tmp_path):
         collector.build_plan(args)
 
 
-def test_dry_run_writes_argv_and_archive_without_spawning(tmp_path, monkeypatch):
+def test_dry_run_writes_argv_without_archive_or_spawning(tmp_path, monkeypatch):
     monkeypatch.setattr(collector.subprocess, "run", lambda *a, **k: pytest.fail("dry-run spawned a process"))
     assert collector.main(["--stage", "ppr", "--output", str(tmp_path / "bundle"), "--dry-run"]) == 0
     out = tmp_path / "bundle"
@@ -173,10 +174,9 @@ def test_dry_run_writes_argv_and_archive_without_spawning(tmp_path, monkeypatch)
     manifest = json.loads((out / "bundle_manifest.json").read_text(encoding="utf-8"))
     assert plan["commands"][0]["argv"] and manifest["status"] == "PLANNED"
     assert all(c["exit_code"] is None for c in manifest["commands"])
-    with zipfile.ZipFile(out / "bundle.zip") as archive:
-        names = archive.namelist()
-        assert "commands.json" in names and "bundle_manifest.json" in names
-        assert "bundle.zip" not in names and not any(n.endswith(".mtx") for n in names)
+    assert manifest["archive"] is None
+    assert not (out / "bundle.zip").exists()
+    assert not list(out.rglob("*.mtx"))
 
 
 def test_existing_output_is_not_overwritten(tmp_path):
@@ -194,7 +194,7 @@ def _command(tmp_path, name, code):
                 cwd=str(tmp_path), output=None, junit=None, log=f"logs/{name}.log", record=f"commands/{name}.json")
 
 
-def test_failure_continues_captures_both_streams_and_archives(tmp_path, monkeypatch):
+def test_failure_continues_captures_both_streams_without_archive(tmp_path, monkeypatch):
     cmds = [_command(tmp_path, "failure", "import sys; print('stdout'); print('stderr', file=sys.stderr); sys.exit(3)"),
             _command(tmp_path, "next", "print('continued')")]
     plan = dict(output=str(tmp_path / "bundle"), sources=[], notes=[], commands=cmds)
@@ -207,13 +207,15 @@ def test_failure_continues_captures_both_streams_and_archives(tmp_path, monkeypa
     manifest = json.loads((out / "bundle_manifest.json").read_text(encoding="utf-8"))
     assert manifest["failed_commands"] == ["failure"]
     assert [c["exit_code"] for c in manifest["commands"]] == [3, 0]
-    with zipfile.ZipFile(out / "bundle.zip") as archive:
-        assert "logs/failure.log" in archive.namelist() and "commands/next.json" in archive.namelist()
+    assert manifest["archive"] is None
+    assert (out / "commands/next.json").exists()
+    assert not (out / "bundle.zip").exists()
 
 
-def test_no_archive_option(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--no-archive"]])
+def test_success_never_archives_with_or_without_compatibility_option(tmp_path, monkeypatch, flags):
     monkeypatch.setattr(collector, "build_plan", lambda args: dict(output=str(tmp_path / "bundle"), sources=[], notes=[], commands=[]))
-    assert collector.collect(arguments(tmp_path, "--no-archive")) == 0
+    assert collector.collect(arguments(tmp_path, *flags)) == 0
     assert not (tmp_path / "bundle/bundle.zip").exists()
 
 
@@ -262,7 +264,7 @@ def test_all_skipped_gpu_tests_are_not_reported_verified(tmp_path, monkeypatch):
     assert result["status"] == "GPU_NOT_VERIFIED" and result["junit_counts"]["skipped"] == 1
 
 
-def test_archive_does_not_traverse_link_entries(tmp_path, monkeypatch):
+def test_artifact_inventory_does_not_traverse_link_entries(tmp_path, monkeypatch):
     out = tmp_path / "bundle"
     out.mkdir()
     (out / "safe.txt").write_text("safe")
@@ -273,8 +275,7 @@ def test_archive_does_not_traverse_link_entries(tmp_path, monkeypatch):
     ignored.write_text("external stand-in")
     original = collector._is_link
     monkeypatch.setattr(collector, "_is_link", lambda p: p in (link, ignored) or original(p))
-    with zipfile.ZipFile(collector.archive_bundle(out)) as archive:
-        assert archive.namelist() == ["safe.txt"]
+    assert [path.relative_to(out).as_posix() for path in collector._bundle_files(out)] == ["safe.txt"]
 
 
 def test_environment_inventory_does_not_import_torch_or_read_secrets(monkeypatch):
@@ -347,10 +348,10 @@ def test_optional_policy_filter_does_not_create_missing_adaptive_baseline(policy
 def test_quality_sweep_retains_strict_and_repeats_identical_controls(tmp_path):
     plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", "--epsilons",
                                           "--matrix", str(tmp_path / "a.mtx")))
-    assert plan["quality_levels"] == [1e-6, 1e-4, 1e-3, 2e-3, 1e-2]
+    assert plan["quality_levels"] == [1e-6, 1e-3]
     assert plan["quality_sweep"]
     runs = runner_commands(plan, "run")
-    assert len(runs) == 5 * 28
+    assert len(runs) == 2 * 28
     signatures = {}
     for command in runs:
         cfg = configuration(runner_parser().parse_args(command["argv"][3:]))
@@ -363,6 +364,17 @@ def test_quality_sweep_retains_strict_and_repeats_identical_controls(tmp_path):
         source = Path(argv[argv.index("--input") + 1])
         quality = [part for part in source.parts if part.startswith("epsilon_")]
         assert len(quality) == 1 and quality[0] in Path(command["output"]).parts
+
+
+@pytest.mark.parametrize("flags", [[], ["--save-scores"], ["--save-reference-scores"],
+                                  ["--save-scores", "--save-reference-scores"]])
+def test_dense_array_exports_are_independent_opt_ins(tmp_path, flags):
+    plan = collector.build_plan(arguments(tmp_path, "--stage", "ppr", *flags))
+    assert plan["save_reference_scores"] == ("--save-reference-scores" in flags)
+    for command in runner_commands(plan, "run"):
+        args = runner_parser().parse_args(command["argv"][3:])
+        assert args.save_scores == ("--save-scores" in flags)
+        assert args.save_reference_scores == ("--save-reference-scores" in flags)
 
 
 def test_epsilon_single_target_remains_supported_and_exclusive(tmp_path):

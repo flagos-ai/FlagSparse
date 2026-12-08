@@ -2,9 +2,36 @@
 
 本模块提供图审计、独立 FP64 参考、PageRank/PPR 求解、FlagSparse CSR SpMV/SpMM 接入、六组精度、缩放、固定切换、残差/单步误差自适应、切换成本选择、结果记录及等质量汇总。
 
-## 2026-12-07 多档质量与自适应探测优化
+## 2026-12-08 排名应用链路（已实现，主实验入口）
 
-采集器新增 `--epsilons`：不带值时运行 `1e-6,1e-4,1e-3,2e-3,1e-2`；也可显式传列表，必须保留 `1e-6`。旧 `--epsilon` 仍用于单一目标，默认 `1e-6`。每档写独立目录、使用同一图/查询/检查器/迭代预算，重新运行固定 FP32/FP64 基线；汇总拒绝跨容差配对。
+应用主问题是：**在保持同等 Top-K 排名质量时，低精度与混合精度能否更快返回结果？** 严格分数误差保留为数值对照，不再作为排名应用的唯一成功标准，也不再要求全量多容差扫描。旧命令默认仍为 `numerical`；新增采集请明确指定 `--suite ranking`，单独求解使用 `--goal ranking`。
+
+主场景固定为 Top-100 有序候选列表：普通 PR 用 SpMV，PPR 用 SpMM、B=32，并在输出候选中排除查询起点。每查询并列感知召回率至少99%及 `NDCG_ref@100` 至少0.99共同验收；这是本课题研究协议，不是行业标准，也不是对真实推荐效果的保证。全部查询和全部重复都合格才获得有效加速比；候选数不大于K或参考全同分记为不适用，防止小图虚假满分。
+
+独立记录 `execution_status`、`termination_reason`、`numerical_quality`、`ranking_quality`。数值误差未过可以排名合格，但不能改写为数值收敛；`MAX_ITER`返回仍做离线排名验收，且不能计为提前停止。在线停止要求连续3个非初始检查点有序列表完全相同，再由当前状态的独立FP64单步确认。确认只探测、不覆盖求解状态；求解器不知道最终参考排名，离线仍须独立验收。
+
+`adaptive_rank_cost`采用同状态逐查询排名质量判断候选精度，并按实测单步耗时加切换成本摊销选择；仅复用时间缓存，每次重新检查质量。所有精度包括FP32/FP64都采用同一停止规则，`rank_query_wall_ms`包含每请求输入构造/传输、全部迭代、排名检查、确认、探测、切换及最终Top-K返回主机。图及算子准备/JIT另计，离线参考与验收另计。不能用预测收益或纯算子耗时替代这一完整时间。
+
+采集主线只有7组：固定FP64、固定FP32、固定FP16/FP32累加、FP32→FP64、FP16/FP32→FP32→FP64、原残差自适应cached、排名自适应cached。默认单K、PPR单B、无缩放与多容差扩展。`--spmv-alg` / `--spmm-alg`可选具体名、`default`或`all`；全算法会增加工作量，建议先完成固定算法的主实验。
+
+默认保存JSONL结果、逐列质量、检查/决策轨迹、首轮Top-K详情及失败/变化的重复、共享参考Top-K和一份代码快照。排名模式不重复输出大嵌套CSV，不保存完整分数数组，也不生成 `bundle.zip`。小型 `application_source.zip`仅是共享的可复查源码证据，不是整个结果的压缩包。
+
+```bash
+python -m applications.pagerank.collect_experiments --suite ranking --stage cpu --repeat 2 --output results/pagerank/rank_cpu_01
+python -m applications.pagerank.collect_experiments --suite ranking --stage gpu-smoke --repeat 2 --expected-triton-version 3.6 --output results/pagerank/rank_gpu_01
+python -m applications.pagerank.collect_experiments --suite ranking --stage pr --matrix tests/data/amazon0601.mtx --repeat 5 --expected-triton-version 3.6 --output results/pagerank/rank_pr_01
+python -m applications.pagerank.collect_experiments --suite ranking --stage ppr --matrix tests/data/amazon0601.mtx --batch-sizes 32 --repeat 5 --expected-triton-version 3.6 --output results/pagerank/rank_ppr_01
+```
+
+完整环境检查、测试命令、文件用途、结果判读和未达标后的闭环见[排名应用实现与测试采集](../../../PageRank应用创新/PageRank_排名应用实现与测试采集_20261208.md)。指标推导和实验动机见[工作区实验主规划](../../../PageRank应用创新/PageRank_面向排名质量的实验规划与预期结果_20261207.md)。本机验证不等于集群GPU性能结论，实际收益须由目标FlagTree环境的等排名质量结果判断。
+
+## 2026-12-07 多档质量与自适应探测优化（已实现的数值对照）
+
+采集器不指定质量参数时，只运行严格档 `epsilon=1e-6`；`--epsilon` 可显式指定单档。`--epsilons` 不带值时现在只展开 `1e-6,1e-3` 两档；也可显式传列表，必须保留 `1e-6`。每档写独立目录、使用同一图/查询/检查器/迭代预算，重新运行固定 FP32/FP64 基线；汇总拒绝跨容差配对。
+
+这里的epsilon是最终概率向量的L1误差目标，不是每个元素的相对容差。严格档用于回答“同样数值质量下是否更快”；`1e-3`补充档用于观察低精度的误差平台及质量与耗时的关系，不表示这个误差自动满足实际应用需求。这些是保留的数值对照入口，不能替代上面的排名应用验收；不必对所有矩阵运行五档，只有需要定位误差门槛时才在代表性案例中细分。
+
+采集器已取消自动生成 `bundle.zip`，`--no-archive`仅作为旧命令兼容参数。`run`默认保留参考配置、收敛轨迹及质量指标，但不保存完整FP64参考数组；参考计算和在线/离线验收仍完整执行。需要逐节点复查时显式加 `--save-reference-scores`；`--save-scores`独立控制被测解的保存。结果目录、日志和 `bundle_manifest.json`保留，需要传输时自行按需压缩；已有结果不会自动删除。
 
 每档包含六种固定精度、半精度缩放、两种固定切换及自适应对照。新增 `fp32_switch`（前40轮FP32、随后FP64），与 `switch`（前10轮半精度、再30轮FP32、随后FP64）共享最后升到FP64的边界；两种切换均有不缩放/缩放1024对照。修改 `--switches` 时，FP32对照默认跟随最后FP64边界；`--fp32-switch-after` 可显式覆盖，偏离配对边界会记录在计划中。
 
@@ -15,14 +42,16 @@
 - cached的时间估计默认50轮后在下一次实际探测时刷新。缓存不跨solve/重复/图/B复用。
 - 采集的成本策略默认要求预计收益至少5%才离开仍满足误差预算的当前精度；当前精度不合格时必须重新选，不受收益门槛阻拦。误差优先策略仍按候选顺序选第一个可行项。
 
-下列命令在已激活的集群虚拟环境、库根目录运行。每次使用新输出目录。正式GPU结果尚需目标机器验证，本地CPU测试只能证明行为与采集链路。
+下列命令在已激活的集群虚拟环境、库根目录运行，执行已有数值对照和环境/算子检查，不执行尚未实现的排名早停实验。每次使用新输出目录，不要求为本次规划更新重跑已有数值结果。正式GPU结果尚需目标机器验证，本地CPU测试只能证明行为与采集链路。
 
 ```bash
 python -m applications.pagerank.collect_experiments --stage cpu --epsilons 1e-6,1e-3 --repeat 2 --output results/pagerank/quality_cpu_01
 python -m applications.pagerank.collect_experiments --stage gpu-smoke --expected-triton-version 3.6 --output results/pagerank/quality_gpu_smoke_01
-python -m applications.pagerank.collect_experiments --stage pr --matrix tests/data/amazon0601.mtx --epsilons --repeat 5 --max-iter 500 --expected-triton-version 3.6 --output results/pagerank/quality_pr_01
-python -m applications.pagerank.collect_experiments --stage ppr --matrix tests/data/amazon0601.mtx --epsilons --batch-sizes 1,8,32 --repeat 5 --max-iter 500 --expected-triton-version 3.6 --output results/pagerank/quality_ppr_01
+python -m applications.pagerank.collect_experiments --stage pr --matrix tests/data/amazon0601.mtx --epsilon 1e-6 --repeat 5 --max-iter 500 --expected-triton-version 3.6 --output results/pagerank/quality_pr_strict_01
+python -m applications.pagerank.collect_experiments --stage ppr --matrix tests/data/amazon0601.mtx --epsilon 1e-6 --batch-sizes 1,8,32 --repeat 5 --max-iter 500 --expected-triton-version 3.6 --output results/pagerank/quality_ppr_strict_01
 ```
+
+需要补充宽松档时，将上述PR/PPR命令改为 `--epsilon 1e-3` 并使用新输出目录，其他参数保持一致。若两档都尚未运行，可一次指定 `--epsilons 1e-6,1e-3`。默认算法与完整策略组合下，单图5次重复的严格档为PR 110次、PPR 660次完整求解；两档合计PR 220次、PPR 1320次。
 
 可调参数：`--adaptive-probe-interval`（默认2×check_every，必须对齐检查周期）、`--adaptive-timing-refresh-interval`、`--adaptive-min-gain`。`--adaptive-variants cached`只保留优化版；正式对照建议保留二者。默认算法仍为 `legacy_segbin` / `csr_row_panel`，没有增加RAW依赖。
 
@@ -59,7 +88,7 @@ python tools/run_pagerank_experiments.py --stage gpu-smoke --output results/page
 
 ## 统一采集测试结果（2026-12-05）
 
-需要把测试数据交回分析时，优先用收集器。它顺序调用本文已有命令，保存逐命令日志、参数、退出码、pytest XML 和原始结果，最后在结果目录内生成 `bundle.zip`；失败案例保留并继续收集。默认仅执行 CPU 小图验证。
+需要把测试数据交回分析时，优先用收集器。它顺序调用本文已有命令，保存逐命令日志、参数、退出码、pytest XML 和原始结果；失败案例保留并继续收集。当前版本不再自动生成 `bundle.zip`，结果清单仍名为 `bundle_manifest.json`。默认仅执行 CPU 小图验证。
 
 ```bash
 python -m applications.pagerank.collect_experiments --stage cpu --output results/pagerank/collect_cpu_01
@@ -259,7 +288,7 @@ python -m applications.pagerank run --synthetic tiny4 --backend torch --device c
 每次运行保存：
 
 - `run.json`、`environment.json`、`tracked_changes.patch`、`application_source.zip`：配置、代码指纹、依赖、设备与工作树身份；归档本次应用源码，指定profile时另存其快照。
-- `graphs.json`、`queries.json`、`references/`：来源、处理规则、图/查询哈希、独立参考分数和真实残差。
+- `graphs.json`、`queries.json`、`references/*.json`：来源、处理规则、图/查询哈希、独立参考配置和收敛残差。`run`默认不写完整参考数组，显式加 `--save-reference-scores`才保存 `references/*.npy`；独立的 `reference`子命令仍导出完整参考解。
 - `backend.jsonl`：逐case的公共路线报告、精度声明和准备开销。实际累加精度无法独立证明时为unknown。
 - `application.jsonl` / `application.csv`：每次求解的时间、轮数、误差、残差、质量、失败状态和切换记录。
 - `checkpoints.jsonl`、`ppr_columns.jsonl/csv`：检查点轨迹与逐列质量；某列失败不伪造其他列的状态。

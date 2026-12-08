@@ -2932,6 +2932,7 @@ def _abc_event_consume(P, Y, PR, PI, PB, START, M, Z, YS,
 @triton.jit
 def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
                                 C: tl.constexpr, L: tl.constexpr, FAST: tl.constexpr,
+                                HCU_FRAGMENT_ATOMICS: tl.constexpr,
                                 COMPLEX: tl.constexpr, ACC: tl.constexpr):
     Q: tl.constexpr = C * L
     # Dynamic branches must not reuse scalar names for strip/boundary tensors.
@@ -2998,19 +2999,30 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
             first_re = tl.where(to_first, re, first_re)
             first_im = tl.where(to_first, im, first_im)
             first_active = first_active | to_first
-            boundary_owner = tl.reshape(tl.join(first_owner, last_owner), (2 * C,))
-            rr = tl.reshape(tl.join(first_re, tl.where(tail & ~to_first, re, 0.0)), (2 * C,))
-            ri = tl.reshape(tl.join(first_im, tl.where(tail & ~to_first, im, 0.0)), (2 * C,))
-            live = tl.reshape(tl.join(first_active, tail & ~to_first), (2 * C,))
-            slot = tl.arange(0, 2 * C)
-            previous = tl.gather(boundary_owner, tl.maximum(slot - 1, 0), 0)
-            following = tl.gather(boundary_owner, tl.minimum(slot + 1, 2 * C - 1), 0)
-            head = (slot == 0) | (boundary_owner != previous)
-            sr, si, sa, _ = tl.associative_scan((rr, ri, live, head), 0, _merge_event_scan)
-            emit = sa & (boundary_owner < M) & ((slot == 2 * C - 1) | (boundary_owner != following))
-            boundary_row_begin = tl.load(P + boundary_owner, emit, 0).to(tl.int64)
-            boundary_row_end = tl.load(P + boundary_owner + 1, emit, 0).to(tl.int64)
-            _nnz_local_write(Y, boundary_owner, sr, si, emit, (boundary_row_begin >= pb) & (boundary_row_end <= pe), YS, COMPLEX, True)
+            if HCU_FRAGMENT_ATOMICS:
+                # HCU 0.7.1a1: avoid joined-record segmented-scan lowering in
+                # mixed-owner CTAs. A strip owns at most a first and a last
+                # partial row; complete rows were stored above. Submit each
+                # partial exactly once, in the existing compute precision.
+                # The single-owner CTA fast path and CUDA scan stay intact.
+                _nnz_local_write(Y, first_owner, first_re, first_im, first_active,
+                                 False, YS, COMPLEX, False)
+                _nnz_local_write(Y, row, re, im, tail & ~to_first,
+                                 False, YS, COMPLEX, False)
+            else:
+                boundary_owner = tl.reshape(tl.join(first_owner, last_owner), (2 * C,))
+                rr = tl.reshape(tl.join(first_re, tl.where(tail & ~to_first, re, 0.0)), (2 * C,))
+                ri = tl.reshape(tl.join(first_im, tl.where(tail & ~to_first, im, 0.0)), (2 * C,))
+                live = tl.reshape(tl.join(first_active, tail & ~to_first), (2 * C,))
+                slot = tl.arange(0, 2 * C)
+                previous = tl.gather(boundary_owner, tl.maximum(slot - 1, 0), 0)
+                following = tl.gather(boundary_owner, tl.minimum(slot + 1, 2 * C - 1), 0)
+                head = (slot == 0) | (boundary_owner != previous)
+                sr, si, sa, _ = tl.associative_scan((rr, ri, live, head), 0, _merge_event_scan)
+                emit = sa & (boundary_owner < M) & ((slot == 2 * C - 1) | (boundary_owner != following))
+                boundary_row_begin = tl.load(P + boundary_owner, emit, 0).to(tl.int64)
+                boundary_row_end = tl.load(P + boundary_owner + 1, emit, 0).to(tl.int64)
+                _nnz_local_write(Y, boundary_owner, sr, si, emit, (boundary_row_begin >= pb) & (boundary_row_end <= pe), YS, COMPLEX, True)
 
 
 @triton.jit
@@ -3281,10 +3293,15 @@ def run_abc(prepared, x, out, timing, phase):
             elif alg == "csr_flat_smem_atomic":
                 abc_flat_smem_kernel[(triton.cdiv(z, cfg["block_nnz"]),)](
                     *args, m, z, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
-            elif alg in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
-                kernel = abc_merge_classified_kernel if alg == "csr_merge_classified_atomic" else abc_merge_smem_kernel
+            elif alg == "csr_merge_classified_atomic":
                 q = cfg["strips_per_program"] * cfg["events_per_strip"]
-                kernel[(triton.cdiv(m + z, q),)](*args, m, z, xs, ys,
+                abc_merge_classified_kernel[(triton.cdiv(m + z, q),)](*args, m, z, xs, ys,
+                    C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"],
+                    HCU_FRAGMENT_ATOMICS=(policy.is_hcu_caps(prepared.backend_caps)
+                                          and cfg["hcu_fragment_merge"] == "strip_atomics"), **launch)
+            elif alg == "csr_merge_smem_atomic":
+                q = cfg["strips_per_program"] * cfg["events_per_strip"]
+                abc_merge_smem_kernel[(triton.cdiv(m + z, q),)](*args, m, z, xs, ys,
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"], **launch)
             elif alg == "csr_vector_layout_reduce":
                 abc_vector_layout_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"],
@@ -3312,6 +3329,10 @@ def run_abc(prepared, x, out, timing, phase):
         layout_contract=("parent_row_lane_slices" if cfg.get("layout_mode") == "explicit" else "compiler"),
         loop_bound_strategy=("scalar_row_pointer_fold" if alg == "csr_static_layout_reduce" else "native"),
         control_pointer_loads_model_per_cta=(2 * cfg["rows_per_group"] if alg == "csr_static_layout_reduce" else 0),
-        atomic_scope=("cross_program_row_fragments" if alg == "csr_merge_classified_atomic"
+        fragment_merge_strategy=(cfg["hcu_fragment_merge"] if policy.is_hcu_caps(prepared.backend_caps)
+                                 else "cta_segmented_scan") if alg == "csr_merge_classified_atomic" else "native",
+        atomic_scope=("strip_boundary_fragments" if alg == "csr_merge_classified_atomic" and policy.is_hcu_caps(prepared.backend_caps)
+                      and cfg["hcu_fragment_merge"] == "strip_atomics"
+                      else "cross_program_row_fragments" if alg == "csr_merge_classified_atomic"
                       else "all_local_fragments" if atomic else "none"),
         x_stride=tuple(x.stride()), y_stride=tuple(y.stride()))

@@ -63,7 +63,8 @@ def _validate_mode(mode, name, initial, torch):
         raise ValueError("mode work buffers must not alias each other or readonly inputs")
 
 
-def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink=None):
+def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink=None,
+          ranking_monitor=None):
     """Solve PR (N,) or PPR (N,B), checking the original problem periodically.
 
     ``initial_state`` is the unscaled probability input. Each Mode owns a
@@ -73,11 +74,17 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
     finite-but-unconverged and nonfinite numerical outcomes return statuses.
     An optional event_sink(kind, record) receives checkpoints/decisions as they
     complete, inside solve time, so a later execution failure cannot erase them.
+    With ranking_monitor, residuals remain diagnostics; only the online ranking
+    rule or the iteration budget stops the solve. PASS then means an online
+    rule fired, not that independent offline ranking quality has been verified.
     """
     import torch
 
     _validate_config(config)
     is_adaptive = isinstance(policy, AdaptivePolicy)
+    rank_policy = is_adaptive and policy.kind == "adaptive_rank_cost"
+    if rank_policy and ranking_monitor is None:
+        raise ValueError("adaptive_rank_cost requires a ranking monitor")
     if is_adaptive and not config.initial_check:
         raise ValueError("adaptive policies require initial_check for the iteration-zero decision")
     cached_probes = is_adaptive and policy.probe_strategy == "cached"
@@ -106,11 +113,18 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
         _validate_mode(mode, name, initial_state, torch)
     if not callable(getattr(checker, "evaluate", None)):
         raise TypeError("checker must implement evaluate")
-    if is_adaptive and not callable(getattr(checker, "reference_step", None)):
-        raise TypeError("adaptive checker must implement reference_step")
+    if (is_adaptive or ranking_monitor is not None) and not callable(getattr(checker, "reference_step", None)):
+        raise TypeError("adaptive/ranking checker must implement reference_step")
+    if ranking_monitor is not None:
+        for method in ("reset", "observe", "extract", "compare_step"):
+            if not callable(getattr(ranking_monitor, method, None)):
+                raise TypeError(f"ranking monitor must implement {method}")
+        ranking_monitor.reset()
 
     trace, switches, decisions = [], [], []
     adaptive_profile_ms = 0.0
+    ranking_trace = []
+    rank_check_ms = rank_confirm_ms = 0.0
     # Timing estimates belong to this one solve, never another graph, B, scale,
     # repetition or device. Error estimates are always freshly computed.
     timing_cache = {} if cached_probes else None
@@ -125,18 +139,28 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
         next_state = torch.empty_like(state)
 
         def finish(status, iterations, reason=""):
+            ranking_output, output_ms = None, 0.0
+            if ranking_monitor is not None and status in {"PASS", "MAX_ITER"}:
+                ranking_output, output_ms = adaptive.measure_ms(
+                    lambda: ranking_monitor.extract(state, scale=config.scale), state.device)
+                if not ranking_output.get("valid", False):
+                    status, reason = "INVALID_STATE", "ranking output has invalid scores or candidates"
+            termination = ("RANK_RULE" if ranking_monitor is not None else "NUMERICAL_TARGET") if status == "PASS" else status
             return SolveResult(
                 status=status, scores=state.double() / config.scale,
                 iterations=iterations, trace=trace, switches=switches, reason=reason,
                 decisions=decisions, adaptive_profile_ms=adaptive_profile_ms,
+                termination_reason=termination, ranking_trace=ranking_trace,
+                rank_check_ms=rank_check_ms, rank_confirm_ms=rank_confirm_ms,
+                rank_output_ms=output_ms, ranking_output=ranking_output,
             )
 
         def observe(iterations):
-            nonlocal checkpoint_reference
+            nonlocal checkpoint_reference, rank_check_ms, rank_confirm_ms
             # Checkpoint-only host decisions; no per-step .item() synchronization.
             finite_columns = torch.isfinite(state).all(dim=0).reshape(-1).cpu().tolist()
             checkpoint_reference = None
-            if cached_probes and callable(getattr(checker, "evaluate_with_reference", None)):
+            if (cached_probes or ranking_monitor is not None) and callable(getattr(checker, "evaluate_with_reference", None)):
                 observation, checkpoint_reference = checker.evaluate_with_reference(state, scale=config.scale)
             else:
                 observation = checker.evaluate(state, scale=config.scale)
@@ -163,6 +187,17 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 event_sink("checkpoint", deepcopy(trace[-1]))
             if not finite:
                 return "NONFINITE"
+            if ranking_monitor is not None:
+                observed = ranking_monitor.observe(state, iteration=iterations, scale=config.scale,
+                                                   checker=checker, reference=checkpoint_reference)
+                rank_check_ms += observed["rank_check_ms"]
+                rank_confirm_ms += observed["rank_confirm_ms"]
+                ranking_trace.append(dict(observed["checkpoint"], precision=current_precision))
+                if event_sink is not None:
+                    event_sink("rank_checkpoint", deepcopy(ranking_trace[-1]))
+                if not observed["valid"]:
+                    return "INVALID_STATE"
+                return "PASS" if observed["ready"] else None
             return "PASS" if max_rho <= threshold else None
 
         def adapt(iterations):
@@ -176,6 +211,7 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 iterations=iterations, rho_l1_by_column=trace[-1]["rho_l1_by_column"],
                 reference=checkpoint_reference, timing_cache=timing_cache,
                 full_search=not cached_probes or iterations % probe_interval == 0,
+                ranking_monitor=ranking_monitor if rank_policy else None,
             )
             checkpoint_reference = None
             selected = decision["selected_precision"]
@@ -235,4 +271,6 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 state = state.to(dtype=getattr(torch, mode.spec.state_dtype))
                 next_state = torch.empty_like(state)
 
-        return finish("MAX_ITER", config.max_iter, "original residual exceeds the requested threshold")
+        return finish("MAX_ITER", config.max_iter,
+                      "ranking rule did not trigger within the iteration budget" if ranking_monitor is not None
+                      else "original residual exceeds the requested threshold")

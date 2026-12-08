@@ -74,7 +74,7 @@ def select_candidate(policy, reports, current_precision):
 
 def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangling,
                      config, iterations, rho_l1_by_column, reference=None,
-                     timing_cache=None, full_search=True):
+                     timing_cache=None, full_search=True, ranking_monitor=None):
     """Probe fresh errors on one accepted state; optionally reuse timing only.
 
     Legacy probes every candidate ``probe_repeats`` times. Cached mode refreshes
@@ -86,6 +86,9 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
     """
     import torch
 
+    rank_policy = policy.kind == "adaptive_rank_cost"
+    if rank_policy and not callable(getattr(ranking_monitor, "compare_step", None)):
+        raise TypeError("adaptive_rank_cost requires a ranking monitor's same-state comparison")
     remaining = config.max_iter - iterations
     if remaining <= 0:
         raise ValueError("adaptive probing requires at least one remaining iteration")
@@ -130,6 +133,7 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
         refresh_switch = name != current_precision and refresh(switch_key)
         repeats = policy.probe_repeats if refresh_step or refresh_switch else 1
         errors, step_times, switch_times = [], [], []
+        rank_reports, rank_times = [], []
         for repeat in range(repeats):
             try:
                 if name == current_precision:
@@ -159,9 +163,23 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
                       & reference_finite & torch.isfinite(eta))
             eta = torch.where(finite, eta, torch.full_like(eta, math.inf))
             errors.append(tuple(float(value) for value in eta.reshape(-1).cpu().tolist()))
+            if rank_policy:
+                report, rank_ms = measure_ms(
+                    lambda: ranking_monitor.compare_step(trial_next, reference, scale=config.scale), state.device)
+                flags = report.get("feasible_by_column")
+                if (not isinstance(flags, (list, tuple)) or len(flags) != columns
+                        or any(type(flag) is not bool for flag in flags)
+                        or report.get("feasible") != all(flags)):
+                    raise ValueError("ranking candidate feasibility must consistently cover every column")
+                rank_reports.append(report)
+                rank_times.append(rank_ms)
         eta = [max(values[column] for values in errors) for column in range(columns)]
         finite = all(math.isfinite(value) for value in eta)
-        feasible_columns = [math.isfinite(value) and value <= budget for value, budget in zip(eta, budgets)]
+        if rank_policy:
+            feasible_columns = [math.isfinite(eta[column]) and all(r["feasible_by_column"][column] for r in rank_reports)
+                                for column in range(columns)]
+        else:
+            feasible_columns = [math.isfinite(value) and value <= budget for value, budget in zip(eta, budgets)]
         if refresh_step:
             step_entry = dict(ms=statistics.median(step_times), iteration=iterations)
             if cached:
@@ -177,10 +195,11 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
         else:
             switch_entry = cache[switch_key]
         step_ms, switch_ms = step_entry["ms"], switch_entry["ms"]
-        return dict(
+        report = dict(
             precision=name, eta_l1_by_column=eta, max_eta_l1=max(eta), finite=finite,
             feasible_by_column=feasible_columns, feasible=all(feasible_columns),
-            reject_reason=None if all(feasible_columns) else "nonfinite" if not finite else "error_budget",
+            reject_reason=None if all(feasible_columns) else "nonfinite" if not finite else
+                          "ranking_step_quality" if rank_policy else "error_budget",
             step_ms=step_ms, switch_estimate_ms=switch_ms,
             cost_ms_per_iteration=step_ms + switch_ms / horizon,
             step_samples_ms=step_times, switch_samples_ms=switch_times,
@@ -192,6 +211,21 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
             step_timing_iteration=step_entry["iteration"],
             switch_timing_iteration=switch_entry["iteration"],
         )
+        if rank_policy:
+            def minimum_by_column(key):
+                values = [r.get(key) for r in rank_reports]
+                if any(not isinstance(v, (list, tuple)) or len(v) != columns for v in values):
+                    raise ValueError(f"ranking candidate {key} must cover every column")
+                return [min(v[column] for v in values) if all(v[column] is not None for v in values) else None
+                        for column in range(columns)]
+
+            report.update(
+                rank_recall_tie_at_k_by_column=minimum_by_column("recall_tie_at_k_by_column"),
+                rank_ndcg_step_at_k_by_column=minimum_by_column("ndcg_ref_at_k_by_column"),
+                rank_probe_ms=sum(rank_times), rank_probe_samples_ms=rank_times,
+                feasibility_rule="same_state_rank_step",
+            )
+        return report
 
     scope = "full"
     by_name = {}
@@ -219,11 +253,13 @@ def probe_checkpoint(*, state, current_precision, modes, checker, policy, dangli
         iteration=iterations, policy=policy.kind, from_precision=current_precision,
         selected_precision=selected, selected_feasible=selected_report["feasible"],
         fallback=fallback, selection_reason=reason, theta=policy.theta,
-        rho_l1_by_column=list(rho), error_budget_l1_by_column=list(budgets),
+        rho_l1_by_column=list(rho), error_budget_l1_by_column=None if rank_policy else list(budgets),
+        feasibility_rule="same_state_rank_step" if rank_policy else "residual_l1_budget",
         horizon=horizon, remaining_iterations=remaining, candidates=reports,
         estimated_gain_ms_per_iteration=gain, min_gain=policy.min_gain,
         probe_strategy=policy.probe_strategy, probe_scope=scope,
         reference_reused=reference_reused,
         probe_step_count=sum(report["probe_step_count"] for report in reports),
         timed_probe_step_count=sum(report["timed_probe_step_count"] for report in reports),
+        rank_probe_ms=sum(report.get("rank_probe_ms", 0.0) for report in reports),
     )

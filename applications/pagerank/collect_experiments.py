@@ -1,4 +1,4 @@
-"""Run existing PageRank CLIs and retain a portable, inspectable result bundle.
+"""Run existing PageRank CLIs and retain an inspectable result directory.
 
 This module uses only the standard library. It never imports a GPU runtime,
 changes the solver, installs dependencies, or copies the input matrices.
@@ -21,7 +21,6 @@ import sys
 import time
 import traceback
 import xml.etree.ElementTree as ET
-import zipfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -32,12 +31,14 @@ DEFAULT_SPMV = "legacy_segbin"
 DEFAULT_SPMM = "csr_row_panel"
 ADAPTIVE_POLICIES = ("adaptive_error", "adaptive_cost")
 ADAPTIVE_VARIANTS = ("legacy", "cached")
-DEFAULT_EPSILONS = "1e-6,1e-4,1e-3,2e-3,1e-2"
+DEFAULT_EPSILONS = "1e-6,1e-3"
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stage", choices=["cpu", "gpu-smoke", "pr", "ppr", "all"], default="cpu")
+    p.add_argument("--suite", choices=["numerical", "ranking"], default="numerical",
+                   help="numerical retains the original experiment grid; ranking uses the compact application comparisons")
     p.add_argument("--output", required=True, help="new/empty bundle directory, outside applications/pagerank")
     sources = p.add_mutually_exclusive_group()
     sources.add_argument("--matrix", action="append", help="MatrixMarket adjacency; repeat for several graphs")
@@ -49,22 +50,22 @@ def parser():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--expected-triton-version", help="GPU stages require current-environment FlagTree; optionally pin its actual Triton series, e.g. 3.6")
     p.add_argument("--repeat", type=int, default=5)
-    p.add_argument("--batch-sizes", default="1,8,32")
+    p.add_argument("--batch-sizes", help="default numerical: 1,8,32; default ranking: 32")
     p.add_argument("--personalization", choices=["seed", "random"], default="seed", help="PPR queries; ordinary PR remains uniform")
-    p.add_argument("--max-iter", type=int, default=200)
+    p.add_argument("--max-iter", type=int, help="default numerical: 200; default ranking: 500")
     p.add_argument("--check-every", type=int, default=5)
-    p.add_argument("--scale", default="1024", help="scaled variants: finite positive value or n")
+    p.add_argument("--scale", help="numerical scaled variants default 1024; ranking requires scale=1")
     p.add_argument("--start-precision", choices=LOW_PRECISIONS, default="fp16_fp32")
     p.add_argument("--switches", default="10:fp32,40:fp64", help="completed iterations; every boundary must be a multiple of K")
     p.add_argument("--fp32-switch-after", type=int, help="FP32-to-FP64 control boundary; default matches the low-precision schedule's final FP64 boundary")
     adaptive = p.add_mutually_exclusive_group()
-    adaptive.add_argument("--policy", choices=ADAPTIVE_POLICIES, help="restrict adaptive groups to one policy; default includes both")
+    adaptive.add_argument("--policy", choices=(*ADAPTIVE_POLICIES, "adaptive_rank_cost"), help="restrict adaptive groups to one policy in the selected suite")
     adaptive.add_argument("--skip-adaptive", action="store_true", help="diagnose the existing fixed/switch groups only")
-    p.add_argument("--adaptive-candidates", default="fp16_fp32,bf16_fp32,fp32,fp64", help="unique precision names including fp64; CPU groups always use fp32,fp64")
+    p.add_argument("--adaptive-candidates", help="unique precision names including fp64; ranking defaults fp16_fp32,fp32,fp64; CPU groups always use fp32,fp64")
     p.add_argument("--adaptive-theta", type=float, default=0.05)
     p.add_argument("--adaptive-probe-repeats", type=int, default=2)
     p.add_argument("--adaptive-horizon", type=int)
-    p.add_argument("--adaptive-variants", default=",".join(ADAPTIVE_VARIANTS), help="legacy,cached, or both; legacy retains the original full-probe baseline")
+    p.add_argument("--adaptive-variants", help="numerical default legacy,cached; ranking requires cached")
     p.add_argument("--adaptive-probe-interval", type=int, help="cached full-search interval in completed iterations; default 2*check_every; current-mode error is still checked every K")
     p.add_argument("--adaptive-timing-refresh-interval", type=int, default=50, help="cached timing refresh interval in completed iterations")
     p.add_argument("--adaptive-min-gain", type=float, default=0.05, help="cached cost policy's minimum relative gain before leaving a feasible current mode")
@@ -75,10 +76,18 @@ def parser():
     quality.add_argument("--epsilon", type=float, default=1e-6, help="single quality target (backward-compatible default)")
     quality.add_argument("--epsilons", nargs="?", const=DEFAULT_EPSILONS,
                          help=f"quality sweep, including strict 1e-6; without a value uses {DEFAULT_EPSILONS}")
+    p.add_argument("--rank-k", type=int, default=100)
+    p.add_argument("--rank-min-recall", type=float, default=0.99)
+    p.add_argument("--rank-min-ndcg", type=float, default=0.99)
+    p.add_argument("--rank-stable-checks", type=int, default=3)
+    p.add_argument("--rank-include-seed", action="store_true", help="include the PPR query seed in ranking candidates (default excludes it)")
     p.add_argument("--save-scores", action="store_true")
+    p.add_argument("--save-reference-scores", action="store_true",
+                   help="also save full FP64 reference arrays for each run; default retains reference metadata and quality checks only")
     p.add_argument("--plots", action="store_true", help="requires matplotlib; forwarded to summarize")
     p.add_argument("--dry-run", action="store_true", help="write command plan and environment without executing commands")
-    p.add_argument("--no-archive", action="store_true")
+    p.add_argument("--no-archive", action="store_true",
+                   help="compatibility option; collection never creates bundle.zip")
     return p
 
 
@@ -113,6 +122,33 @@ def _quality_levels(args):
 
 
 def _validate(args):
+    ranking = args.suite == "ranking"
+    for name, default in (("batch_sizes", "32" if ranking else "1,8,32"),
+                          ("max_iter", 500 if ranking else 200),
+                          ("scale", "1" if ranking else "1024"),
+                          ("adaptive_candidates", "fp16_fp32,fp32,fp64" if ranking else "fp16_fp32,bf16_fp32,fp32,fp64"),
+                          ("adaptive_variants", "cached" if ranking else ",".join(ADAPTIVE_VARIANTS))):
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+    if args.rank_k < 1 or args.rank_stable_checks < 2:
+        raise ValueError("--rank-k must be positive and --rank-stable-checks must be at least 2")
+    for name in ("rank_min_recall", "rank_min_ndcg"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or not 0 < value <= 1:
+            raise ValueError(f"--{name.replace('_', '-')} must be finite and in (0, 1]")
+    if ranking:
+        if args.epsilons is not None:
+            raise ValueError("ranking suite has one ranking protocol; --epsilons is a numerical diagnostic only")
+        if args.scale == "n" or float(args.scale) != 1:
+            raise ValueError("ranking suite requires --scale 1; scaling belongs to a separate ablation")
+        if args.adaptive_variants.strip() != "cached":
+            raise ValueError("ranking suite requires --adaptive-variants cached")
+        if args.policy not in (None, "adaptive_cost", "adaptive_rank_cost"):
+            raise ValueError("ranking suite adaptive controls are adaptive_cost and adaptive_rank_cost")
+        if args.start_precision != "fp16_fp32":
+            raise ValueError("ranking suite fixes its low-precision control to fp16_fp32")
+    elif args.policy == "adaptive_rank_cost":
+        raise ValueError("adaptive_rank_cost requires --suite ranking")
     for name in ("repeat", "max_iter", "check_every"):
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
@@ -205,6 +241,8 @@ def _sources(args):
 def build_plan(args):
     """Build only argv lists. No backend is imported and no matrix is opened."""
     _validate(args)
+    if args.suite == "ranking":
+        return _build_ranking_plan(args)
     out = Path(args.output).expanduser().absolute()
     if out.resolve().is_relative_to(APP_ROOT):
         raise ValueError("--output must be outside applications/pagerank to keep source snapshots stable")
@@ -291,6 +329,8 @@ def build_plan(args):
               "--alpha", str(args.alpha)]
     if args.save_scores:
         common += ["--save-scores"]
+    if args.save_reference_scores:
+        common += ["--save-reference-scores"]
     if any(stage != "cpu" for stage in stages):
         add("gpu-environment", "environment_probe", "gpu_environment",
             [python, "tools/ci/check_gpu_environment.py", "--require-gpu", "--require-triton", "--require-flagtree",
@@ -374,11 +414,14 @@ def build_plan(args):
                 else:
                     summary(stage, source["id"], quality_root, "spmm", baselines["spmm"], "spmm", quality=quality)
                     summary(stage, source["id"], quality_root, "columnwise_spmv", baselines["spmv"], "columnwise_spmv", quality=quality)
-    return dict(schema_version=1, stage=args.stage, dry_run=args.dry_run, output=str(out),
+    return dict(schema_version=1, suite="numerical", stage=args.stage, dry_run=args.dry_run, output=str(out),
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=adaptive_variants if policies else [], quality_levels=quality_levels,
                 quality_sweep=args.epsilons is not None, fp32_switch_after=fp32_boundary, commands=commands,
+                save_reference_scores=args.save_reference_scores,
                 notes=["CPU stage always uses tiny4 and never evaluates the large graph manifest.",
+                       "Collection never creates bundle.zip; --no-archive is accepted for compatibility.",
+                       "Runs calculate and verify the FP64 reference but save full reference arrays only with --save-reference-scores. The explicit reference command still exports its array.",
                        "GPU smoke is product correctness/contract evidence, not steady-state performance.",
                        "Fixed-switch boundaries are aligned with K; all variants share query seed and checker.",
                        "Adaptive policy probing/profile cost stays inside solve time. All runner files, including decisions, are retained.",
@@ -396,6 +439,155 @@ def build_plan(args):
                        f"CLI algorithms/smoke/run use {args.device}; environment probe and GPU pytest use the runtime default device. Match visible devices when selecting a nondefault device.",
                        "Package discovery is environment inventory, not proof that a GPU runtime works.",
                        "Source matrices are referenced, never copied; relative matrix/manifest arguments use the caller cwd."])
+
+
+def _build_ranking_plan(args):
+    """Compact ranking protocol; no matrix, torch, or GPU is opened here."""
+    out = Path(args.output).expanduser().absolute()
+    if out.resolve().is_relative_to(APP_ROOT):
+        raise ValueError("--output must be outside applications/pagerank to keep source snapshots stable")
+    sources, commands = _sources(args), []
+    stages = ["cpu", "gpu-smoke", "pr", "ppr"] if args.stage == "all" else [args.stage]
+    python = sys.executable
+    cli = [python, "-m", "applications.pagerank"]
+    policies = () if args.skip_adaptive else (args.policy,) if args.policy else ("adaptive_cost", "adaptive_rank_cost")
+    boundary = args.fp32_switch_after or int(args.switches.split(",")[-1].split(":", 1)[0])
+    baselines = dict(spmv=DEFAULT_SPMV if args.spmv_alg == "all" else args.spmv_alg.split(",")[0],
+                     spmm=DEFAULT_SPMM if args.spmm_alg == "all" else args.spmm_alg.split(",")[0])
+
+    def add(stage, kind, name, argv, dest=None, junit=None, gpu=False):
+        cid = f"{len(commands):03d}_{name}"
+        commands.append(dict(id=cid, stage=stage, kind=kind, argv=argv, cwd=str(REPO_ROOT),
+                             output=None if dest is None else str(dest),
+                             junit=None if junit is None else str(junit), requires_gpu=gpu,
+                             log=f"logs/{cid}.log", record=f"commands/{cid}.json", status="PLANNED"))
+
+    def run(stage, name, command, flags, dest, *, gpu=False):
+        add(stage, command, name, cli + [command, *flags, "--output", str(dest)], dest, gpu=gpu)
+
+    def tests(stage, folder):
+        junit = out / "junit" / f"{folder}.xml"
+        argv = [python, "-m", "pytest", "-c", "applications/pagerank/pytest.ini",
+                f"applications/pagerank/tests/{folder}", "-q", f"--junitxml={junit}"]
+        if folder == "gpu":
+            argv += ["--require-flagtree"]
+            if args.expected_triton_version:
+                argv += ["--expected-triton-version", args.expected_triton_version]
+        add(stage, "gpu_pytest" if folder == "gpu" else "pytest", f"pytest_{folder}", argv,
+            junit=junit, gpu=folder == "gpu")
+
+    common = ["--goal", "ranking", "--rank-k", str(args.rank_k),
+              "--rank-min-recall", str(args.rank_min_recall), "--rank-min-ndcg", str(args.rank_min_ndcg),
+              "--rank-stable-checks", str(args.rank_stable_checks),
+              "--max-iter", str(args.max_iter), "--check-every", str(args.check_every),
+              "--repeat", str(args.repeat), "--warmup", str(args.warmup), "--seed", str(args.seed),
+              "--alpha", str(args.alpha), "--epsilon", str(args.epsilon), "--scale", "1",
+              "--artifact-root", str(out / "shared")]
+    for flag, enabled in (("--rank-include-seed", args.rank_include_seed),
+                          ("--save-scores", args.save_scores), ("--save-reference-scores", args.save_reference_scores)):
+        if enabled:
+            common.append(flag)
+
+    def adaptive(policy, *, cpu=False):
+        flags = ["--policy", policy, "--adaptive-probe-strategy", "cached",
+                 "--adaptive-candidates", "fp32,fp64" if cpu else args.adaptive_candidates,
+                 "--adaptive-theta", str(args.adaptive_theta),
+                 "--adaptive-probe-repeats", str(args.adaptive_probe_repeats),
+                 "--adaptive-probe-interval", str(args.adaptive_probe_interval or 2 * args.check_every),
+                 "--adaptive-timing-refresh-interval", str(args.adaptive_timing_refresh_interval),
+                 "--adaptive-min-gain", str(args.adaptive_min_gain)]
+        if args.adaptive_horizon is not None:
+            flags += ["--adaptive-horizon", str(args.adaptive_horizon)]
+        return flags
+
+    def groups(stage, name, flags, root, *, cpu=False):
+        variants = [("fp64", ["--precisions", "fp64"]), ("fp32", ["--precisions", "fp32"])]
+        if not cpu:
+            variants += [("fp16_fp32", ["--precisions", "fp16_fp32"])]
+        # CPU exercises the schedule boundary early on a small graph; it is not a GPU performance control.
+        switch_after = args.fp32_switch_after or args.check_every if cpu else boundary
+        variants += [("fp32_switch", ["--start-precision", "fp32", "--switches", f"{switch_after}:fp64"])]
+        if not cpu:
+            variants += [("mixed_switch", ["--start-precision", "fp16_fp32", "--switches", args.switches])]
+        variants += [(policy, adaptive(policy, cpu=cpu)) for policy in policies]
+        for label, options in variants:
+            run(stage, f"{name}_{label}", "run", [*flags, *options], root / label, gpu=not cpu)
+
+    def summaries(stage, source, mode, alg, root, *, cpu=False):
+        controls = [("fp32", "fixed", None), ("fp64", "fixed", None)]
+        if "adaptive_cost" in policies:
+            controls.append(("fp64", "adaptive_cost", "cached"))
+        for precision, policy, strategy in controls:
+            label = f"{mode}_vs_{policy}_{precision}"
+            flags = ["--input", str(root), "--baseline-mode", mode, "--baseline-alg", alg,
+                     "--baseline-precision", precision, "--baseline-policy", policy]
+            if strategy:
+                flags += ["--baseline-probe-strategy", strategy]
+            if args.plots:
+                flags.append("--plots")
+            run(stage, f"summary_{stage}_{source}_{label}", "summarize", flags,
+                out / "summaries" / stage / source / label, gpu=not cpu)
+
+    if any(stage != "cpu" for stage in stages):
+        flags = [python, "tools/ci/check_gpu_environment.py", "--require-gpu", "--require-triton", "--require-flagtree",
+                 "--expected-python-prefix", sys.prefix, "--metadata", str(out / "gpu_environment.json")]
+        if args.expected_triton_version:
+            flags += ["--expected-triton-version", args.expected_triton_version]
+        add("gpu-environment", "environment_probe", "gpu_environment", flags)
+    if "cpu" in stages:
+        for folder in ("cpu", "solver_cpu"):
+            tests("cpu", folder)
+        for task, mode in (("pr", "spmv"), ("ppr", "spmm")):
+            root = out / "experiments" / "cpu" / task / mode
+            flags = ["--synthetic", "ranktoy", "--backend", "torch", "--device", "cpu", "--alg", "auto",
+                     "--task", task, "--operator", mode, "--online-check", "cpu",
+                     "--batch-sizes", args.batch_sizes, "--personalization", args.personalization if task == "ppr" else "uniform", *common]
+            groups("cpu", f"cpu_{task}_{mode}", flags, root, cpu=True)
+            summaries("cpu", "ranktoy", mode, "auto", root, cpu=True)
+    if "gpu-smoke" in stages:
+        for mode in ("spmv", "spmm"):
+            add("gpu-smoke", "algorithms", f"algorithms_{mode}",
+                cli + ["algorithms", "--operator", mode, "--backend", "flagsparse", "--device", args.device], gpu=True)
+        tests("gpu-smoke", "gpu")
+        for task, mode, alg in (("pr", "spmv", args.spmv_alg), ("ppr", "spmm", args.spmm_alg)):
+            root = out / "experiments" / "gpu-smoke" / "ranktoy" / mode
+            flags = ["--synthetic", "ranktoy", "--backend", "flagsparse", "--device", args.device,
+                     "--task", task, "--operator", mode, "--alg", alg,
+                     "--online-check", "device", "--checker-alg", DEFAULT_SPMV if task == "pr" else DEFAULT_SPMM,
+                     "--batch-sizes", args.batch_sizes, "--personalization", args.personalization if task == "ppr" else "uniform", *common]
+            run("gpu-smoke", f"rank_smoke_{mode}_fixed", "run", flags + ["--precisions", "fp32,fp64"], root / "fixed", gpu=True)
+            if "adaptive_rank_cost" in policies:
+                run("gpu-smoke", f"rank_smoke_{mode}_adaptive", "run", flags + adaptive("adaptive_rank_cost"), root / "adaptive", gpu=True)
+    for stage in ("pr", "ppr"):
+        if stage not in stages:
+            continue
+        mode, alg = ("spmv", args.spmv_alg) if stage == "pr" else ("spmm", args.spmm_alg)
+        for source in sources:
+            root = out / "experiments" / stage / source["id"]
+            run(stage, f"{stage}_{source['id']}_audit", "audit", source["selection"], root / "audit")
+            flags = [*source["selection"], "--task", stage, "--operator", mode, "--backend", "flagsparse",
+                     "--device", args.device, "--alg", alg, "--batch-sizes", args.batch_sizes,
+                     "--personalization", args.personalization if stage == "ppr" else "uniform",
+                     "--online-check", "device", "--checker-alg", DEFAULT_SPMV if stage == "pr" else DEFAULT_SPMM, *common]
+            groups(stage, f"{stage}_{source['id']}_{mode}", flags, root / mode)
+            summaries(stage, source["id"], mode, baselines[mode], root / mode)
+    return dict(schema_version=1, suite="ranking", stage=args.stage, dry_run=args.dry_run, output=str(out),
+                sources=sources, baselines=baselines, adaptive_policies=list(policies),
+                adaptive_variants=["cached"] if policies else [], quality_levels=[], quality_sweep=False,
+                numerical_diagnostic_epsilon=args.epsilon, fp32_switch_after=boundary,
+                ranking_protocol=dict(k=args.rank_k, min_recall=args.rank_min_recall, min_ndcg=args.rank_min_ndcg,
+                                      stable_checks=args.rank_stable_checks, exclude_seeds=not args.rank_include_seed),
+                save_reference_scores=args.save_reference_scores, commands=commands,
+                notes=["Ranking comparisons use one application protocol; epsilon is retained only as a numerical diagnostic.",
+                       "Ranking stages use seven GPU strategy groups and only SpMM for PPR; explicit algorithms/batches may expand individual groups.",
+                       "CPU ranktoy uses FP32/FP64 controls only and is CPU_DIAGNOSTIC, never GPU performance evidence.",
+                       "Ranking quality is checked per query; failed, non-applicable or incomplete results receive no speedup.",
+                       "Online ranking checks, confirmation, precision probes, switches and output transfer stay in application timing.",
+                       "Offline FP64 reference generation and final quality evaluation are reported separately, never a free online oracle.",
+                       "Candidate filters, protocol and reference identities are required for ranking comparisons.",
+                       "Collection never creates bundle.zip and never copies source matrices.",
+                       "Full score/reference arrays are exported only when explicitly requested.",
+                       "All subprocesses use this environment's sys.executable; GPU work requires a successful FlagTree preflight."])
 
 
 def _write_json(path, value):
@@ -486,14 +678,6 @@ def _bundle_files(root):
             yield path
 
 
-def archive_bundle(out):
-    dest = out / "bundle.zip"
-    with zipfile.ZipFile(dest, "x", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-        for path in _bundle_files(out):
-            archive.write(path, path.relative_to(out).as_posix())
-    return dest
-
-
 def collect(args):
     plan = build_plan(args)
     out = Path(plan["output"])
@@ -529,22 +713,16 @@ def collect(args):
     inventory = [{"path": path.relative_to(out).as_posix(), "bytes": path.stat().st_size}
                  for path in _bundle_files(out)]
     manifest = dict(schema_version=1, created_utc=datetime.now(timezone.utc).isoformat(), stage=args.stage,
+                    suite=plan.get("suite", "numerical"), ranking_protocol=plan.get("ranking_protocol"),
                     dry_run=args.dry_run, status="PLANNED" if args.dry_run else "FAILED" if failures else "PASS",
                     failed_commands=failures, command_count=len(results), commands=results, sources=plan["sources"],
                     quality_levels=plan.get("quality_levels", []), quality_sweep=plan.get("quality_sweep", False),
                     adaptive_variants=plan.get("adaptive_variants", []), fp32_switch_after=plan.get("fp32_switch_after"),
-                    archive=None if args.no_archive else "bundle.zip", artifacts=inventory,
+                    save_reference_scores=plan.get("save_reference_scores", False),
+                    archive=None, artifacts=inventory,
                     notes=plan["notes"] + ["Artifact inventory excludes this manifest and bundle.zip.",
                                           "PASS describes collection commands; individual solver quality statuses remain in runner files."])
     _write_json(out / "bundle_manifest.json", manifest)
-    if not args.no_archive:
-        try:
-            archive_bundle(out)
-        except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
-            manifest.update(status="FAILED", archive_error=f"{type(exc).__name__}: {exc}")
-            _write_json(out / "bundle_manifest.json", manifest)
-            print(f"Archive failed: {exc}", file=sys.stderr)
-            return 2
     print(f"{manifest['status']}: {out / 'bundle_manifest.json'}", flush=True)
     return 130 if interrupted else 2 if failures else 0
 
