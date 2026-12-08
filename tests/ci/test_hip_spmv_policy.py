@@ -481,6 +481,8 @@ def _assert_merge_launch(monkeypatch, compiler, algorithm, dtype, accumulator, o
     assert keywords["ACC"] == accumulator and keywords["enable_fp_fusion"] is False
     assert keywords["num_warps"] == config["num_warps"]
     assert keywords["FAST"] is config["single_row_fastpath"]
+    assert keywords["ATOMIC_SCOPE"] == (config["hcu_atomic_scope"] if compiler == "hcu" else "gpu")
+    assert metadata["atomic_memory_scope"] == keywords["ATOMIC_SCOPE"]
     assert args[3] is vector and args[4] is output
     tile = config["strips_per_program"] * config["events_per_strip"]
     assert grid == ((prepared.n_rows + prepared.data.numel() + tile - 1) // tile,)
@@ -520,9 +522,14 @@ def test_classified_block_experiments_preserve_backend_defaults_and_validate_sco
         assert (config["strips_per_program"], config["events_per_strip"], config["num_warps"]) == (
             (64, 4, 2) if hcu_target else (128, 4, 4))
         if hcu_target:
-            assert config["hcu_fragment_merge"] == "strip_atomics"
+            assert config["hcu_fragment_merge"] == "cta_segmented_scan"
+            assert config["hcu_atomic_scope"] == "gpu"
         else:
             assert "hcu_fragment_merge" not in config
+            assert "hcu_atomic_scope" not in config
+            with pytest.raises(ValueError, match="unused"):
+                policy.resolve_config("csr_merge_classified_atomic", target,
+                                      {"hcu_atomic_scope": "sys"})
             with pytest.raises(ValueError, match="unused"):
                 policy.resolve_config("csr_merge_classified_atomic", target,
                                       {"hcu_fragment_merge": "cta_segmented_scan"})
@@ -532,6 +539,16 @@ def test_classified_block_experiments_preserve_backend_defaults_and_validate_sco
     for invalid in ("invalid", None, 1, True):
         with pytest.raises(ValueError, match="hcu_fragment_merge"):
             policy.resolve_config("csr_merge_classified_atomic", hcu, {"hcu_fragment_merge": invalid})
+
+
+@pytest.mark.parametrize("algorithm", ["csr_merge_classified_atomic", "csr_merge_smem_atomic"])
+def test_hcu_merge_atomic_scope_validation_and_launch(monkeypatch, algorithm):
+    for scope in ("gpu", "sys"):
+        _assert_merge_launch(monkeypatch, "hcu", algorithm, "float64", "float64",
+                             {"hcu_atomic_scope": scope})
+    for invalid in ("cta", "system", None, 1, True):
+        with pytest.raises(ValueError, match="hcu_atomic_scope"):
+            policy.resolve_config(algorithm, hcu_caps(), {"hcu_atomic_scope": invalid})
 
 
 def _numpy_classified_kernel():
@@ -593,6 +610,7 @@ def _numpy_classified_kernel():
             cls.write(pointer, value, mask, False)
         @classmethod
         def atomic_add(cls, pointer, value, mask, **kwargs):
+            cls.atomic_scopes.add(kwargs.get("scope", "gpu"))
             cls.write(pointer, value, mask, True)
         @classmethod
         def associative_scan(cls, values, axis, combine):
@@ -608,7 +626,7 @@ def _numpy_classified_kernel():
             return tuple(array(value) for value in result)
 
     names = {"abc_merge_classified_kernel", "_csr_direct_store", "_nnz_local_owner",
-             "_nnz_local_write", "_short_row_product", "_merge_event_corank", "_merge_event_scan"}
+             "_nnz_local_write", "_abc_merge_write", "_short_row_product", "_merge_event_corank", "_merge_event_scan"}
     namespace = _merge_kernel_functions(names, {"tl": Language})
     return namespace["abc_merge_classified_kernel"], Language, Pointer
 
@@ -623,7 +641,8 @@ def _numpy_classified_kernel():
     ("two_fragments", "float64", False, 64, 2), ("two_fragments", "float64", False, 32, 4),
     ("two_fragments", "float64", False, 32, 2),
 ])
-def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dtype, fast, strips, events):
+@pytest.mark.parametrize("atomic_scope", ["gpu", "sys"])
+def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dtype, fast, strips, events, atomic_scope):
     import numpy as np
 
     kernel, language, pointer = _numpy_classified_kernel()
@@ -657,6 +676,7 @@ def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dty
         backing = np.full(len(lengths) * 3, 777, dtype=dtype)
         backing[::3] = 0
         language.writes, language.scan_calls, language.forbid_scan = [], 0, hcu
+        language.atomic_scopes = set()
         arrays = [value.view(accumulator).reshape(-1) if complex_input else value
                   for value in (data, vector, backing)]
         # Different CTA submission orders also expose accidental store/atomic overlap.
@@ -664,13 +684,14 @@ def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dty
             language.pid = pid
             kernel(pointer(arrays[0]), pointer(columns), pointer(indptr), pointer(arrays[1]),
                    pointer(arrays[2]), len(lengths), len(data), 3, 3,
-                   strips, events, fast, hcu, complex_input, accumulator)
+                   strips, events, fast, hcu, complex_input, accumulator, atomic_scope)
         np.testing.assert_array_equal(backing[::3], expected)
         assert np.all(backing[1::3] == 777) and np.all(backing[2::3] == 777)
         direct = [offset for _, offset, atomic in language.writes if not atomic]
         atomic = {offset for _, offset, atomic in language.writes if atomic}
         assert len(direct) == len(set(direct)), "complete row stored more than once"
         assert set(direct).isdisjoint(atomic), "direct store races with fragment atomics"
+        assert language.atomic_scopes <= {atomic_scope}
         if hcu or case == "empty_rows":
             assert language.scan_calls == 0
         else:

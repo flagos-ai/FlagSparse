@@ -21,9 +21,12 @@ import itertools
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from flagsparse import flagsparse_spmv_csr
 from flagsparse.sparse_operations import _common as common
+from flagsparse.sparse_operations import _spmv_csr_kernels as _hcu_probe_kernels
 from flagsparse.sparse_operations._spmv_csr_benchmark import golden_csr
 from tests import reference_utils
 from tests.pytest.accuracy_utils import (
@@ -2871,6 +2874,170 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
         torch.testing.assert_close(value, original, rtol=0, atol=0)
 
 
+@triton.jit
+def _hcu_merge_writeback_probe(A, I, P, X, Y, M, Z, XS, YS,
+                                PAD: tl.constexpr, MODE: tl.constexpr,
+                                ALG: tl.constexpr, SCOPE: tl.constexpr):
+    # Execute the production kernel body. MODE 0 isolates every CTA's output;
+    # 1/2 serialize the unique mixed CTA and the remaining CTAs at kernel boundaries.
+    pid = tl.program_id(0)
+    target = Y + pid.to(tl.int64) * PAD if MODE == 0 else Y
+    active = (MODE == 0) | ((MODE == 1) & (pid == 25)) | ((MODE == 2) & (pid != 25))
+    if active:
+        if ALG == "csr_merge_classified_atomic":
+            _hcu_probe_kernels.abc_merge_classified_kernel(
+                A, I, P, X, target, M, Z, XS, YS,
+                64, 2, True, False, False, tl.float64, SCOPE)
+        else:
+            _hcu_probe_kernels.abc_merge_smem_kernel(
+                A, I, P, X, target, M, Z, XS, YS,
+                64, 2, True, False, tl.float64, SCOPE)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("algorithm", ["csr_merge_classified_atomic", "csr_merge_smem_atomic"])
+def test_spmv_csr_hcu_atomic_writeback(algorithm, monkeypatch, record_property, tmp_path):
+    """Fixed Q128/FP64/wave64 diagnostic; neither scope's failures are accepted.
+
+    Probe wrappers recompile the production body with different pointers/control
+    flow. Their results are observations, not proof of a particular failing pass.
+    """
+    import bisect
+    import hashlib
+    import re
+
+    caps = spmv_mod._spmv_backend_caps(accelerator_device())
+    if not spmv_mod._csr_config.is_hcu_caps(caps):
+        pytest.skip("HCU merge writeback regression")
+    lengths = [0] * 17 + [1, 2, 3, 4, 7, 8, 9, 31, 63, 64, 127, 128,
+                           255, 256, 257, 2049, 0, 1, 65537] + [0] * 129 + [1, 257, 0, 1]
+    a, i, p, _, shape = _native_case(lengths, torch.float64, torch.int32, torch.int32, n=19)
+    a.copy_((torch.arange(a.numel(), device=a.device) % 7 - 3).double() / 16)
+    xs = torch.empty(19 * 3, dtype=torch.float64, device=a.device)
+    x = xs[::3]
+    x.copy_((torch.arange(19, device=a.device) % 5 - 2).double() / 8)
+    m, z = shape[0], a.numel()
+    grid, pad = triton.cdiv(m + z, 128), m * 3
+    expected = golden_csr(a, i, p, x, shape, "non")
+    assert expected[35].item() == 7 / 128
+    ptr = p.cpu().tolist()
+    event_ends = [ptr[r + 1] + r for r in range(m)]
+    products = [(n % 7 - 3) * ((n % 19) % 5 - 2) for n in range(z)]
+    pieces = []
+    for pid in range(grid):
+        lo, hi = pid * 128, min((pid + 1) * 128, m + z)
+        begin, end = lo - bisect.bisect_left(event_ends, lo), hi - bisect.bisect_left(event_ends, hi)
+        pieces.append(sum(products[max(begin, ptr[35]):min(end, ptr[36])]) / 128
+                      if max(begin, ptr[35]) < min(end, ptr[36]) else 0.0)
+    assert pieces[25] == -4 / 128 and sum(pieces) == 7 / 128
+    phase = "quick" if _MIXED_QUICK_MODE else "normal"
+    destination = Path(os.getenv("HCU_WRITEBACK_REPORT_DIR", str(tmp_path))) / phase / algorithm
+    destination.mkdir(parents=True, exist_ok=True)
+    reports, compiled_info, failures = {}, {}, []
+
+    def save_compiled(kernel, label):
+        if label in compiled_info:
+            return
+        info = dict(shared_bytes=getattr(kernel.metadata, "shared", None), files={})
+        for ext in ("ttir", "ttgir", "llir", "amdgcn"):
+            source = kernel.asm.get(ext)
+            if source is None:
+                continue
+            source = re.sub(r"(https?://)[^\s/@]+@", r"\1<redacted>@", str(source))
+            path = destination / f"{label}.{ext}"
+            path.write_text(source, encoding="utf-8")
+            info["files"][ext] = dict(name=path.name, sha256=hashlib.sha256(source.encode()).hexdigest())
+            if ext == "amdgcn":
+                info["atomic_instructions"] = sorted(set(re.findall(r"\b(?:global|flat|buffer)_atomic_\w+", source)))
+        compiled_info[label] = info
+
+    native_name = "abc_merge_classified_kernel" if algorithm == "csr_merge_classified_atomic" else "abc_merge_smem_kernel"
+    native = getattr(_hcu_probe_kernels, native_name)
+    try:
+        for scope in ("gpu", "sys"):
+            config = dict(strips_per_program=64, events_per_strip=2, num_warps=1,
+                          single_row_fastpath=True, hcu_atomic_scope=scope)
+            if algorithm == "csr_merge_classified_atomic":
+                config["hcu_fragment_merge"] = "cta_segmented_scan"
+            prepared = _new_prepared(a, i, p, shape, algorithm, config=config)
+            result = reports[scope] = dict(config=prepared.config, full=[])
+
+            class Capture:
+                def __getitem__(self, launch_grid):
+                    def launch(*args, **kwargs):
+                        kernel = native[launch_grid](*args, **kwargs)
+                        save_compiled(kernel, scope + "_production")
+                        return kernel
+                    return launch
+
+            backing = torch.full((pad,), float("nan"), dtype=a.dtype, device=a.device)
+            out = backing[::3]
+            with monkeypatch.context() as patch:
+                patch.setattr(_hcu_probe_kernels, native_name, Capture())
+                for repetition in range(1 if _MIXED_QUICK_MODE else 8):
+                    for timing in (False, True):
+                        actual, meta = spmv_mod.flagsparse_spmv_csr_run(
+                            prepared, x, out=out, timing=timing, return_meta=True)
+                        host = actual.cpu()
+                        result["full"].append(dict(repetition=repetition, timing=timing,
+                            row35=host[35].item(), matches=torch.equal(host, expected)))
+                        assert meta["atomic_memory_scope"] == scope
+                assert torch.isnan(backing[1::3]).all() and torch.isnan(backing[2::3]).all()
+
+            # The wrapper invokes the same native JIT body, with no replacement math.
+            partial = torch.zeros((grid, pad), dtype=a.dtype, device=a.device)
+            kernel = _hcu_merge_writeback_probe[(grid,)](
+                a, i, p, x, partial, m, z, 3, 3, PAD=pad, MODE=0, ALG=algorithm, SCOPE=scope,
+                num_warps=1, num_stages=1, enable_fp_fusion=False)
+            save_compiled(kernel, scope + "_isolated")
+            host = partial[:, ::3].cpu()
+            result["isolated"] = dict(row35=host[:, 35].tolist(), expected_row35=pieces,
+                pieces_match=host[:, 35].tolist() == pieces,
+                sum_matches=torch.equal(host.sum(0), expected))
+            result["serialized"] = []
+            for order in ((1, 2), (2, 1)):
+                out.zero_()
+                for mode in order:
+                    kernel = _hcu_merge_writeback_probe[(grid,)](
+                        a, i, p, x, out, m, z, 3, 3, PAD=pad, MODE=mode, ALG=algorithm, SCOPE=scope,
+                        num_warps=1, num_stages=1, enable_fp_fusion=False)
+                    save_compiled(kernel, f"{scope}_stage{mode}")
+                host = out.cpu()
+                result["serialized"].append(dict(order=order, row35=host[35].item(),
+                                                 matches=torch.equal(host, expected)))
+            if not all(r["matches"] for r in result["full"]):
+                failures.append(f"{scope}: production output")
+            if not result["isolated"]["pieces_match"] or not result["isolated"]["sum_matches"]:
+                failures.append(f"{scope}: isolated probe output")
+            if not all(r["matches"] for r in result["serialized"]):
+                failures.append(f"{scope}: serialized probe output")
+            if scope == "sys":
+                opcodes = compiled_info["sys_production"].get("atomic_instructions", [])
+                if any(op.startswith("buffer_atomic_add_f") for op in opcodes):
+                    failures.append("system-scope unexpectedly lowered to buffer floating atomic")
+                if not any(op.startswith(("global_atomic_", "flat_atomic_")) for op in opcodes):
+                    failures.append("global atomic machine-code evidence missing")
+    finally:
+        original = reports.get("gpu", {})
+        if not original.get("full") or "serialized" not in original:
+            stage = "incomplete"
+        elif all(r["matches"] for r in original["full"]):
+            stage = "original_failure_not_reproduced"
+        elif not original["isolated"]["pieces_match"] or not original["isolated"]["sum_matches"]:
+            stage = "isolated_probe_also_incorrect"
+        elif not all(r["matches"] for r in original["serialized"]):
+            stage = "serialized_probe_also_incorrect"
+        else:
+            stage = "original_fails_isolated_and_serialized_probes_pass"
+        report = dict(algorithm=algorithm, original_failure_stage=stage,
+                      root_cause_confirmed=False,
+                      scope_results=reports, compiled=compiled_info, failures=failures)
+        (destination / "writeback.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        record_property("hcu_writeback_report", json.dumps(report, sort_keys=True))
+        record_property("hcu_writeback_artifact_dir", str(destination))
+    assert not failures, f"{failures}; details and actual kernel IR: {destination}"
+
+
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("dtype,output_dtype", _WINDOW_MERGE_TYPES[:6])
 @pytest.mark.parametrize("alg,strategy", [
@@ -2885,9 +3052,10 @@ def test_spmv_csr_abc_native(dtype, output_dtype, alg, config, op, case, index_p
     pytest.param(32, 2, id="q64-c32-l2"),
 ])
 @pytest.mark.parametrize("warps", [pytest.param(1, id="w1"), pytest.param(2, id="w2")])
+@pytest.mark.parametrize("fast", [pytest.param(True, id="fast-on"), pytest.param(False, id="fast-off")])
 def test_spmv_csr_hcu_merge_block_sweep(dtype, output_dtype, alg, strategy,
-                                      strips, events, warps, record_property):
-    """Compare production HCU merge routes at fixed input/precision/FAST settings.
+                                      strips, events, warps, fast, record_property):
+    """Compare production HCU merge routes at fixed inputs and precision.
 
     These are compilation and repeated accuracy checks, not performance samples.
     Failures remain failures so every launch geometry can be compared in JUnit.
@@ -2896,7 +3064,7 @@ def test_spmv_csr_hcu_merge_block_sweep(dtype, output_dtype, alg, strategy,
     if not spmv_mod._csr_config.is_hcu_caps(caps):
         pytest.skip("HCU wave64 block-size diagnostic")
     config = dict(strips_per_program=strips, events_per_strip=events,
-                  num_warps=warps, single_row_fastpath=True)
+                  num_warps=warps, single_row_fastpath=fast)
     if alg == "csr_merge_classified_atomic":
         config["hcu_fragment_merge"] = strategy
     lengths = [0] * 17 + [1, 2, 3, 4, 7, 8, 9, 31, 63, 64, 127, 128,
@@ -2905,7 +3073,7 @@ def test_spmv_csr_hcu_merge_block_sweep(dtype, output_dtype, alg, strategy,
         lengths += [65537] + [0] * 129 + [1, 257, 0, 1]
     repetitions = 1 if _MIXED_QUICK_MODE else 3
     case = dict(algorithm=alg, strategy=strategy, mode="quick" if _MIXED_QUICK_MODE else "normal",
-                config=config, events_per_program=strips * events,
+                config=config, single_row_fastpath=fast, events_per_program=strips * events,
                 threads_per_program=warps * caps.subgroup_width,
                 a_dtype=str(dtype), rhs_dtype=str(dtype), output_dtype=str(output_dtype),
                 compute_dtype=spmv_mod._csr_config.compute_dtype(alg, dtype),
@@ -2930,8 +3098,13 @@ def test_spmv_csr_hcu_merge_block_sweep(dtype, output_dtype, alg, strategy,
     record_property("block_sweep_resolved", json.dumps(prepared.config, sort_keys=True))
     assert prepared.config["strips_per_program"] == strips
     assert prepared.config["events_per_strip"] == events and prepared.config["num_warps"] == warps
+    assert prepared.config["single_row_fastpath"] is fast
     expected = golden_csr(a.double(), i, p, x.double(), shape, "non").to(output_dtype)
-    rtol, atol = close_tolerances(output_dtype)
+    # Products are multiples of 1/128 and even the longest row's sum of
+    # absolute products is exactly representable in the accumulation dtype.
+    # Compare the final cast exactly so low-precision tolerances cannot hide
+    # missing/duplicated atomic contributions in this diagnostic.
+    rtol, atol = 0, 0
     runs = []
     try:
         for repetition in range(repetitions):
