@@ -30,6 +30,20 @@ PORTFOLIO_RAW_ALGORITHMS = ("csr_warp_private_reduce", "csr_cursor_stream_atomic
 NEW_ALGORITHMS += PORTFOLIO_ALGORITHMS
 NONRAW_ALGORITHMS = ("csr_owner_state_stream_atomic", "csr_rowboundary_stream_reduce")
 NEW_ALGORITHMS += NONRAW_ALGORITHMS
+# Independent AlphaSparse task decompositions. Flat/ACC and adaptive2/3
+# variants share a family only when their producer/consumer contract agrees.
+ALPHA_MODES = {
+    "csr_alpha_scalar_raw": 16, "csr_alpha_vector_raw": 17,
+    "csr_alpha_partition_raw": 18, "csr_owner_selective_raw_atomic": 19,
+    "csr_alpha_merge_atomic_raw": 20, "csr_alpha_merge_boundary_raw": 21,
+    "csr_alpha_line_raw": 22, "csr_alpha_flat_raw": 23,
+    "csr_alpha_adaptive_raw": 24, "csr_alpha_bucket_raw": 25,
+    "csr_alpha_transpose_raw": 26,
+}
+ALPHA_TLE_ALGORITHM = "csr_owner_selective_tle_atomic"
+ALPHA_ALGORITHMS = tuple(ALPHA_MODES) + (ALPHA_TLE_ALGORITHM,)
+ALPHA_ATOMIC = tuple(n for n, mode in ALPHA_MODES.items() if mode in (19, 20, 23, 24, 26)) + (ALPHA_TLE_ALGORITHM,)
+NEW_ALGORITHMS += ALPHA_ALGORITHMS
 LEGACY_ALGORITHMS = ("legacy_rowpar", "legacy_segbin", "legacy_bucket_vector")
 ALGORITHMS = LEGACY_ALGORITHMS + NEW_ALGORITHMS
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -40,8 +54,35 @@ class BackendCapabilityUnavailable(NotImplementedError):
     """Known missing/unknown device capability, distinct from an implementation fault."""
 
 
+class _AlphaRawSource:
+    """File protocol accepted by the reviewed CUDA/HCU Raw constructors.
+
+    Select the Alpha translation unit before the immutable Raw code is bound.
+    No temporary file, environment mutation, or cross-call plan is involved.
+    """
+
+    def __init__(self, path, *, hcu_resources=None):
+        self.path = path
+        self.hcu_resources = hcu_resources
+
+    def read_text(self, *args, **kwargs):
+        prefix = "#define FLAGSPARSE_ALPHA_RAW 1\n"
+        if self.hcu_resources is not None:
+            prefix += f"#define FLAGSPARSE_HCU_ALPHA_TILE {self.hcu_resources['tile_capacity']}\n"
+            prefix += f"#define FLAGSPARSE_HCU_ALPHA_SCRATCH_BYTES {self.hcu_resources['scratch_bytes']}\n"
+        return prefix + self.path.read_text(*args, **kwargs)
+
+    def __fspath__(self):
+        return str(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+
 def portfolio_tle_reason(alg, *, version=None, backend=None):
     """CPU-only distribution gate shared by the native CSR/COO portfolio."""
+    if alg in ALPHA_ALGORITHMS:
+        alg = "csr_storage_layout_reduce" if alg == ALPHA_TLE_ALGORITHM else "csr_cursor_stream_atomic"
     if alg not in PORTFOLIO_ALGORITHMS + PORTFOLIO_RAW_ALGORITHMS:
         return None
     if backend == "rocm":
@@ -365,6 +406,22 @@ def algorithm_spec(alg):
     if name == "auto":
         raise ValueError("auto is a selection policy, not a concrete algorithm")
     new = name in NEW_ALGORITHMS
+    if name in ALPHA_ALGORITHMS:
+        return dict(name=name, implementation_version=2,
+            ops=("trans", "conj") if name == "csr_alpha_transpose_raw" else ("non", "trans", "conj"),
+            value_dtypes=VALUE_DTYPES, index_dtypes=("int32", "int64"), indptr_dtypes=("int32", "int64"),
+            backends=("cuda", "rocm"), compute_dtype="input_dependent",
+            compute_dtype_by_input={dt: compute_dtype(name, dt) for dt in VALUE_DTYPES},
+            half_output_dtypes={dt: (dt, "float32") for dt in ("float16", "bfloat16")},
+            uses_tle=True, uses_tle_raw=name in ALPHA_MODES,
+            execution_kernel="alpha_raw" if name in ALPHA_MODES else "alpha_selective_tle_kernel",
+            raw_mode=ALPHA_MODES.get(name), cross_call_plan_cache=False,
+            runtime_process=name != "csr_alpha_transpose_raw",
+            runtime_process_ops=(("non", "trans", "conj") if ALPHA_MODES.get(name) in (24, 25)
+                                 else () if name == "csr_alpha_transpose_raw" else ("trans", "conj")),
+            transpose_strategy="native_csr_scatter" if name == "csr_alpha_transpose_raw" else "per_run_csr_rebuild",
+            capability_requirements=("int64", "reduction", "scan") + (("atomic_by_compute_dtype",) if name in ALPHA_ATOMIC else ()),
+            config_candidates=alpha_config_candidates(name), validation="hardware_unverified")
     if name in NONRAW_ALGORITHMS:
         atomic = name == "csr_owner_state_stream_atomic"
         return dict(
@@ -510,6 +567,13 @@ def list_algorithms(op=None, dtype=None, backend=None):
 
 def validate_support(alg, op, dtype, indices_dtype, indptr_dtype, caps):
     spec = algorithm_spec(alg)
+    if alg in ALPHA_ALGORITHMS:
+        if not caps.scan:
+            raise BackendCapabilityUnavailable(f"{alg}: scan capability required")
+        if alg in ALPHA_ATOMIC:
+            feature = "fp64_atomic" if compute_dtype(alg, dtype) in ("float64", "complex128") else "fp32_atomic"
+            if getattr(caps, feature) is not True:
+                raise BackendCapabilityUnavailable(f"{alg}: {feature} required")
     if alg in ("csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_merge_classified_atomic") + NONRAW_ALGORITHMS and not caps.scan:
         raise BackendCapabilityUnavailable("rowgroup reduction requires scan capability")
     if alg in ("csr_transpose_sharded_atomic", "csr_nnz_local_reduce_atomic", "csr_merge_event_atomic", "csr_cursor_stream_atomic", "csr_owner_state_stream_atomic") + LONGROW_ALGORITHMS + ABC_ATOMIC_ALGORITHMS:
@@ -813,7 +877,132 @@ def fused_static_queue_capacity(rows, nnz, config, dtype):
     return stats
 
 
+def alpha_config_candidates(alg):
+    mode = ALPHA_MODES.get(alg, 19)
+    candidates = dict(num_warps=(1, 2, 4, 8), num_stages=(1,))
+    if mode == 16:
+        candidates.update(unroll=(1, 2, 4, 8))
+    elif mode in (17, 18, 26):
+        candidates.update(lanes_per_row=(0, 2, 4, 8, 16, 32, 64), aligned=(False, True))
+        if mode == 26:
+            candidates["lanes_per_row"] = (0, 1, 2, 4, 8, 16, 32, 64)
+        if mode == 18:
+            candidates.update(grid_blocks=(32, 64, 128, 256))
+    elif mode == 19:
+        candidates.update(nnz_per_warp=(128, 256, 512, 1024),
+                          search_mode=("upper_bound", "predictive"), flush_mode=("all", "selective"))
+        if alg == ALPHA_TLE_ALGORITHM:
+            candidates.update(layout_mode=("compiler", "explicit"))
+    elif mode in (20, 21):
+        candidates.update(events_per_thread=(4, 8, 16))
+    elif mode in (22, 23, 24):
+        candidates.update(block_nnz=(128, 256, 512, 1024), lanes_per_row=(1, 2, 4, 8),
+                          reducer=("direct", "vector", "coalesced"))
+        if mode != 23:
+            candidates.update(rows_per_window=(8, 16, 32, 64, 128))
+    elif mode == 25:
+        candidates.update(short_threshold=(2, 4, 8), long_threshold=(256, 512, 1024),
+                          lanes_per_row=(2, 4, 8, 16, 32, 64), segment_nnz=(256, 512, 1024))
+    return candidates
+
+
+def hcu_alpha_resources(alg, config, caps):
+    """Bound the HCU Raw arena across all component types and live phases.
+
+    Merge stages 16-byte values, 8-byte columns and (tile+2) row pointers.
+    Boundary export reuses that arena for two (int64, complex128) records
+    per thread. Product/compaction phases need at most 16*(tile+threads).
+    Taking the maximum is safe because these phases do not overlap.
+    """
+    if not is_hcu_caps(caps) or alg not in ALPHA_MODES:
+        raise ValueError("HCU Alpha Raw resources require an HCU Raw algorithm")
+    threads = caps.subgroup_width * config["num_warps"]
+    tile = max(threads, config.get("block_nnz", 0),
+               threads * config.get("events_per_thread", 1))
+    return dict(tile_capacity=tile, scratch_bytes=max(32 * tile + 16, 48 * threads))
+
+
+def hcu_alpha_vector_width(nnz, rows):
+    """Match alpha_width in the HCU source, including half-wave rows."""
+    mean = nnz // max(rows, 1)
+    return next((v for bound, v in ((4, 2), (8, 4), (16, 8), (32, 16), (64, 32))
+                 if mean < bound), 64)
+
+
+def resolve_alpha_config(alg, caps, config=None):
+    if not ((caps.backend == "cuda" and caps.subgroup_width == 32) or is_hcu_caps(caps)):
+        raise BackendCapabilityUnavailable("Alpha Raw/TLE requires reviewed CUDA or HCU target")
+    supplied = {} if config is None else config
+    if not isinstance(supplied, dict):
+        raise TypeError("Alpha CSR config must be a dictionary")
+    mode = ALPHA_MODES.get(alg, 19)
+    cfg = dict(num_warps=4, num_stages=1, workspace_limit_bytes=268435456)
+    if mode == 16:
+        cfg.update(unroll=4)
+    elif mode in (17, 18, 26):
+        cfg.update(lanes_per_row=0, aligned=True)
+        if mode == 26:
+            cfg.update(lanes_per_row=1, aligned=False)
+        if mode == 18:
+            cfg.update(grid_blocks=128)
+    elif mode == 19:
+        cfg.update(nnz_per_warp=256, search_mode="predictive", flush_mode="selective")
+        if alg == ALPHA_TLE_ALGORITHM:
+            cfg.update(layout_mode="explicit")
+    elif mode in (20, 21):
+        cfg.update(events_per_thread=8)
+    elif mode in (22, 23, 24):
+        cfg.update(block_nnz=256, lanes_per_row=4, reducer="vector")
+        if mode != 23:
+            cfg.update(rows_per_window=16 if mode == 22 else 128)
+    else:
+        cfg.update(short_threshold=2, long_threshold=1024, lanes_per_row=8, segment_nnz=1024)
+    legal = [w for w in (1, 2, 4, 8) if w * caps.subgroup_width <= caps.max_threads_per_block]
+    if not legal:
+        raise BackendCapabilityUnavailable("no legal Alpha CSR launch")
+    cfg["num_warps"] = max((w for w in legal if w <= 4), default=min(legal))
+    if mode in (20, 21):
+        cfg["num_warps"] = max(w for w in legal if w * caps.subgroup_width * cfg["events_per_thread"] <= 1024)
+    if is_hcu_caps(caps):
+        # Start with 128 physical threads, not CUDA's four warp count.
+        # These are correctness-first candidates, not measured winners.
+        cfg["num_warps"] = max((w for w in legal if w * 64 <= 128), default=min(legal))
+        if mode in (20, 21):
+            cfg["events_per_thread"] = 4
+        if mode == 18 and caps.multiprocessor_count > 0:
+            cfg["grid_blocks"] = min((32, 64, 128, 256),
+                                     key=lambda n: abs(n - 2 * caps.multiprocessor_count))
+    if set(supplied) - set(cfg):
+        raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
+    cfg.update(supplied)
+    for key, options in alpha_config_candidates(alg).items():
+        value = cfg[key]
+        if value not in options or (isinstance(options[0], int) and not isinstance(options[0], bool) and type(value) is not int):
+            raise ValueError(f"invalid {alg} {key}: {value}")
+    if "aligned" in cfg and type(cfg["aligned"]) is not bool:
+        raise ValueError("aligned must be boolean")
+    if cfg["num_warps"] not in legal or type(cfg["workspace_limit_bytes"]) is not int or cfg["workspace_limit_bytes"] <= 0:
+        raise ValueError("invalid Alpha launch/workspace")
+    if cfg.get("lanes_per_row", 0) > caps.subgroup_width:
+        raise ValueError("lanes_per_row exceeds physical subgroup")
+    if mode in (20, 21) and cfg["num_warps"] * caps.subgroup_width * cfg["events_per_thread"] > 1024:
+        raise ValueError("merge event tile exceeds shared staging capacity")
+    if mode == 22 and cfg["rows_per_window"] * (1 if cfg["reducer"] == "direct" else cfg["lanes_per_row"]) > cfg["num_warps"] * caps.subgroup_width:
+        raise ValueError("line window exceeds resident consumer capacity")
+    if is_hcu_caps(caps) and mode in (20, 21, 22, 23, 24, 25):
+        if caps.shared_memory_per_block <= 0:
+            raise BackendCapabilityUnavailable("unknown HCU LDS capacity")
+        needed = hcu_alpha_resources(alg, cfg, caps)["scratch_bytes"]
+        if needed > caps.shared_memory_per_block:
+            raise BackendCapabilityUnavailable(f"{alg}: insufficient declared LDS for {needed} bytes")
+    source = "hcu-wave64-alpha-unverified-v1" if is_hcu_caps(caps) else "alpha-conservative-unverified-v1"
+    return cfg, "explicit" if supplied else source
+
+
 def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_nnz=0):
+    if alg in ALPHA_ALGORITHMS:
+        actual, source = resolve_alpha_config(alg, caps, config)
+        return (actual, source, []) if return_rejections else (actual, source)
     if alg in NONRAW_ALGORITHMS:
         actual, source = resolve_nonraw_config(alg, caps, config)
         return (actual, source, []) if return_rejections else (actual, source)

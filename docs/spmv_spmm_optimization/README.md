@@ -6,6 +6,10 @@
 
 | 文档 | 范围 | 当前状态 |
 |---|---|---|
+| [12.10 AlphaSparse CSR全族静态复核](ALPHASPARSE_CSR_STATIC_REVIEW_20261210.md) | 12入口逐项机制、Raw源码/缓存隔离、同步、边界归并、mixed宽输出及回归用例 | 已修复源码问题并完成静态检查；未运行编译、pytest或算子，不等同硬件通过 |
+| [12.09 AlphaSparse CSR全族源码接入台账](ALPHASPARSE_CSR_IMPLEMENTATION_LEDGER_20261209.md) | 12个独立入口、全部CSR族/变体映射、迁移差异、旧实现保护和原测试联动 | 源码及静态审查；GPU编译、正确性和性能未验证；旧算法/默认路由不变 |
+| [12.09 CSR选择性状态流TLE/Raw落地设计](CSR_SELECTIVE_OWNER_STREAM_PLAN_20261209.md) | 段首carry、预测搜索、独立warp与显式layout差异，regular/mixed机制消融及整体最佳验收 | 仅设计；两个拟议候选尚未实现；保留旧算法和默认路由 |
+| [12.09 AlphaSparse全部GPU SpMV算法与TLE/Raw迁移论证](ALPHASPARSE_SPMV_FULL_TLE_MIGRATION_REVIEW_20261209.md) | CUDA/HIP/旧DCU算法族、真实路由、控制分工、mixed精度修正及逐族迁移与验收 | 源码分析与设计；未修改算子，未运行编译或测试；旧算法与默认路由保留 |
 | [12.03 非Raw二次审查与防复发记录](NONRAW_STATIC_REVIEW_AND_REGRESSIONS_20261203.md) | 输出逻辑视图、指针类型透传、异常分类；历史SSA/layout/stride问题的固定检查与回归 | 确定问题已修复，静态检查完成；GPU编译与准确性仍待计算节点验收 |
 | [12.03 非Raw状态流、边界与多面板实施方案](NONRAW_STATE_BOUNDARY_MULTIPANEL_IMPLEMENTATION_PLAN_20261203.md) | 四个独立候选的状态、张量、同步、精度/路由契约；只排Raw的benchmark/pytest过滤；原测试及成本门槛 | 四候选、Raw过滤及原测试链路已源码接入；仅静态审查，硬件编译/正确性/收益待验收；保留旧算法与默认路由 |
 | [12.03 排除Raw的优化复盘与路线](SPMV_NONRAW_PORTFOLIO_REVIEW_20261203.md) | 官方CUDA/HCU Raw边界；十方向重新排序；纯TL状态流/边界表达、非Raw布局/面板复用、访存与调用成本 | 当前优先规划；仅文档更新，未修改算子；Raw保留对照，暂停作为主线 |

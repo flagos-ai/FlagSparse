@@ -67,6 +67,11 @@ SPMV_CSR_NEW_ALGORITHMS = (
     "csr_cursor_stream_atomic",
     "csr_owner_state_stream_atomic",
     "csr_rowboundary_stream_reduce",
+    "csr_alpha_scalar_raw", "csr_alpha_vector_raw", "csr_alpha_partition_raw",
+    "csr_owner_selective_raw_atomic", "csr_owner_selective_tle_atomic",
+    "csr_alpha_merge_atomic_raw", "csr_alpha_merge_boundary_raw",
+    "csr_alpha_line_raw", "csr_alpha_flat_raw", "csr_alpha_adaptive_raw",
+    "csr_alpha_bucket_raw", "csr_alpha_transpose_raw",
 )
 SPMV_CSR_SUPPORTED_ALGORITHMS = _csr_config.ALGORITHMS
 SPMV_CSR_NEW_VALUE_DTYPES = (
@@ -1561,7 +1566,7 @@ def get_spmv_csr_algorithm_spec(alg):
     spec = _csr_config.algorithm_spec(alg)
     if spec.get("uses_tle"):
         spec["unavailable_reason"] = (_csr_config.portfolio_tle_reason(alg)
-            if alg in _csr_config.PORTFOLIO_ALGORITHMS else _csr_config.abc_tle_reason(alg))
+            if alg in _csr_config.PORTFOLIO_ALGORITHMS + _csr_config.ALPHA_ALGORITHMS else _csr_config.abc_tle_reason(alg))
     return spec
 
 
@@ -1593,7 +1598,20 @@ def _configure_spmv_route(prepared, alg, config=None):
         mean_row_nnz=prepared.data.numel() / max(prepared.n_cols if prepared.transpose else prepared.n_rows, 1)
     )
     compiler_environment, thread_layout, raw_function = {}, None, None
-    if _csr_config.is_hcu_caps(caps) and resolved in _csr_config.TLE_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS:
+    if resolved in _csr_config.ALPHA_ALGORITHMS:
+        from ._spmv_csr_kernels import prepare_portfolio_layout, prepare_w1_raw
+        with _spmv_device_context(prepared.data.device):
+            if resolved == _csr_config.ALPHA_TLE_ALGORITHM:
+                compiler_environment, thread_layout = prepare_portfolio_layout(
+                    dict(lanes_per_row=caps.subgroup_width, elements_per_lane=1,
+                         num_warps=actual["num_warps"]), caps=caps)
+            elif _csr_config.is_hcu_caps(caps):
+                raw_function, compiler_environment = prepare_w1_raw(
+                    caps=caps, alpha=True,
+                    hcu_resources=_csr_config.hcu_alpha_resources(resolved, actual, caps))
+            else:
+                raw_function, compiler_environment = prepare_w1_raw(caps=caps, alpha=True)
+    elif _csr_config.is_hcu_caps(caps) and resolved in _csr_config.TLE_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS:
         from ._spmv_csr_kernels import (prepare_compiler_environment, prepare_thread_layout,
                                        prepare_portfolio_layout, prepare_w1_raw)
         _csr_config.validate_hcu_tle_resources(resolved, actual, caps, prepared.data.dtype)
@@ -1749,6 +1767,7 @@ def _spmv_check_output(out, prepared, x, output_dtype=None):
     ):
         raise ValueError("out shape/dtype/device must match the CSR SpMV result")
     strided_algorithms = ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_nnz_local_reduce_atomic", "csr_longrow_grid_atomic", "csr_longrow_queue_atomic", "csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_transpose_sharded_atomic", *_csr_config.SHORT_ROW_ALGORITHMS, *_csr_config.ROWQUEUE_ALGORITHMS, *_csr_config.COOPERATIVE_ALGORITHMS, *_csr_config.THREE_TIER_ALGORITHMS, *_csr_config.EXPERIMENT_ALGORITHMS, *_csr_config.ABC_ALGORITHMS, *_csr_config.PORTFOLIO_ALGORITHMS, *_csr_config.NONRAW_ALGORITHMS)
+    strided_algorithms += _csr_config.ALPHA_ALGORITHMS
     if not out.is_contiguous() and prepared.alg not in strided_algorithms:
         raise ValueError("out must be contiguous")
     if prepared.alg in strided_algorithms and out.numel() > 1 and out.stride(0) <= 0:
@@ -1851,6 +1870,9 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
             "execution_indptr_dtype": str(prepared.kernel_indptr.dtype).removeprefix("torch."),
         }
     alg = prepared.alg
+    if alg == "csr_alpha_transpose_raw":
+        from ._spmv_csr_kernels import run_alpha_spmv
+        return run_alpha_spmv(prepared, x, out, timing, _spmv_phase)
     if alg == "csr_three_tier_queue_reduce":
         from ._spmv_csr_kernels import run_three_tier_queue
         return run_three_tier_queue(prepared, x, out, timing, _spmv_phase)
@@ -1922,6 +1944,13 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
         execution, plan, buckets = prepared, None, None
         process_ms = 0.0 if timing else None
 
+    if alg in _csr_config.ALPHA_ALGORITHMS:
+        from ._spmv_csr_kernels import run_alpha_spmv
+        y, stats = run_alpha_spmv(execution, x, out, timing, _spmv_phase)
+        stats["transpose_strategy"] = "per_run_csr_rebuild" if prepared.transpose else "none"
+        if timing:
+            stats["process_gpu_ms"] += process_ms or 0.0
+        return y, stats
     if alg in _csr_config.NONRAW_ALGORITHMS:
         from ._spmv_csr_kernels import run_nonraw_spmv
         y, stats = run_nonraw_spmv(execution, x, out, timing, _spmv_phase)
@@ -2230,7 +2259,7 @@ def flagsparse_spmv_csr_run(
             meta.update(grid_capacity=phases["grid_capacity"], task_acquisition=phases["task_acquisition"])
             if timing:
                 meta.update({key: phases[key] for key in ("init_ms", "producer_ms", "consumer_ms", "finish_ms")})
-        if actual.alg in _csr_config.ABC_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS + _csr_config.NONRAW_ALGORITHMS:
+        if actual.alg in _csr_config.ABC_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS + _csr_config.NONRAW_ALGORITHMS + _csr_config.ALPHA_ALGORITHMS:
             meta.update(execution_path="native_" + actual.alg)
             meta.update(phases)
         if actual.alg in _csr_config.EXPERIMENT_ALGORITHMS:

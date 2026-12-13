@@ -104,6 +104,7 @@ ops:
       Explicit csr_storage_layout_reduce: CUDA, FlagTree 0.7 layout API; adjacent storage elements per lane, six dtypes/four half combinations, all ops; hardware unverified.
       Explicit csr_owner_state_stream_atomic / csr_rowboundary_stream_reduce: pure Triton program-wide owner state / row-boundary histogram and segmented reduction; six dtypes/four half combinations, all ops; CSR FP32 computes FP64; no Raw compiler or global execution plan; hardware unverified.
       Explicit csr_warp_private_reduce / csr_cursor_stream_atomic: CUDA, FlagTree 0.6/0.7 Raw CUDA API and its compiler required; independent warp rows / warp-local owner reuse and compute-precision atomics; six dtypes/four half combinations, all ops; hardware unverified.
+      AlphaSparse CSR families: csr_alpha_scalar_raw, csr_alpha_vector_raw, csr_alpha_partition_raw, csr_owner_selective_raw_atomic, csr_owner_selective_tle_atomic, csr_alpha_merge_atomic_raw, csr_alpha_merge_boundary_raw, csr_alpha_line_raw, csr_alpha_flat_raw, csr_alpha_adaptive_raw, csr_alpha_bucket_raw, csr_alpha_transpose_raw. Scalar unroll/vector alignment/reducer variants are explicit config; capacity-adaptive and bucket-adaptive remain distinct. Six dtypes/four half combinations; native transpose is trans/conj only, others rebuild CSR for trans/conj. CUDA and reviewed HCU bindings, no cross-call plans, defaults unchanged, hardware unverified.
     for:
       - flagsparse_spmv_csr
       - flagsparse_spmv_csr_run

@@ -72,6 +72,9 @@ FIELDS = [
     "numeric_workspace_bytes",
     "queue_count_readback",
     "plan_strategy",
+    "alpha_mode", "boundary_batches", "shared_static_capacity_bytes", "alpha_family",
+    "raw_tile_capacity", "raw_shared_capacity_bytes", "raw_cache_key",
+    "raw_compiled_source_sha256", "raw_target_arch", "raw_compiler_version",
     "output_buffer_identity",
     "descriptor_peak_bytes",
     "output_shards",
@@ -582,7 +585,7 @@ def main(argv=None):
                                     # New native routes use a precise capability error.
                                     # A compiler/internal NotImplementedError is a fault,
                                     # not evidence that the environment lacks support.
-                                    if (alg in csr_policy.PORTFOLIO_ALGORITHMS
+                                    if (alg in csr_policy.PORTFOLIO_ALGORITHMS + csr_policy.ALPHA_ALGORITHMS
                                             and not isinstance(exc, csr_policy.BackendCapabilityUnavailable)):
                                         traceback.print_exc()
                                         row.update(status="ERROR", reason=str(exc))

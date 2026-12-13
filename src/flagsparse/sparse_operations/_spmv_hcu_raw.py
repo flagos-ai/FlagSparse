@@ -6,10 +6,18 @@ from importlib import import_module, metadata
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
-def prepare_hcu_raw(*, caps):
+def _tool_version_label(banner):
+    # Vendor banners may embed authenticated build-repository URLs. Keep
+    # version numbers in exported reports; the full banner still keys cache.
+    match = re.search(r"(?:clang|LLVM) version\s+([\w.+-]+)", banner, re.IGNORECASE)
+    return match.group(0) if match else "unrecognized version banner"
+
+
+def prepare_hcu_raw(*, caps, alpha=False, hcu_resources=None):
     """Return ``(Raw handle, compiler metadata)`` for the active input device.
 
     The caller owns the device context and supplies capabilities from that
@@ -37,8 +45,13 @@ def prepare_hcu_raw(*, caps):
 
     # HCU 0.7.1a1 registers this dialect explicitly. A named entry skips AST
     # inference when the translation unit contains multiple device helpers.
+    if alpha:
+        from ._spmv_csr_config import _AlphaRawSource
+        compiled_source = _AlphaRawSource(source, hcu_resources=hcu_resources)
+    else:
+        compiled_source = source
     function = raw.dialect(
-        name="hcu", file=source, extern_func_name="flagsparse_w1_spmv",
+        name="hcu", file=compiled_source, extern_func_name="flagsparse_w1_spmv",
     )(marker)
     runtime = import_module(type(function).__module__)
     if getattr(function, "region_dialect", None) != "hcu":
@@ -77,11 +90,13 @@ def prepare_hcu_raw(*, caps):
         compiler_version=compiler_version, compiler_flags=compiler_flags,
         extractor_path=str(extractor), extractor_version=extractor_version,
         entry="flagsparse_w1_spmv", raw_family="0.7", backend="hcu",
+        alpha_translation_unit=alpha,
         subgroup_width=caps.subgroup_width,
     )
     function.cache_key = hashlib.sha256(json.dumps(
         identity, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
+    function.__triton_tle_raw_source_cache_key__ = function.cache_key
     function._flagsparse_raw_family = "0.7"
     function._flagsparse_raw_backend = "hcu"
     function._flagsparse_raw_subgroup_width = 64
@@ -89,14 +104,20 @@ def prepare_hcu_raw(*, caps):
         compiler_tier="raw-wave", flagtree_api="0.7.1a1-hcu-raw",
         flagtree_version=package_version, triton_version=triton.__version__,
         tle_module_path=runtime.__file__, raw_compiler=str(compiler),
-        raw_compiler_version=compiler_version, raw_compiler_flags=compiler_flags,
-        raw_llvm_extract=str(extractor), raw_llvm_extract_version=extractor_version,
+        raw_compiler_version=_tool_version_label(compiler_version), raw_compiler_flags=compiler_flags,
+        raw_compiler_version_sha256=hashlib.sha256(compiler_version.encode()).hexdigest(),
+        raw_llvm_extract=str(extractor), raw_llvm_extract_version=_tool_version_label(extractor_version),
+        raw_llvm_extract_version_sha256=hashlib.sha256(extractor_version.encode()).hexdigest(),
         raw_cache_key=function.cache_key, raw_compiled_source_sha256=source_hash,
         raw_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         raw_source_name=source.name, raw_source_path=str(source),
         raw_abi="global_address_space_1_single_entry", raw_subgroup_width=64,
+        alpha_translation_unit=alpha,
         raw_arch_flags="compiler_owned_no_override", raw_target_arch=arch,
         toolchain_validation="unverified_compile_on_compute_node",
         fp_contract="off_separate_products_and_additions",
     )
+    if hcu_resources is not None:
+        environment.update(raw_tile_capacity=hcu_resources["tile_capacity"],
+                           raw_shared_capacity_bytes=hcu_resources["scratch_bytes"])
     return function, environment

@@ -280,6 +280,53 @@ def hcu_caps(**overrides):
                    shared_memory_per_block=65536, multiprocessor_count=104, **overrides)
 
 
+@pytest.mark.parametrize("algorithm", policy.ALPHA_ALGORITHMS)
+def test_hcu_alpha_defaults_preserve_thread_budget_and_cuda_profile(algorithm):
+    target = hcu_caps()
+    cfg, source = policy.resolve_alpha_config(algorithm, target)
+    assert cfg["num_warps"] * target.subgroup_width == 128
+    assert source == "hcu-wave64-alpha-unverified-v1"
+    cuda = replace(target, backend="cuda", target="cuda", compiler_backend="cuda", subgroup_width=32)
+    cuda_cfg, cuda_source = policy.resolve_alpha_config(algorithm, cuda)
+    assert cuda_cfg["num_warps"] == 4
+    assert cuda_source == "alpha-conservative-unverified-v1"
+    if "events_per_thread" in cfg:
+        assert cfg["events_per_thread"] == 4 and cuda_cfg["events_per_thread"] == 8
+    if "grid_blocks" in cfg:
+        assert cfg["grid_blocks"] == 256 and cuda_cfg["grid_blocks"] == 128
+    explicit, source = policy.resolve_alpha_config(algorithm, target, {"num_warps": 4})
+    assert explicit["num_warps"] == 4 and source == "explicit"
+
+
+@pytest.mark.parametrize("algorithm", tuple(policy.ALPHA_MODES))
+@pytest.mark.parametrize("warps", [1, 2, 4, 8])
+def test_hcu_alpha_arena_covers_all_live_phases(algorithm, warps):
+    target = hcu_caps()
+    supplied = {"num_warps": warps}
+    if policy.ALPHA_MODES[algorithm] in (20, 21) and warps == 8:
+        with pytest.raises(ValueError, match="event tile"):
+            policy.resolve_alpha_config(algorithm, target, supplied)
+        return
+    cfg, _ = policy.resolve_alpha_config(algorithm, target, supplied)
+    resource = policy.hcu_alpha_resources(algorithm, cfg, target)
+    threads, tile, size = 64 * warps, resource["tile_capacity"], resource["scratch_bytes"]
+    assert tile >= threads and tile >= cfg.get("block_nnz", 0)
+    assert tile >= threads * cfg.get("events_per_thread", 1)
+    assert size >= 16 * tile + 8 * tile + 8 * (tile + 2)  # merge staging
+    assert size >= 2 * threads * (8 + 16)  # complex boundary export
+    assert size >= 2 * (tile + threads) * 8  # complex product/compaction
+    if policy.ALPHA_MODES[algorithm] in (20, 21, 22, 23, 24, 25):
+        policy.resolve_alpha_config(algorithm, replace(target, shared_memory_per_block=size), supplied)
+        with pytest.raises(policy.BackendCapabilityUnavailable, match="LDS"):
+            policy.resolve_alpha_config(algorithm, replace(target, shared_memory_per_block=size - 1), supplied)
+
+
+@pytest.mark.parametrize("nnz,rows,width", [(0, 0, 2), (31, 1, 16), (32, 1, 32),
+                                          (127, 2, 32), (128, 2, 64)])
+def test_hcu_alpha_half_wave_width(nnz, rows, width):
+    assert policy.hcu_alpha_vector_width(nnz, rows) == width
+
+
 @pytest.mark.parametrize("algorithm", policy.TLE_ALGORITHMS + policy.PORTFOLIO_ALGORITHMS)
 def test_hcu_tle_profiles_use_wave64_and_reject_generic_amd(algorithm):
     target = hcu_caps()

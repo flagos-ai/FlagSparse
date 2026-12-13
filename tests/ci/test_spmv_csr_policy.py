@@ -15,6 +15,106 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/flagsparse/sparse_operations"
 
 
+def test_alpha_csr_family_contracts():
+    from dataclasses import replace
+    caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
+                             scan=True, fp32_atomic=True, fp64_atomic=True)
+    check = unittest.TestCase()
+    assert len(policy.ALPHA_ALGORITHMS) == 12
+    assert len(set(policy.ALPHA_MODES.values())) == 11
+    for alg in policy.ALPHA_ALGORITHMS:
+        spec = policy.algorithm_spec(alg)
+        cfg, _ = policy.resolve_config(alg, caps)
+        assert cfg["num_stages"] == 1 and cfg["workspace_limit_bytes"] == 268435456
+        assert spec["uses_tle_raw"] == (alg in policy.ALPHA_MODES)
+        assert spec["compute_dtype_by_input"]["float32"] == "float64"
+        assert spec["compute_dtype_by_input"]["bfloat16"] == "float32"
+        assert spec["half_output_dtypes"]["float16"] == ("float16", "float32")
+        assert not spec["cross_call_plan_cache"]
+        assert policy.portfolio_tle_reason(alg, version="0.7.0") is None
+        if alg == policy.ALPHA_TLE_ALGORITHM:
+            assert policy.portfolio_tle_reason(alg, version="0.6.0")
+        else:
+            assert policy.portfolio_tle_reason(alg, version="0.6.0") is None
+        for op in spec["ops"]:
+            for dtype in policy.VALUE_DTYPES:
+                policy.validate_support(alg, op, dtype, "int64", "int32", caps)
+        for bad in ({"num_warps": True}, {"num_stages": 2}, {"workspace_limit_bytes": 0}, {"ignored": 1}):
+            with check.assertRaises(ValueError):
+                policy.resolve_config(alg, caps, bad)
+        with check.assertRaises(policy.BackendCapabilityUnavailable):
+            policy.validate_support(alg, spec["ops"][0], "float16", "int32", "int32", replace(caps, scan=False))
+        if alg in policy.ALPHA_ATOMIC:
+            with check.assertRaises(policy.BackendCapabilityUnavailable):
+                policy.validate_support(alg, spec["ops"][0], "float32", "int32", "int32", replace(caps, fp64_atomic=None))
+    assert "csr_alpha_transpose_raw" not in policy.list_algorithms(op="non")
+    for alg, cfg in (("csr_alpha_scalar_raw", {"flush_mode": "all"}),
+                     ("csr_alpha_vector_raw", {"lanes_per_row": 64}),
+                     ("csr_alpha_merge_atomic_raw", {"num_warps": 8, "events_per_thread": 16}),
+                     ("csr_owner_selective_raw_atomic", {"layout_mode": "explicit"})):
+        with check.assertRaises(ValueError):
+            policy.resolve_config(alg, caps, cfg)
+
+
+def test_alpha_csr_static_route_and_legacy_abi():
+    public = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
+    declaration = next(n.value for n in public.body if isinstance(n, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "SPMV_CSR_NEW_ALGORITHMS" for t in n.targets))
+    assert set(policy.ALPHA_ALGORITHMS) <= set(ast.literal_eval(declaration))
+    runtime = (SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8")
+    assert "def run_alpha_spmv(" in runtime and "def alpha_selective_tle_kernel(" in runtime
+    for filename in ("_spmv_tle_cuda.cu", "_spmv_tle_hcu.hip"):
+        source = (SOURCE / filename).read_text(encoding="utf-8")
+        assert source.count('extern "C" __device__ void') == 1
+        assert "int Mode, int Q, int OwnerReuse, int FlushChunk, int Conjugate, int Diagnostics" in source
+        assert "if (Mode >= 16)" in source
+        for helper in ("alpha_scalar", "alpha_vector", "alpha_selective", "alpha_merge", "alpha_window", "alpha_long"):
+            assert helper in source
+    # No constructor-time plan: queue/segments are invocation-local.
+    parsed = ast.parse(runtime)
+    run = next(n for n in parsed.body if isinstance(n, ast.FunctionDef) and n.name == "run_alpha_spmv")
+    assert any(isinstance(n, ast.FunctionDef) and n.name == "build" for n in run.body)
+
+
+def test_alpha_raw_translation_unit_and_whole_row_contracts():
+    caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
+                             scan=True, fp32_atomic=True, fp64_atomic=True)
+    for filename in ("_spmv_tle_cuda.cu", "_spmv_tle_hcu.hip"):
+        path = SOURCE / filename
+        wrapped = policy._AlphaRawSource(path)
+        original = path.read_text(encoding="utf-8")
+        assert Path(wrapped) == path and str(wrapped) == str(path)
+        assert wrapped.read_text(encoding="utf-8") == "#define FLAGSPARSE_ALPHA_RAW 1\n" + original
+        assert path.read_text(encoding="utf-8") == original
+        assert original.count("#if defined(FLAGSPARSE_ALPHA_RAW)") == 2
+        assert "mode==28 || mode==29" in original
+        assert "yt,q,mode==28)" in original
+        assert "alpha_line<T,C>" in original
+        assert "if(stop-r==1)" in original
+    assert "csr_alpha_bucket_raw" not in policy.ALPHA_ATOMIC
+    assert "csr_alpha_line_raw" not in policy.ALPHA_ATOMIC
+    cfg, _ = policy.resolve_config("csr_alpha_transpose_raw", caps)
+    assert cfg["lanes_per_row"] == 1 and not cfg["aligned"]
+    with unittest.TestCase().assertRaisesRegex(ValueError, "resident consumer capacity"):
+        policy.resolve_config("csr_alpha_line_raw", caps,
+                              {"rows_per_window": 128, "lanes_per_row": 8})
+    runtime = (SOURCE / "_spmv_csr_kernels.py").read_text(encoding="utf-8")
+    assert "launch(28, descriptors.shape[0]" in runtime
+    assert "launch(29, descriptors.shape[0]" in runtime
+    assert "gpu_length_buckets_whole_rows" in runtime
+    public = (SOURCE / "spmv_csr.py").read_text(encoding="utf-8")
+    assert "prepare_w1_raw(caps=caps, alpha=True)" in public
+    for filename, binder in (("_spmv_csr_kernels.py", "prepare_w1_raw"),
+                             ("_spmv_hcu_raw.py", "prepare_hcu_raw")):
+        tree = ast.parse((SOURCE / filename).read_text(encoding="utf-8"))
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == binder)
+        assignments = [n for n in ast.walk(function) if isinstance(n, ast.Assign)]
+        # Select source before Raw binds immutable code, never rewrite code afterward.
+        assert not any(ast.unparse(t) == "function.code" for n in assignments for t in n.targets)
+        assert any(ast.unparse(t) == "function.__triton_tle_raw_source_cache_key__"
+                   for n in assignments for t in n.targets)
+
+
 def test_irregular_spmv_profiles_and_capabilities():
     from dataclasses import replace
     caps = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True,
@@ -2323,6 +2423,9 @@ def test_portfolio_benchmark_only_skips_explicit_capability_errors():
     for algorithm, error, status in (
         ("csr_warp_private_reduce", policy.BackendCapabilityUnavailable("missing clang"), "SKIP"),
         ("csr_warp_private_reduce", NotImplementedError("Raw lowering failed"), "ERROR"),
+        ("csr_alpha_line_raw", NotImplementedError("Raw lowering failed"), "ERROR"),
+        ("csr_owner_selective_tle_atomic", NotImplementedError("layout lowering failed"), "ERROR"),
+        ("csr_alpha_bucket_raw", policy.BackendCapabilityUnavailable("missing clang"), "SKIP"),
         ("row_vector", NotImplementedError("legacy unsupported combination"), "SKIP"),
     ):
         trace = Mock()
@@ -2376,7 +2479,7 @@ def test_nonraw_csr_specs_precision_and_strict_configuration():
     }
     check = unittest.TestCase()
     for alg in policy.ALGORITHMS:
-        assert policy.algorithm_spec(alg)["uses_tle_raw"] == (alg in policy.PORTFOLIO_RAW_ALGORITHMS)
+        assert policy.algorithm_spec(alg)["uses_tle_raw"] == (alg in policy.PORTFOLIO_RAW_ALGORITHMS or alg in policy.ALPHA_MODES)
     for alg in (owner, boundary):
         spec = policy.algorithm_spec(alg)
         assert alg in policy.NEW_ALGORITHMS

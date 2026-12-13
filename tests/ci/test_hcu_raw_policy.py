@@ -7,6 +7,7 @@ they do not claim to compile or validate the HIP source on a device.
 """
 
 from bisect import bisect_right
+import ast
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -246,7 +247,11 @@ def test_hcu_raw_source_uses_matching_abi_and_hip_collectives():
     assert "#pragma clang fp reassociate(off)" in source
     assert "atomicAdd(" in source
     code = re.sub(r"//[^\n]*", "", source)
-    assert not re.search(r"\b(?:asm|__syncthreads|__global__)\b|__shfl_\w+_sync|cuda_fp|0xffffffff", code)
+    assert not re.search(r"\b(?:asm|__global__)\b|__shfl_\w+_sync|cuda_fp|0xffffffff", code)
+    # Legacy wave-private modes must remain barrier-free. New Alpha modes
+    # exchange data between waves through LDS and require CTA barriers.
+    legacy = code.split("#if defined(FLAGSPARSE_ALPHA_RAW)", 1)[0]
+    assert "__syncthreads" not in legacy
     assert source.count('extern "C" __device__ void ') == 1
 
 
@@ -258,6 +263,9 @@ def hcu_binding(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, package, parent)
     policy = ModuleType(package + "._spmv_csr_config")
     policy.BackendCapabilityUnavailable = type("BackendCapabilityUnavailable", (RuntimeError,), {})
+    tree = ast.parse((OPS / "_spmv_csr_config.py").read_text(encoding="utf-8"))
+    adapter = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_AlphaRawSource")
+    exec(compile(ast.Module(body=[adapter], type_ignores=[]), "raw-source-adapter", "exec"), policy.__dict__)
     monkeypatch.setitem(sys.modules, policy.__name__, policy)
     capability = ModuleType(package + "._hcu")
     calls = []
@@ -322,6 +330,46 @@ def test_hcu_raw_capability_rejection_precedes_raw_binding(hcu_binding):
     with pytest.raises(policy.BackendCapabilityUnavailable, match="wave64"):
         module.prepare_hcu_raw(caps=caps)
     assert calls == []
+
+
+def test_hcu_alpha_source_selection_and_cache_identity(hcu_binding):
+    module, caps, runtime, capability, policy, calls = hcu_binding
+    legacy, old_meta = module.prepare_hcu_raw(caps=caps)
+    alpha, new_meta = module.prepare_hcu_raw(caps=caps, alpha=True)
+    again, _ = module.prepare_hcu_raw(caps=caps, alpha=True)
+    assert alpha.code == "#define FLAGSPARSE_ALPHA_RAW 1\n" + legacy.code
+    assert alpha.cache_key == again.cache_key != legacy.cache_key
+    assert alpha.__triton_tle_raw_source_cache_key__ == alpha.cache_key
+    assert legacy.__triton_tle_raw_source_cache_key__ == legacy.cache_key
+    assert new_meta["alpha_translation_unit"] and not old_meta["alpha_translation_unit"]
+    assert new_meta["raw_source_sha256"] == old_meta["raw_source_sha256"]
+    assert new_meta["raw_compiled_source_sha256"] != old_meta["raw_compiled_source_sha256"]
+    assert HCU_SOURCE.read_text(encoding="utf-8") == legacy.code
+    bindings = [call for call in calls if isinstance(call, dict)]
+    assert all(call["extern_func_name"] == "flagsparse_w1_spmv" for call in bindings)
+
+
+def test_hcu_alpha_arena_specialization_is_bound_and_cache_distinct(hcu_binding):
+    module, caps, *_ = hcu_binding
+    small, meta = module.prepare_hcu_raw(caps=caps, alpha=True,
+        hcu_resources=dict(tile_capacity=256, scratch_bytes=8208))
+    large, _ = module.prepare_hcu_raw(caps=caps, alpha=True,
+        hcu_resources=dict(tile_capacity=512, scratch_bytes=16400))
+    assert "#define FLAGSPARSE_HCU_ALPHA_TILE 256\n" in small.code
+    assert "#define FLAGSPARSE_HCU_ALPHA_SCRATCH_BYTES 8208\n" in small.code
+    assert small.cache_key != large.cache_key
+    assert meta["raw_tile_capacity"] == 256
+    assert meta["raw_shared_capacity_bytes"] == 8208
+
+
+def test_hcu_toolchain_metadata_does_not_export_authenticated_build_urls(hcu_binding, monkeypatch):
+    module, caps, *_ = hcu_binding
+    banner = "clang version 18.0.0 (https://builder:secret@example.invalid/build)"
+    monkeypatch.setattr(module.subprocess, "check_output", lambda *args, **kwargs: banner)
+    handle, meta = module.prepare_hcu_raw(caps=caps)
+    assert meta["raw_compiler_version"] == "clang version 18.0.0"
+    assert meta["raw_compiler_version_sha256"] == hashlib.sha256(banner.encode()).hexdigest()
+    assert "secret" not in str(meta)
 
 
 def test_hcu_raw_missing_clang_has_explicit_capability_reason(hcu_binding):

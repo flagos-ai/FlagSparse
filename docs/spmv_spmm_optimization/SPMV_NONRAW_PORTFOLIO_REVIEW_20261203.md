@@ -204,3 +204,33 @@ small smoke→原pytest quick/normal→真实矩阵交错重复→nsys/编译元
 - [非Raw TLE Lite](https://docs.flagos.io/projects/FlagTree/en/latest/user_guide/use-tle-lite.html)、[Struct](https://docs.flagos.io/projects/FlagTree/en/latest/user_guide/use-tle-struct.html)：用于控制布局/存储/可验证的数据流；滚动示例不代表所有0.6/0.7/HCU发布包支持。
 
 本轮只交付上述规划与证据复盘。没有新的性能结果；没有新增公开算法名；没有更改旧算法或默认路由。
+
+## 8. 2026-12-08 实测反馈与优先级修正
+
+本节更新前文规划的验证状态，不修改算子或默认路由。来源为
+[`12.08cudadata` 完整复盘](../../../test_mixed_data/12.08cudadata/analysis/REPORT.md)；
+其中实际测量目录为 `12.07data`。新旧均使用同批、同条件的逐矩阵最佳，旧集合包含显式S128；
+保留精度FAIL的有效耗时，不以分段之和替代完整时间。
+
+| 路线 | 实测反馈 | 后续修正 |
+|---|---|---|
+| N2 CSR owner-state、Raw cursor | 四mixed×三op×30矩阵均无新增最优胜出；Raw仅regular有少量定向增益 | 不再称为mixed优化成功。保留负结果；下一项先固定Q/warp/精度，验证owner复用、搜索和flush成本。限界单调搜索必须与已有NNZ-local首尾限界区分，不能换名重做 |
+| N2 COO owner-state / Raw owner | regular FP32整体最佳GM提升约5.41%/10.38%/9.66%（non/trans/conj）；mixed只有共同11矩阵，宽输出约7.06%–12.79% | 提升优先级，非Raw为主、Raw互补。先补齐mixed30矩阵，再以相同NNZ/program与warp数隔离状态机制和配置收益 |
+| N3 CSR rowboundary | mixed零新增胜出；单算法GM较均衡，但长行窗口串行工作明显 | 不扩大R、不向所有结构推广。保留当前候选，只有找到胜旧最佳的结构族和可解释成本后才继续 |
+| D2 Raw warp-private | 默认mixed/non相对旧最佳整体慢约6倍 | 降为低优先级有限grid/资源排错；无证据不扩展版本 |
+| N1/D1 直接计算与布局 | scalar-bound仍赢四mixed/non的40%–56.7%矩阵；vector/aligned/static等补齐中长行 | 在已有合法字段上做有限配置控制；真正新增指令/加载调度版本需先有生成代码与完整时间证据，不重复双累加改名 |
+| 长尾producer/consumer分工 | mip1 cooperative的producer占独立诊断分段和约56.1%；当前新消费者未赢旧分工 | 将producer数据流及中行负担列为主实验；同时保留旧三层、有界队列、S128和NNZ-local，先解释已有方案为何没有兑现收益 |
+| D4/N6 SpMM shared multipanel | 仅regular FP32/N1局部套件，337完整条件零胜；没有mixed/N≥8结果 | 当前是N1负对照，不能否定宽面板，也不能宣称成功。下一批优先N32/64/128、mixed宽输出、register/shared同配置，避免N1扫描阻断目标 |
+| N9 调用链与baseline | 同次ms公式核对通过；regular COO complex conj有canonical断言、regular CSR转置及SpMM多种baseline适配缺口 | 先修已定位的适配/异常记录。用同一次nsys区分kernel与提交间隙；不把独立compute与full相减认定CPU开销，不移走必要run工作 |
+
+验收顺序修正为：补齐COO mixed与SpMM目标宽度 → 原有强算法有限配置与同形状机制对照 →
+结构分组的交错重复和留出验证 → 只有确有新数据流与完整收益证据时才另立独立算法。
+三个CSR研究分支（直接映射、长尾producer、owner查找/flush）可以并行，但不再为每个想法立即增加公开名称。
+D3/N4流水、E3长行pipeline、E4局部聚合和E5共享哈希仍保留条件门槛，不能因为有TLE/Raw接口就直接进入实现。
+
+baseline诊断单独进行：mixed同半精度输出的高倍转置时间比伴随厂商FAIL；
+先选有限输入、有限reference且FlagSparse有PASS的组合做直接Generic诊断，不能据当前通用reason认定初始化故障，
+不能用预转FP32或放宽容差掩盖问题。当前硬件结果仅限CUDA，不外推DCU。
+
+同批加入候选后的最优包络不下降是数学性质，不是验收成果；必须同时报告新增胜出、独立候选回退、
+重复波动和完整矩阵覆盖。完整命令继续在聊天给出，不在本文加入尚未验证的新CLI。

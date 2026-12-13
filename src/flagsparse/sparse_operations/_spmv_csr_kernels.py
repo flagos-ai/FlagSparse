@@ -33,7 +33,7 @@ def _portfolio_compiled(kernel, label):
         _portfolio_compiled_hook(kernel, label)
 
 
-def prepare_w1_raw(caps=None):
+def prepare_w1_raw(caps=None, *, alpha=False, hcu_resources=None):
     """Bind the reviewed 0.6/0.7 Raw file API outside the prepared run."""
     from importlib import import_module
     from importlib.metadata import version
@@ -48,7 +48,7 @@ def prepare_w1_raw(caps=None):
         raise policy.BackendCapabilityUnavailable("Raw SpMV requires CUDA warp32 or the reviewed HCU wave64 compiler")
     if caps is not None and policy.is_hcu_caps(caps):
         from ._spmv_hcu_raw import prepare_hcu_raw
-        function, environment = prepare_hcu_raw(caps=caps)
+        function, environment = prepare_hcu_raw(caps=caps, alpha=alpha, hcu_resources=hcu_resources)
         # Same tensor ABI; the device source and compiler identity are HCU-only.
         globals()["_portfolio_raw_language"] = import_module("triton.experimental.tle.language.raw")
         return function, environment
@@ -68,12 +68,13 @@ def prepare_w1_raw(caps=None):
     def marker(*args, **kwargs):
         pass
 
+    compiled_source = policy._AlphaRawSource(source) if alpha else source
     if family == "0.7":
-        function = raw.dialect(name="cuda", file=source, extern_func_name="flagsparse_w1_spmv")(marker)
+        function = raw.dialect(name="cuda", file=compiled_source, extern_func_name="flagsparse_w1_spmv")(marker)
     else:
         # 0.6 accepts neither extern_func_name nor output_indices. The CUDA
         # file has one exported device entry and all helpers are forceinline.
-        function = raw.dialect(name="cuda", file=source)(marker)
+        function = raw.dialect(name="cuda", file=compiled_source)(marker)
     runtime = import_module(type(function).__module__)
     if family == "0.7":
         try:
@@ -99,13 +100,17 @@ def prepare_w1_raw(caps=None):
     compile_identity = dict(source_sha256=compiled_source_hash,
         flagtree_version=package_version, triton_version=triton.__version__,
         compiler_path=compiler_path, compiler_version=compiler_version,
-        compiler_flags=compiler_flags, entry="flagsparse_w1_spmv", raw_family=family)
+        compiler_flags=compiler_flags, entry="flagsparse_w1_spmv", raw_family=family,
+        alpha_translation_unit=alpha)
     # ASTSource.hash consults constexpr.cache_key. A parameter-bound Raw
     # handle is not a global dependency, so the dialect's global-source hash
     # protocol alone cannot give it a stable source/toolchain identity.
     function.cache_key = hashlib.sha256(json.dumps(
         compile_identity, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")).hexdigest()
+    # Also cover global Raw dependencies: the on-disk file hash alone does
+    # not distinguish its legacy/Alpha preprocessor selections.
+    function.__triton_tle_raw_source_cache_key__ = function.cache_key
     environment = dict(compiler_tier="raw-warp", flagtree_api=f"{family}-raw-cuda",
         flagtree_version=package_version, triton_version=triton.__version__,
         tle_module_path=runtime.__file__, raw_compiler=compiler_path,
@@ -114,6 +119,7 @@ def prepare_w1_raw(caps=None):
         raw_compiler_flags=compiler_flags,
         raw_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         raw_source_name=source.name, raw_source_path=str(source), raw_abi="global_address_space_1_single_entry",
+        alpha_translation_unit=alpha,
         raw_arch_flags="compiler_owned_no_override",
         toolchain_validation="unverified_compile_on_compute_node",
         fp_contract="off_explicit_rn_products_and_additions")
@@ -3220,6 +3226,343 @@ def portfolio_storage_layout_kernel(A, I, P, X, Y, M, XS, YS,
             im += pi
     _abc_layout_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M,
                       YS, COMPLEX, EXPLICIT, LAYOUT)
+
+
+@triton.jit
+def _alpha_owner_search(P, POS, LIVE, SEED, M, STEPS: tl.constexpr, PREDICT: tl.constexpr):
+    lo = tl.where(LIVE, SEED, 0).to(tl.int64)
+    hi = tl.zeros(POS.shape, tl.int64) + tl.cast(M, tl.int64) - 1
+    if PREDICT:
+        for _ in tl.static_range(3):
+            end = tl.load(P + lo + 1, LIVE & (lo < M), 0).to(tl.int64)
+            lo = tl.where(LIVE & (end <= POS) & (lo + 1 < M), lo + 1, lo)
+        origin = lo
+        reach = lo
+        step = tl.full(POS.shape, 1, tl.int64)
+        for _ in range(STEPS):
+            end = tl.load(P + reach + 1, LIVE & (reach < M), 0).to(tl.int64)
+            advance = LIVE & (end <= POS) & (reach + 1 < M)
+            lo = tl.where(advance, reach + 1, lo)
+            reach = tl.where(advance, tl.minimum(origin + step, M - 1), reach)
+            remaining = tl.maximum(M - 1 - origin, 1)
+            step = tl.where(step > remaining // 2, remaining, step * 2)
+        hi = reach
+    for _ in range(STEPS):
+        active = LIVE & (lo < hi)
+        mid = lo + (hi - lo) // 2
+        end = tl.load(P + mid + 1, active, 0).to(tl.int64)
+        right = active & (end <= POS)
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where(active & ~right, mid, hi)
+    return tl.where(LIVE, lo, 0)
+
+
+@triton.jit
+def _alpha_tle_atomic(Y, OFFSET, VALUE, MASK, EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr):
+    pointer = Y + OFFSET
+    if EXPLICIT:
+        pointer = _abc_tle.gpu.set_layout(pointer, LAYOUT[0])
+        VALUE = _abc_tle.gpu.set_layout(VALUE, LAYOUT[0])
+        MASK = _abc_tle.gpu.set_layout(MASK, LAYOUT[0])
+    tl.atomic_add(pointer, VALUE, MASK, sem="relaxed")
+
+
+@triton.jit
+def alpha_selective_tle_kernel(A, I, P, X, Y, M, Z, XS, YS,
+                               W: tl.constexpr, V: tl.constexpr, Q: tl.constexpr,
+                               STEPS: tl.constexpr, PREDICT: tl.constexpr, ALL: tl.constexpr,
+                               COMPLEX: tl.constexpr, ACC: tl.constexpr,
+                               EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr):
+    workers = tl.arange(0, W)
+    lanes = tl.arange(0, V)
+    if EXPLICIT:
+        workers = _abc_tle.gpu.set_layout(workers, LAYOUT[1])
+        lanes = _abc_tle.gpu.set_layout(lanes, LAYOUT[2])
+    worker_begin = (tl.program_id(0).to(tl.int64) * W + workers.to(tl.int64)) * Q
+    begin = worker_begin[:, None]
+    lane = lanes[None, :]
+    reverse = tl.broadcast_to(V - 1 - lane, (W, V))
+    previous = tl.broadcast_to(tl.maximum(lane - 1, 0), (W, V))
+    owner = tl.zeros((W, V), tl.int64)
+    stop = tl.zeros((W, V), tl.int64)
+    valid = tl.zeros((W, V), tl.int1)
+    re, im = tl.zeros((W, V), ACC), tl.zeros((W, V), ACC)
+    worker_seed = _alpha_owner_search(P, worker_begin, worker_begin < Z, tl.zeros((W,), tl.int64), M, STEPS, False)
+    predict = tl.broadcast_to(worker_seed[:, None], (W, V))
+    if EXPLICIT:
+        owner = _abc_tle.gpu.set_layout(owner, LAYOUT[0])
+        stop = _abc_tle.gpu.set_layout(stop, LAYOUT[0])
+        valid = _abc_tle.gpu.set_layout(valid, LAYOUT[0])
+        re = _abc_tle.gpu.set_layout(re, LAYOUT[0])
+        im = _abc_tle.gpu.set_layout(im, LAYOUT[0])
+        predict = _abc_tle.gpu.set_layout(predict, LAYOUT[0])
+    # The bounded loop keeps rank/layout stable; Raw retains independent
+    # lane search loops. This deliberate control difference is metadata.
+    for block in range(Q // V):
+        pos = begin + block * V + lane
+        live = pos < Z
+        miss = live & (~valid | (pos >= stop))
+        search_seed = predict if PREDICT else tl.zeros((W, V), tl.int64)
+        located = _alpha_owner_search(P, pos, miss, search_seed, M, STEPS, PREDICT)
+        next_owner = tl.where(miss, located, owner)
+        next_stop = tl.load(P + next_owner + 1, live, 0).to(tl.int64)
+        changed = valid & (~live | (next_owner != owner))
+        flush = tl.sum(changed.to(tl.int32), 1)[:, None] > 0
+        ro = tl.gather(owner, reverse, 1)
+        rv = tl.gather(valid, reverse, 1)
+        rr = tl.gather(tl.where(valid, re, 0), reverse, 1)
+        ii = tl.gather(tl.where(valid, im, 0), reverse, 1)
+        rh = (lane == 0) | ~rv | (ro != tl.gather(ro, previous, 1))
+        sr, si, _ = tl.associative_scan((rr, ii, rh), 1, _nnz_local_scan)
+        sr, si = tl.gather(sr, reverse, 1), tl.gather(si, reverse, 1)
+        head = valid & ((lane == 0) | (owner != tl.gather(owner, previous, 1)))
+        emit = flush & head & (changed | ALL)
+        address = tl.where(valid, owner, 0).to(tl.int64) * tl.cast(YS, tl.int64)
+        _alpha_tle_atomic(Y, (2 if COMPLEX else 1) * address, sr, emit, EXPLICIT, LAYOUT)
+        if COMPLEX:
+            _alpha_tle_atomic(Y, 2 * address + 1, si, emit, EXPLICIT, LAYOUT)
+        keep = head & ~changed & (not ALL)
+        re = tl.where(flush, tl.where(keep, sr, 0), re)
+        if COMPLEX:
+            im = tl.where(flush, tl.where(keep, si, 0), im)
+        owner, stop, valid = next_owner, next_stop, live
+        pr, pi = _short_row_product(A, I, X, pos, live, XS, COMPLEX, ACC)
+        re += pr
+        if COMPLEX:
+            im += pi
+        last = tl.maximum(tl.minimum(Z - begin - block * V, V) - 1, 0).to(tl.int32)
+        predict = tl.gather(owner, tl.broadcast_to(last, (W, V)), 1)
+    # Final forced flush uses the same HEAD orientation.
+    ro = tl.gather(owner, reverse, 1)
+    rv = tl.gather(valid, reverse, 1)
+    rr = tl.gather(tl.where(valid, re, 0), reverse, 1)
+    ii = tl.gather(tl.where(valid, im, 0), reverse, 1)
+    rh = (lane == 0) | ~rv | (ro != tl.gather(ro, previous, 1))
+    sr, si, _ = tl.associative_scan((rr, ii, rh), 1, _nnz_local_scan)
+    sr, si = tl.gather(sr, reverse, 1), tl.gather(si, reverse, 1)
+    head = valid & ((lane == 0) | (owner != tl.gather(owner, previous, 1)))
+    address = tl.where(valid, owner, 0).to(tl.int64) * tl.cast(YS, tl.int64)
+    _alpha_tle_atomic(Y, (2 if COMPLEX else 1) * address, sr, head, EXPLICIT, LAYOUT)
+    if COMPLEX:
+        _alpha_tle_atomic(Y, 2 * address + 1, si, head, EXPLICIT, LAYOUT)
+
+
+@triton.jit
+def alpha_boundary_fixup(OWNER, PART, Y, M, SLOTS, YS,
+                         COMPLEX: tl.constexpr, ACC: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    lo = tl.full((), 0, tl.int64)
+    hi = tl.cast(SLOTS, tl.int64)
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        key = tl.load(OWNER + mid)
+        lo = tl.where(key < row, mid + 1, lo)
+        hi = tl.where(key < row, hi, mid)
+    start = lo
+    hi = tl.cast(SLOTS, tl.int64)
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        key = tl.load(OWNER + mid)
+        lo = tl.where(key <= row, mid + 1, lo)
+        hi = tl.where(key <= row, hi, mid)
+    lane = tl.arange(0, B).to(tl.int64)
+    re, im = tl.zeros((B,), ACC), tl.zeros((B,), ACC)
+    for base in range(start, lo, B):
+        p = base + lane
+        re += tl.load(PART + (2 if COMPLEX else 1) * p, p < lo, 0)
+        if COMPLEX:
+            im += tl.load(PART + 2 * p + 1, p < lo, 0)
+    offset = row * tl.cast(YS, tl.int64)
+    old = tl.load(Y + (2 if COMPLEX else 1) * offset)
+    tl.store(Y + (2 if COMPLEX else 1) * offset, old + tl.sum(re, 0))
+    if COMPLEX:
+        old_im = tl.load(Y + 2 * offset + 1)
+        tl.store(Y + 2 * offset + 1, old_im + tl.sum(im, 0))
+
+
+def run_alpha_spmv(prepared, x, out, timing, phase):
+    """AlphaSparse task families, invocation-local plans, unchanged Raw ABI."""
+    from . import _spmv_csr_config as policy
+    cfg, alg = prepared.config, prepared.alg
+    mode = policy.ALPHA_MODES.get(alg, 19)
+    raw = alg in policy.ALPHA_MODES
+    scatter = mode == 26
+    component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
+    complex_input = prepared.data.is_complex()
+    compute_dtype = (torch.complex128 if component == torch.float64 else torch.complex64) if complex_input else component
+    m, z = prepared.n_rows, prepared.data.numel()
+    output_rows = prepared.n_cols if scatter else m
+    y = out if out is not None else torch.empty(output_rows, dtype=prepared.data.dtype, device=x.device)
+    wave, warps = prepared.backend_caps.subgroup_width, cfg["num_warps"]
+    threads = wave * warps
+    width = (8 if component == torch.float64 else 4) * (2 if complex_input else 1)
+    # Partial output paths target compute precision. Line and whole-row
+    # bucket consumers keep private sums and only store the final result.
+    accumulates = mode in (19, 20, 21, 23, 24, 26)
+    extra = output_rows * width if accumulates and y.dtype != compute_dtype else 0
+    if extra > cfg["workspace_limit_bytes"]:
+        raise ValueError(f"{alg}: compute output requires {extra} workspace bytes")
+    if m > (1 << 63) - 1 - z:
+        raise ValueError("CSR event count exceeds int64")
+    if mode in (20, 21) and threads * cfg["events_per_thread"] > 1024:
+        raise ValueError("merge event tile exceeds 1024-entry shared staging")
+    shared_capacity = 32784
+    if policy.is_hcu_caps(prepared.backend_caps) and raw:
+        shared_capacity = policy.hcu_alpha_resources(alg, cfg, prepared.backend_caps)["scratch_bytes"]
+        if prepared.compiler_environment.get("raw_shared_capacity_bytes") != shared_capacity:
+            raise RuntimeError("HCU Alpha Raw source does not match the prepared LDS configuration")
+    if policy.is_hcu_caps(prepared.backend_caps) and mode in (20, 21, 22, 23, 24, 25):
+        needed = shared_capacity
+        if needed > prepared.backend_caps.shared_memory_per_block:
+            raise policy.BackendCapabilityUnavailable(f"{alg}: insufficient declared LDS for {needed} bytes")
+    descriptor_peak = 0
+
+    def build():
+        nonlocal descriptor_peak
+        if mode not in (24, 25):
+            return (), None
+        ptr = prepared.kernel_indptr
+        lengths = ptr[1:].to(torch.int64) - ptr[:-1].to(torch.int64)
+        rows = torch.arange(m, dtype=torch.int64, device=x.device)
+        limit = cfg["block_nnz"] if mode == 24 else cfg["long_threshold"]
+        segment = cfg["block_nnz"] if mode == 24 else cfg["segment_nnz"]
+        counts = (torch.where(lengths > limit, (lengths + segment - 1) // segment, 0)
+                  if mode == 24 else (lengths > limit).to(torch.int64))
+        offsets = torch.cumsum(counts, 0) - counts
+        owners = torch.repeat_interleave(rows, counts)
+        local = torch.arange(owners.numel(), dtype=torch.int64, device=x.device) - offsets[owners]
+        begin = ptr[owners].to(torch.int64) + local * segment
+        end = (torch.minimum(begin + segment, ptr[owners + 1].to(torch.int64))
+               if mode == 24 else ptr[owners + 1].to(torch.int64))
+        descriptors = torch.stack((owners, begin, end), 1).contiguous()
+        lists = () if mode == 24 else (rows[lengths < cfg["short_threshold"]],
+            rows[(lengths >= cfg["short_threshold"]) & (lengths <= limit)])
+        descriptor_peak = (lengths.numel() + rows.numel() + counts.numel() + offsets.numel() +
+            owners.numel() + local.numel() + begin.numel() + end.numel() + descriptors.numel() +
+            sum(t.numel() for t in lists)) * 8
+        return lists, descriptors
+
+    if mode in (24, 25):
+        (lists, descriptors), process_ms = phase(build, timing)
+    else:
+        lists, descriptors, process_ms = (), None, 0.0 if timing else None
+    numeric_peak = extra
+    batches = 0
+    plan = "gpu_long_segments" if mode == 24 else "gpu_length_buckets_whole_rows" if mode == 25 else "fused_partition" if mode == 18 else "inline_worker_seed" if mode == 19 else "none"
+
+    def compute():
+        nonlocal numeric_peak, descriptor_peak, batches
+        data = prepared.data.resolve_conj().resolve_neg()
+        vector = x.resolve_conj().resolve_neg()
+        target = torch.empty(output_rows, dtype=compute_dtype, device=y.device) if extra else y
+        if accumulates:
+            target.zero_()
+        view = lambda t: torch.view_as_real(t) if complex_input else t
+        types = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2,
+                 torch.float64: 3, torch.complex64: 2, torch.complex128: 3}
+
+        def launch(which, grid, q, option=0, flags=0, aux=None, count=None):
+            if not grid:
+                return
+            compiled = portfolio_raw_kernel[(grid,)](
+                view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
+                target if aux is None else aux, m if count is None else count, z,
+                vector.stride(0), target.stride(0), FUNCTION=prepared.raw_function,
+                FAMILY=int(prepared.raw_function._flagsparse_raw_family.split(".")[1]),
+                TYPE=types[data.dtype], IBITS=64 if prepared.kernel_indices.dtype == torch.int64 else 32,
+                PBITS=64 if prepared.kernel_indptr.dtype == torch.int64 else 32,
+                YTYPE=types[target.dtype], COMPUTE64=component == torch.float64, COMPLEX=complex_input,
+                MODE=which, Q=q, REUSE=option, FLUSH=flags,
+                CONJ=scatter and int(prepared.op) == 2, DIAGNOSTICS=which == 21,
+                num_warps=warps, num_stages=1, enable_fp_fusion=False)
+            _portfolio_compiled(compiled, alg + f":mode{which}")
+
+        if not raw:
+            if z:
+                compiled = alpha_selective_tle_kernel[(triton.cdiv(z, cfg["nnz_per_warp"] * warps),)](
+                    view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
+                    m, z, vector.stride(0), target.stride(0), W=warps, V=wave, Q=cfg["nnz_per_warp"],
+                    STEPS=max(1, m.bit_length()), PREDICT=cfg["search_mode"] == "predictive",
+                    ALL=cfg["flush_mode"] == "all", COMPLEX=complex_input,
+                    ACC=tl.float64 if component == torch.float64 else tl.float32,
+                    EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout,
+                    num_warps=warps, num_stages=1, enable_fp_fusion=False)
+                _portfolio_compiled(compiled, alg)
+        elif mode == 16:
+            launch(mode, triton.cdiv(m, threads), cfg["unroll"])
+        elif mode in (17, 18, 26):
+            v = cfg["lanes_per_row"] or next((v for bound, v in ((4, 2), (8, 4), (16, 8), (32, 16)) if z / max(m, 1) < bound), wave)
+            if policy.is_hcu_caps(prepared.backend_caps) and not cfg["lanes_per_row"]:
+                v = policy.hcu_alpha_vector_width(z, m)
+            grid = cfg["grid_blocks"] if mode == 18 and m else triton.cdiv(m, threads // v)
+            launch(mode, grid, cfg["lanes_per_row"] if mode == 18 else v, int(cfg["aligned"]))
+        elif mode == 19:
+            launch(mode, triton.cdiv(z, warps * cfg["nnz_per_warp"]), cfg["nnz_per_warp"],
+                   int(cfg["search_mode"] == "predictive"), int(cfg["flush_mode"] == "all"))
+        elif mode in (20, 21):
+            ipt = cfg["events_per_thread"]
+            total = triton.cdiv(m + z, ipt)
+            if mode == 20:
+                launch(mode, triton.cdiv(total, threads), ipt)
+            elif total:
+                available = cfg["workspace_limit_bytes"] - extra
+                capacity = available // (2 * width) * threads
+                if capacity < threads:
+                    raise ValueError("boundary merge workspace cannot hold one CTA")
+                for first in range(0, total, capacity):
+                    count = min(capacity, triton.cdiv(total - first, threads) * threads)
+                    slots = 2 * (count // threads)
+                    aux = torch.empty(16 + slots * (8 + width), dtype=torch.uint8, device=x.device)
+                    aux[:16].view(torch.int64).copy_(torch.tensor([first, slots], dtype=torch.int64, device=x.device))
+                    launch(mode, count // threads, ipt, aux=aux)
+                    owner = aux[16:16 + slots * 8].view(torch.int64)
+                    partial = aux[16 + slots * 8:].view(component)
+                    if m:
+                        alpha_boundary_fixup[(m,)](owner, partial, view(target), m, slots, target.stride(0),
+                            COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                            B=128 if policy.is_hcu_caps(prepared.backend_caps) else 256,
+                            num_warps=2 if policy.is_hcu_caps(prepared.backend_caps) else 4,
+                            num_stages=1, enable_fp_fusion=False)
+                    numeric_peak = max(numeric_peak, extra + slots * width)
+                    descriptor_peak = max(descriptor_peak, 16 + slots * 8)
+                    batches += 1
+                    del owner, partial, aux
+        elif mode in (22, 23, 24):
+            v = 1 if cfg["reducer"] == "direct" else cfg["lanes_per_row"]
+            flags = v | (256 if cfg["reducer"] == "coalesced" else 0)
+            q = cfg["block_nnz"]
+            launch(mode, triton.cdiv(z, q) if mode == 23 else triton.cdiv(m, cfg["rows_per_window"]),
+                   q, cfg.get("rows_per_window", 0), flags)
+            if mode == 24 and descriptors.numel():
+                launch(28, descriptors.shape[0], q, aux=descriptors)
+        else:
+            for rows, v in zip(lists, (1, cfg["lanes_per_row"])):
+                launch(25, triton.cdiv(rows.numel(), threads // v), v, aux=rows, count=rows.numel())
+            if descriptors.numel():
+                launch(29, descriptors.shape[0], cfg["segment_nnz"], aux=descriptors)
+        if target is not y:
+            y.copy_(target)
+
+    _, compute_ms = phase(compute, timing)
+    return y, dict(process_cpu_ms=0.0, process_gpu_ms=process_ms if timing else None,
+        compute_ms=compute_ms, compute_dtype=str(compute_dtype).removeprefix("torch."),
+        output_dtype=str(y.dtype).removeprefix("torch."), implementation_version=2,
+        **prepared.compiler_environment, uses_tle=raw or cfg.get("layout_mode") == "explicit",
+        uses_tle_raw=raw, alpha_mode=mode, plan_strategy=plan, cross_call_plan_cache=False,
+        alpha_family=alg, shared_static_capacity_bytes=shared_capacity if raw and mode in (20, 21, 22, 23, 24, 25) else 0,
+        descriptor_accounting="explicit_plan_buffers_excludes_framework_temporaries",
+        descriptor_peak_bytes=descriptor_peak, workspace_peak_bytes=numeric_peak, boundary_batches=batches,
+        long_task_count=descriptors.shape[0] if descriptors is not None else 0,
+        long_task_kind="segment" if mode == 24 else "whole_row" if mode == 25 else "none",
+        floating_point_atomic=alg in policy.ALPHA_ATOMIC,
+        output_buffer_identity="compute_precision_buffer" if extra else "output",
+        initialization="compute_target_zero" if accumulates else "kernel_writes_all_rows",
+        output_conversion="final_copy_cast" if extra else "final_store",
+        x_stride=tuple(x.stride()), y_stride=tuple(y.stride()),
+        transpose_strategy="native_csr_scatter" if scatter else "none",
+        execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
+        execution_indptr_dtype=str(prepared.kernel_indptr.dtype).removeprefix("torch."),
+        validation="hardware_unverified")
 
 
 def run_portfolio(prepared, x, out, timing, phase):

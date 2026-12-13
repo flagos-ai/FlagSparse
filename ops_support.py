@@ -372,8 +372,10 @@ def registry(modules: dict[str, SourceModule]) -> tuple[ApiSpec, ...]:
                 values=("float16", "bfloat16") if algorithm in ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed") else None,
                 index_const="SUPPORTED_INDEX_DTYPES",
                 ops=(("non",) if algorithm in ("csr_row_scalar_strip", "csr_row_static_tile", "csr_row_scalar_bound", "csr_row_scalar_tail_reduce", "csr_longrow_queue_atomic", "csr_longrow_grid_atomic", "csr_short_rowqueue_vector", "csr_short_rowqueue_strided_vector", "csr_longrow_cooperative_reduce", "csr_three_tier_queue_reduce", "csr_three_tier_bounded_reduce", "csr_three_tier_ticket_reduce", "csr_three_tier_fused_static_reduce") else
-                     ("trans", "conj") if algorithm == "csr_transpose_sharded_atomic" else spmv_ops),
-                notes=("pure Triton CSR program-wide owner state / boundary histogram scan; six dtypes/four half combinations, CSR FP32 computes FP64; no Raw compiler; hardware unverified"
+                     ("trans", "conj") if algorithm in ("csr_transpose_sharded_atomic", "csr_alpha_transpose_raw") else spmv_ops),
+                notes=("AlphaSparse CSR family; independent Raw task decomposition or selective TLE layout; six dtypes/four half combinations; CUDA/reviewed HCU only; no cross-call plans; hardware unverified"
+                       if algorithm.startswith("csr_alpha_") or algorithm in ("csr_owner_selective_raw_atomic", "csr_owner_selective_tle_atomic") else
+                       "pure Triton CSR program-wide owner state / boundary histogram scan; six dtypes/four half combinations, CSR FP32 computes FP64; no Raw compiler; hardware unverified"
                        if algorithm in ("csr_owner_state_stream_atomic", "csr_rowboundary_stream_reduce") else
                        "CUDA only; FlagTree 0.7 explicit storage layout; six dtypes/four half combinations; hardware unverified"
                        if algorithm == "csr_storage_layout_reduce" else
