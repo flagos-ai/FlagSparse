@@ -110,6 +110,8 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
     from .reference import check_original_residual, compare_solution
 
     runtime = cfg['rank_runtime']
+    compact = "rank_update" in base_record
+    variant = base_record.get("rank_update", "original")
     timing_contract = RANK_TIMING_CONTRACT if runtime['preparation']=='legacy' else 'registered_query_device_materialization_v2'
     if runtime['profile_phases']:
         timing_contract += '_synchronized_profile'
@@ -158,6 +160,18 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
                 "case_id": base_record["case_id"], "precision": name, **unavailable[name]})
     if adaptive:
         policy = AdaptivePolicy(**{**cfg["policy"], "candidates": list(modes)})
+    update = None
+    if compact:
+        from .update_variants import Update
+        from .adaptive import iteration_step
+        # Give every arm one complete warmup, including the actual update specialization.
+        warm = initial.to(modes[precision].personalization.dtype) * sc.scale
+        if variant == "original":
+            iteration_step(warm, torch.empty_like(warm), modes[precision], dangling, alpha=sc.alpha, scale=sc.scale)
+        else:
+            update = Update(variant, modes[precision], dangling, sc, dangling_count=base_record["dangling_count"])
+            update.step(warm, torch.empty_like(warm), True)
+        del warm
     checker, check_product = _checker(backend, graph, queries, cfg)
     checker.evaluate(initial)
     checker.reference_step(initial)
@@ -240,8 +254,8 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         events = []
         try:
             result = solve(initial_state=initial, dangling=dangling, modes=modes, checker=checker,
-                           policy=policy, config=sc, ranking_monitor=monitor, runtime=runtime,
-                           event_sink=lambda kind, point: events.append((kind, point)))
+                           policy=policy, config=sc, ranking_monitor=monitor, runtime=runtime, update=update,
+                           event_sink=None if compact else lambda kind, point: events.append((kind, point)))
             backend.synchronize()
             solve_end = time.perf_counter()
             wall_ms, query_ms = (solve_end - solve_start) * 1000, (solve_end - query_start) * 1000
@@ -292,7 +306,17 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
                    switches=result.switches, **quality)
         for name in ("recall_tie_at_k_by_column", "ndcg_ref_at_k_by_column", "ranking_quality_by_column"):
             row[name] = rank.get(name, [])
-        row["ranking_by_column"] = rank.get("by_column", [])
+        if not compact:
+            row["ranking_by_column"] = rank.get("by_column", [])
+        else:
+            # Keep failed column diagnostics and the first online confirmation, not every Top-K list.
+            row["failed_columns"] = [detail for detail in rank.get("by_column", [])
+                                     if detail.get("ranking_quality") != "PASS"]
+            first_probe = next((point for point in result.ranking_trace
+                                if any(v is not None for v in point["confirmed_by_column"])), None)
+            row["first_confirmation"] = None if first_probe is None else dict(
+                iteration=first_probe["iteration"],
+                failed=[i for i, ok in enumerate(first_probe["confirmed_by_column"]) if ok is False])
         row["resolved_algorithms"] = {name: report.get("alg_resolved", "unknown") for name, report in reports.items()}
         row["declared_compute_dtypes"] = {name: report.get("declared_compute_dtype", "unknown") for name, report in reports.items()}
         used, last, active = {}, 0, precision
@@ -315,13 +339,16 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         if torch.device(backend.device).type == "cuda":
             row["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(backend.device)
             row["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(backend.device)
-        digest, details_file = _write_rank_details(out_dir, artifact_root, graph, queries, cfg, reference_id,
-                                                  rank, row["case_id"], repeat, first_details_hash)
+        if compact:
+            digest, details_file = identity(rank.get("topk_details", [])), None
+        else:
+            digest, details_file = _write_rank_details(out_dir, artifact_root, graph, queries, cfg, reference_id,
+                                                      rank, row["case_id"], repeat, first_details_hash)
         if repeat == 0:
             first_details_hash = digest
         row.update(ranking_details_hash=digest, ranking_details_file=details_file,
-                   ranking_details_reuse_repeat=0 if details_file is None else None)
-        for col, query_id in enumerate(request.query_ids):
+                   ranking_details_reuse_repeat=0 if not compact and details_file is None else None)
+        for col, query_id in enumerate(() if compact else request.query_ids):
             detail = rank.get("by_column", [{}] * len(request.query_ids))[col]
             append_jsonl(out_dir / "ranking_columns.jsonl", {
                 "case_id": row["case_id"], "repeat": repeat, "query_id": query_id,

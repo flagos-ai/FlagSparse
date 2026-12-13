@@ -3229,7 +3229,8 @@ def portfolio_storage_layout_kernel(A, I, P, X, Y, M, XS, YS,
 
 
 @triton.jit
-def _alpha_owner_search(P, POS, LIVE, SEED, M, STEPS: tl.constexpr, PREDICT: tl.constexpr):
+def _alpha_owner_search(P, POS, LIVE, SEED, M, STEPS: tl.constexpr, PREDICT: tl.constexpr,
+                        FIRST_STEP: tl.constexpr = 1):
     lo = tl.where(LIVE, SEED, 0).to(tl.int64)
     hi = tl.zeros(POS.shape, tl.int64) + tl.cast(M, tl.int64) - 1
     if PREDICT:
@@ -3238,7 +3239,7 @@ def _alpha_owner_search(P, POS, LIVE, SEED, M, STEPS: tl.constexpr, PREDICT: tl.
             lo = tl.where(LIVE & (end <= POS) & (lo + 1 < M), lo + 1, lo)
         origin = lo
         reach = lo
-        step = tl.full(POS.shape, 1, tl.int64)
+        step = tl.full(POS.shape, FIRST_STEP, tl.int64)
         for _ in range(STEPS):
             end = tl.load(P + reach + 1, LIVE & (reach < M), 0).to(tl.int64)
             advance = LIVE & (end <= POS) & (reach + 1 < M)
@@ -3303,7 +3304,12 @@ def alpha_selective_tle_kernel(A, I, P, X, Y, M, Z, XS, YS,
         live = pos < Z
         miss = live & (~valid | (pos >= stop))
         search_seed = predict if PREDICT else tl.zeros((W, V), tl.int64)
-        located = _alpha_owner_search(P, pos, miss, search_seed, M, STEPS, PREDICT)
+        # Only the HCU route uses V=64. The first probe checks origin,
+        # so STEPS probes with step=1 reach only origin + 2**(STEPS-1).
+        # Start at 2 to span M rows. lo=reach+1 keeps the intervening
+        # row in the binary search even when that first jump overshoots.
+        located = _alpha_owner_search(P, pos, miss, search_seed, M, STEPS, PREDICT,
+                                      2 if V == 64 else 1)
         next_owner = tl.where(miss, located, owner)
         next_stop = tl.load(P + next_owner + 1, live, 0).to(tl.int64)
         changed = valid & (~live | (next_owner != owner))

@@ -1,5 +1,9 @@
 # PageRank / PPR 实验模块
 
+## 2026-12-13 数值缩放、输出位宽与更新消融
+
+使用 `collect_experiments --suite ranking --rank-ablation` 启动独立的固定精度对照。默认使用 controlled 判停、同一批起点和独立 FP64 参考。旧七组采集不加该开关，行为保持不变。新模式只存源码哈希、运行配置、后端信息、逐次指标、失败列、共享参考 Top-K 和汇总，不生成归档、完整分数向量或逐轮排名文件。具体命令和指标见 [复测说明](RANK_ABLATION.md)。
+
 ## 2026-12-08 运行成本优化与严格对照
 
 排名采集新增 `--rank-runtime legacy|optimized|controlled`。collector 默认 `optimized`；直接 `run` 默认保持 `legacy`。

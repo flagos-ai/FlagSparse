@@ -148,7 +148,8 @@ def _ranking_aggregate(run_id, case_id, members):
     repeats, expected = [r.get("repeat") for r in members], first.get("expected_repeats")
     invariants = ("comparison_key", "goal", "graph_id", "graph_hash", "query_hash", "alpha",
                   "backend", "device", "operator", "algorithm", "precision", "policy_kind", "policy",
-                  "scale", "batch_size", "max_iter", "check_every", "rank_runtime", "adaptive_probe_strategy", "code_identity", "ranking_protocol", *_RANKING_IDENTITIES)
+                  "scale", "rank_update", "dangling_count", "skip_dangling", "fused_update",
+                  "batch_size", "max_iter", "check_every", "rank_runtime", "adaptive_probe_strategy", "code_identity", "ranking_protocol", *_RANKING_IDENTITIES)
     inconsistent = [name for name in invariants if any(r.get(name) != first.get(name) for r in members)]
     complete = (type(expected) is int and expected > 0 and len(good) == expected == len(members)
                 and all(type(i) is int for i in repeats) and set(repeats) == set(range(expected))
@@ -246,6 +247,10 @@ def _ranking_aggregate(run_id, case_id, members):
         row[f'median_{field}'] = _median(good,field)
     row['median_phase_timings'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('phase_timings',{})})
         if (v := [r['phase_timings'][k] for r in good if type(r.get('phase_timings',{}).get(k)) in (float,int) and math.isfinite(r['phase_timings'][k])])}
+    if "rank_update" in first:
+        for key in ("rank_update", "dangling_count", "skip_dangling", "fused_update"):
+            row[key] = first.get(key)
+        row["policy_variant"] = "fixed/" + first["rank_update"]
     row['median_runtime_counters'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('runtime_counters',{})})
         if (v := [r['runtime_counters'][k] for r in good if type(r.get('runtime_counters',{}).get(k)) in (float,int)])}
     for field in ("adaptive_profile_ms", "adaptive_decision_count", "adaptive_full_search_count", "adaptive_guard_only_count",
@@ -338,6 +343,31 @@ def aggregate(rows):
     return summaries
 
 
+def _ablation_ratios(row, summaries):
+    """All ratios are control/candidate, with exactly the same registered workload."""
+    pool = [b for b in summaries if b["eligible"] and b.get("rank_update")
+            and b["comparison_key"] == row["comparison_key"] and b["run_id"] == row["run_id"]
+            and b["operator"] == row["operator"] and _same_quality(row, b)]
+    def ratio(precision, update, scale, *, fastest=False):
+        matches = [b for b in pool if b["rank_update"] == update and b["precision"] == precision
+                   and b["scale"] == scale and (fastest or b["algorithm"] == row["algorithm"])]
+        if matches and (fastest or len(matches) == 1):
+            return min(b["median_rank_query_ms"] for b in matches) / row["median_rank_query_ms"]
+        return None
+    variant = row["rank_update"]
+    row["vs_fp64"] = ratio("fp64", variant, 1)
+    row["vs_fastest_fp32"] = ratio("fp32", variant, 1, fastest=True)
+    all_fp32 = [b for b in pool if b["precision"] == "fp32"]
+    if all_fp32:
+        best = min(all_fp32, key=lambda b: b["median_rank_query_ms"])
+        row["vs_best_fp32_overall"] = best["median_rank_query_ms"] / row["median_rank_query_ms"]
+        row["best_fp32_case"] = best["case_id"]
+    row["vs_original_update"] = ratio(row["precision"], "original", row["scale"])
+    row["vs_unscaled"] = ratio(row["precision"], variant, 1)
+    row["vs_original_fp32"] = ratio("fp32", "original", 1)
+    row["vs_same_scale_fp32"] = ratio("fp32", variant, row["scale"])
+
+
 def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, baseline_alg=None,
                    baseline_policy="fixed", *, baseline_probe_strategy=None):
     if baseline_policy not in {"fixed", "fixed_switch", "adaptive_error", "adaptive_cost", "adaptive_rank_cost"}:
@@ -348,6 +378,8 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
         raise ValueError("baseline probe strategy requires an adaptive baseline policy")
     for row in summaries:
         row["speedup"] = None
+        if row.get("rank_update") and row["eligible"]:
+            _ablation_ratios(row, summaries)
         row.pop("baseline_case", None)
         row.pop("baseline_policy", None)
         row.pop("baseline_probe_strategy", None)
@@ -357,6 +389,8 @@ def pair_summaries(summaries, baseline_precision="fp32", baseline_mode=None, bas
             continue
         matches = [b for b in summaries if b["eligible"] and b["comparison_key"] == row["comparison_key"]
                    and _same_quality(row, b)
+                   and b.get("rank_update") == row.get("rank_update")
+                   and (not row.get("rank_update") or b["scale"] == 1)
                    and b["precision"] == baseline_precision and b["policy_kind"] == baseline_policy
                    and (baseline_probe_strategy is None or _probe_strategy(b) == baseline_probe_strategy)
                    and b["operator"] == (baseline_mode or row["operator"])

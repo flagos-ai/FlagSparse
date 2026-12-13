@@ -598,7 +598,7 @@ def test_hcu_merge_atomic_scope_validation_and_launch(monkeypatch, algorithm):
             policy.resolve_config(algorithm, hcu_caps(), {"hcu_atomic_scope": invalid})
 
 
-def _numpy_classified_kernel():
+def _numpy_kernel_language():
     """Minimal eager TL surface for the actual kernel, not a GPU/compiler emulator."""
     import numpy as np
 
@@ -631,6 +631,7 @@ def _numpy_classified_kernel():
         reshape = staticmethod(lambda value, shape: array(np.reshape(value, shape)))
         join = staticmethod(lambda a, b: array(np.stack((a, b), axis=-1)))
         gather = staticmethod(lambda value, index, axis: array(np.take_along_axis(value, np.asarray(index), axis)))
+        broadcast_to = staticmethod(lambda value, shape: array(np.broadcast_to(value, shape)))
         static_range = staticmethod(range)
         @classmethod
         def program_id(cls, axis):
@@ -662,20 +663,55 @@ def _numpy_classified_kernel():
         @classmethod
         def associative_scan(cls, values, axis, combine):
             assert not cls.forbid_scan, "HCU mixed-owner path must not invoke the CTA segmented scan"
-            assert axis == 0
             cls.scan_calls += 1
+            values = tuple(array(np.moveaxis(value, axis, 0)) for value in values)
             result = [np.asarray(value).copy() for value in values]
             previous = tuple(array(value[0]) for value in values)
             for i in range(1, len(values[0])):
                 previous = combine(*previous, *(array(value[i]) for value in values))
                 for destination, value in zip(result, previous):
                     destination[i] = value
-            return tuple(array(value) for value in result)
+            return tuple(array(np.moveaxis(value, 0, axis)) for value in result)
+
+    return Language, Pointer
+
+
+def _numpy_classified_kernel():
+    Language, Pointer = _numpy_kernel_language()
 
     names = {"abc_merge_classified_kernel", "_csr_direct_store", "_nnz_local_owner",
              "_nnz_local_write", "_abc_merge_write", "_short_row_product", "_merge_event_corank", "_merge_event_scan"}
     namespace = _merge_kernel_functions(names, {"tl": Language})
     return namespace["abc_merge_classified_kernel"], Language, Pointer
+
+
+def test_hcu_selective_tle_owner_across_empty_rows():
+    """Replay the gfx936 failure with production search, segmented scan and writes."""
+    import numpy as np
+
+    tl, pointer = _numpy_kernel_language()
+    names = {"alpha_selective_tle_kernel", "_alpha_owner_search", "_alpha_tle_atomic",
+             "_nnz_local_scan", "_short_row_product"}
+    kernel = _merge_kernel_functions(names, {"tl": tl})["alpha_selective_tle_kernel"]
+    tl.writes, tl.atomic_scopes, tl.scan_calls, tl.forbid_scan = [], set(), 0, False
+    cases = [[1, 5, 2, 0, 32, 0, 256, 33] + [0] * 35 + [4097, 1, 0]]
+    # The next owner can be the very last row. Include jumps just beyond
+    # powers of two, and a shorter jump where binary refinement is needed.
+    cases += [[1] + [0] * gap + [1, 1, 62] for gap in (3, 4, 32, 64, 128, 1024)]
+    for lengths in cases:
+        ptr = np.r_[0, np.cumsum(lengths)].astype(np.int64)
+        m, z = len(lengths), int(ptr[-1])
+        data = np.full(z, 1 / 16)
+        cols = (np.arange(z) % 7).astype(np.int32)
+        x = np.full(7, 1 / 8)
+        for predict, flush_all in ((False, False), (True, False), (True, True)):
+            y = np.zeros(m)
+            for tl.pid in range((z + 511) // 512):
+                kernel(pointer(data), pointer(cols), pointer(ptr), pointer(x), pointer(y),
+                       m, z, 1, 1, 2, 64, 256, m.bit_length(), predict, flush_all,
+                       False, tl.float64, False, None)
+            np.testing.assert_array_equal(y, np.asarray(lengths) / 128,
+                                          err_msg=f"{m=} {predict=} {flush_all=}")
 
 
 @pytest.mark.parametrize("case,dtype,fast,strips,events", [

@@ -65,6 +65,9 @@ def parser():
         p.add_argument("--repeat", type=int)
         p.add_argument("--warmup", type=int)
         p.add_argument("--scale", help="positive multiplier or n (explicitly experimental)")
+        p.add_argument("--rank-ablation", action="store_true",
+                       help="compact fixed ranking sweep: compare scale 1 and --scale (default 256)")
+        p.add_argument("--rank-updates", help="ablation variants, including original")
         p.add_argument("--start-precision", choices=list(PRECISIONS))
         p.add_argument("--switches", help="e.g. 10:fp32,40:fp64; completed iterations before switch")
         p.add_argument("--policy", choices=["fixed", "fixed_switch", "adaptive_error", "adaptive_cost", "adaptive_rank_cost"])
@@ -107,6 +110,19 @@ def parser():
 
 def configuration(args):
     overrides = {}
+    if args.rank_updates is not None and not args.rank_ablation:
+        raise ValueError("--rank-updates requires --rank-ablation")
+    if args.rank_ablation:
+        from .update_variants import parse_updates
+        if args.command != "run" or args.save_scores or args.save_reference_scores:
+            raise ValueError("--rank-ablation requires run without full score exports")
+        args.scale = args.scale or "256"
+        if args.precisions is None and not args.config and args.backend != "torch":
+            args.precisions = "fp32,fp64,fp16_fp16,fp16_fp32"
+        args.rank_runtime = args.rank_runtime or "controlled"
+        args.rank_updates = args.rank_updates or ("original,skip" if args.backend == "torch"
+                                                else "original,skip,fused,combined")
+        parse_updates(args.rank_updates)
     simple = {"task": "task", "alpha": "alpha", "epsilon": "epsilon_l1", "max_iter": "max_iter",
               "check_every": "check_every", "repeat": "repeat", "warmup": "warmup_steps", "seed": "run_order_seed"}
     for arg, key in simple.items():
@@ -206,6 +222,13 @@ def configuration(args):
     if args.graph_ids:
         overrides["graph_ids"] = args.graph_ids.split(",")
     cfg = load_config(args.config, overrides)
+    if args.rank_ablation:
+        if cfg["goal"] != "ranking" or cfg["policy"]["kind"] != "fixed":
+            raise ValueError("--rank-ablation requires --goal ranking and a fixed policy")
+        if args.scale == "n" or float(args.scale) <= 1:
+            raise ValueError("ablation scale must be a fixed number greater than one")
+        if cfg["execution"]["provider"] == "torch" and set(parse_updates(args.rank_updates)) - {"original", "skip"}:
+            raise ValueError("CPU diagnostics cannot run Triton updates")
     if cfg["goal"] != "ranking" and "ranking" in overrides:
         raise ValueError("ranking options require --goal ranking (or goal=ranking in config)")
     if cfg["goal"] == "ranking" and args.command not in {"run", "audit", "reference"}:
@@ -565,7 +588,12 @@ def run_experiments(cfg, args):
     command_start = time.perf_counter()
     out = create_output(args.output)
     snapshot, patch = code_snapshot()
-    if cfg.get("goal") == "ranking" and not smoke:
+    ablate = getattr(args, "rank_ablation", False)
+    if ablate:
+        from .update_variants import ablation_cases, parse_updates
+        updates = parse_updates(args.rank_updates)
+        saved_snapshot = {"identity": snapshot_identity(snapshot), "ablation_updates": updates}
+    elif cfg.get("goal") == "ranking" and not smoke:
         from .ranking_runner import save_shared_source
         saved_snapshot = save_shared_source(out, getattr(args, "artifact_root", None), snapshot, patch)
     else:
@@ -617,16 +645,23 @@ def run_experiments(cfg, args):
                 if scores_file is not None:
                     np.save(directory / scores_file, reference.scores, allow_pickle=False)
                 write_json(directory / f"{ref_key}.json", {"reference_wall_ms": reference_ms,
-                           "trace": reference.trace, "status": reference.status, "graph_hash": graph.graph_hash,
+                           "trace": reference.trace[-1:] if ablate else reference.trace,
+                           "status": reference.status, "graph_hash": graph.graph_hash,
                            "input_hash": queries.input_hash, "configuration": cfg["reference"], "alpha": cfg["alpha"],
                            "reference_id": ref_key, "scores_file": scores_file,
                            "scores_shape": list(reference.scores.shape), "scores_dtype": str(reference.scores.dtype),
                            "scores_bytes": int(reference.scores.nbytes)})
             precisions = (cfg["precisions"] if cfg["policy"]["kind"] == "fixed" or smoke else
                           ["fp64"] if cfg["policy"]["kind"].startswith("adaptive_") else [cfg["policy"]["start_precision"]])
-            cases = [(p, a) for p in precisions for a in algorithms]
+            if ablate:
+                dangling_count = int(graph.dangling.sum())
+                cases = ablation_cases(precisions, algorithms, updates, float(args.scale), dangling_count)
+            else:
+                cases = [(p, a, "original", solve_config(cfg, graph.n).scale)
+                         for p in precisions for a in algorithms]
             random.Random(cfg["run_order_seed"]).shuffle(cases)
-            for precision, algorithm in cases:
+            for precision, algorithm, update, scale in cases:
+                case_cfg = dict(cfg, scale={"kind": "fixed", "value": scale}) if ablate else cfg
                 record = {"kind": "operator_smoke" if smoke else "solve", "run_id": run_id,
                           "graph_id": graph_spec.get("id", Path(graph_spec.get("path", "synthetic")).stem),
                           "graph_hash": graph.graph_hash, "n": graph.n, "nnz": graph.P64.nnz,
@@ -634,11 +669,15 @@ def run_experiments(cfg, args):
                           "query_hash": queries.input_hash, "batch_size": batch,
                           "operator": cfg["execution"]["product_mode"], "algorithm": algorithm,
                           "precision": precision, "policy_kind": cfg["policy"]["kind"],
-                          "policy": cfg["policy"], "scale": solve_config(cfg, graph.n).scale,
+                          "policy": cfg["policy"], "scale": scale,
                           "backend": cfg["execution"]["provider"], "device": cfg["execution"]["device"],
                           "code_identity": identity(snapshot_identity(snapshot)),
                           "evidence": "REAL_GPU" if cfg["execution"]["provider"] == "flagsparse" else "CPU_SOLVER",
                           "reference_wall_ms": reference_ms, "epsilon_l1": cfg["epsilon_l1"], "alpha": cfg["alpha"]}
+                if ablate:
+                    record.update(rank_update=update, dangling_count=dangling_count,
+                                  skip_dangling=update in ("skip", "combined"),
+                                  fused_update=update in ("fused", "combined"))
                 if cfg.get("goal") == "ranking":
                     from .ranking_runner import protocol_identity
                     record.update(goal="ranking", ranking_protocol=cfg["ranking"],
@@ -647,7 +686,7 @@ def run_experiments(cfg, args):
                 start = time.perf_counter()
                 try:
                     current = (_smoke_case(graph, queries, cfg, precision, algorithm, record, out) if smoke else
-                               _solve_case(graph, queries, cfg, precision, algorithm, reference, record, out, args.save_scores,
+                               _solve_case(graph, queries, case_cfg, precision, algorithm, reference, record, out, args.save_scores,
                                            artifact_root=getattr(args, "artifact_root", None)))
                 except Exception as exc:
                     error_name = type(exc).__name__
@@ -671,7 +710,8 @@ def run_experiments(cfg, args):
                 rows.extend(current)
                 if cfg.get("goal") != "ranking":
                     write_csv(out / "application.csv", rows)
-                print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {cfg["policy"]["kind"]}/{precision}: ' + ",".join(r["status"] for r in current), flush=True)
+                label = f" {update} scale={scale:g}" if ablate else ""
+                print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {cfg["policy"]["kind"]}/{precision}{label}: ' + ",".join(r["status"] for r in current), flush=True)
                 if args.fail_fast and any(r["status"] != "PASS" for r in current):
                     return 2
     for stem in ("ppr_columns", "adaptive_decisions", "adaptive_capabilities"):

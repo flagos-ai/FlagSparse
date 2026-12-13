@@ -54,7 +54,10 @@ def parser():
     p.add_argument("--personalization", choices=["seed", "random"], default="seed", help="PPR queries; ordinary PR remains uniform")
     p.add_argument("--max-iter", type=int, help="default numerical: 200; default ranking: 500")
     p.add_argument("--check-every", type=int, default=5)
-    p.add_argument("--scale", help="numerical scaled variants default 1024; ranking requires scale=1")
+    p.add_argument("--scale", help="numerical default 1024; ranking ablation compares 1 vs this value (default 256)")
+    p.add_argument("--rank-ablation", action="store_true",
+                   help="fixed precision/output, scale and update controls with compact evidence")
+    p.add_argument("--rank-updates", help="comma-separated ablation updates including original (default all)")
     p.add_argument("--start-precision", choices=LOW_PRECISIONS, default="fp16_fp32")
     p.add_argument("--switches", default="10:fp32,40:fp64", help="completed iterations; every boundary must be a multiple of K")
     p.add_argument("--fp32-switch-after", type=int, help="FP32-to-FP64 control boundary; default matches the low-precision schedule's final FP64 boundary")
@@ -126,6 +129,20 @@ def _quality_levels(args):
 
 def _validate(args):
     ranking = args.suite == "ranking"
+    if args.rank_updates is not None and not args.rank_ablation:
+        raise ValueError("--rank-updates requires --rank-ablation")
+    if args.rank_ablation:
+        from .update_variants import parse_updates, UPDATES
+        if not ranking or args.policy or args.fp32_switch_after is not None:
+            raise ValueError("--rank-ablation requires --suite ranking without adaptive/switch options")
+        if args.save_scores or args.save_reference_scores or args.plots:
+            raise ValueError("compact ablation does not export arrays or plots")
+        args.rank_updates = ",".join(parse_updates(args.rank_updates or ",".join(UPDATES)))
+        args.rank_runtime = args.rank_runtime or "controlled"
+        args.skip_adaptive = True
+        args.scale = args.scale or "256"
+        if args.scale == "n" or float(args.scale) <= 1:
+            raise ValueError("--rank-ablation needs a fixed --scale greater than 1")
     if ranking and args.rank_runtime is None:
         args.rank_runtime = 'optimized'
     if not ranking and (args.rank_runtime is not None or args.profile_phases):
@@ -146,8 +163,8 @@ def _validate(args):
     if ranking:
         if args.epsilons is not None:
             raise ValueError("ranking suite has one ranking protocol; --epsilons is a numerical diagnostic only")
-        if args.scale == "n" or float(args.scale) != 1:
-            raise ValueError("ranking suite requires --scale 1; scaling belongs to a separate ablation")
+        if not args.rank_ablation and (args.scale == "n" or float(args.scale) != 1):
+            raise ValueError("ranking suite requires --scale 1 unless --rank-ablation is set")
         if args.adaptive_variants.strip() != "cached":
             raise ValueError("ranking suite requires --adaptive-variants cached")
         if args.policy not in (None, "adaptive_cost", "adaptive_rank_cost"):
@@ -200,7 +217,7 @@ def _validate(args):
             raise ValueError("--scale must be n or a finite positive number")
     if (args.weighted or args.orientation is not None) and not args.matrix:
         raise ValueError("--weighted/--orientation require --matrix; manifest fields define their own semantics")
-    if args.stage in {"pr", "ppr", "all"}:
+    if args.stage in {"pr", "ppr", "all"} and not args.rank_ablation:
         previous, precision = 0, args.start_precision
         for item in args.switches.split(","):
             point, target = item.strip().split(":", 1)
@@ -458,7 +475,7 @@ def _build_ranking_plan(args):
     python = sys.executable
     cli = [python, "-m", "applications.pagerank"]
     policies = () if args.skip_adaptive else (args.policy,) if args.policy else ("adaptive_cost", "adaptive_rank_cost")
-    boundary = args.fp32_switch_after or int(args.switches.split(",")[-1].split(":", 1)[0])
+    boundary = None if args.rank_ablation else (args.fp32_switch_after or int(args.switches.split(",")[-1].split(":", 1)[0]))
     baselines = dict(spmv=DEFAULT_SPMV if args.spmv_alg == "all" else args.spmv_alg.split(",")[0],
                      spmm=DEFAULT_SPMM if args.spmm_alg == "all" else args.spmm_alg.split(",")[0])
 
@@ -488,7 +505,7 @@ def _build_ranking_plan(args):
               "--rank-stable-checks", str(args.rank_stable_checks),
               "--max-iter", str(args.max_iter), "--check-every", str(args.check_every),
               "--repeat", str(args.repeat), "--warmup", str(args.warmup), "--seed", str(args.seed),
-              "--alpha", str(args.alpha), "--epsilon", str(args.epsilon), "--scale", "1",
+              "--alpha", str(args.alpha), "--epsilon", str(args.epsilon), "--scale", args.scale,
               "--artifact-root", str(out / "shared")]
     for flag, enabled in (("--profile-phases", args.profile_phases), ("--rank-include-seed", args.rank_include_seed),
                           ("--save-scores", args.save_scores), ("--save-reference-scores", args.save_reference_scores)):
@@ -508,6 +525,14 @@ def _build_ranking_plan(args):
         return flags
 
     def groups(stage, name, flags, root, *, cpu=False):
+        if args.rank_ablation:
+            updates = args.rank_updates.split(",")
+            if cpu:
+                updates = [u for u in updates if u in ("original", "skip")]
+            opts = ["--rank-ablation", "--rank-updates", ",".join(updates),
+                    "--precisions", "fp32,fp64" if cpu else "fp32,fp64,fp16_fp16,fp16_fp32"]
+            run(stage, f"{name}_ablation", "run", [*flags, *opts], root / "ablation", gpu=not cpu)
+            return
         variants = [("fp64", ["--precisions", "fp64"]), ("fp32", ["--precisions", "fp32"])]
         if not cpu:
             variants += [("fp16_fp32", ["--precisions", "fp16_fp32"])]
@@ -521,6 +546,10 @@ def _build_ranking_plan(args):
             run(stage, f"{name}_{label}", "run", [*flags, *options], root / label, gpu=not cpu)
 
     def summaries(stage, source, mode, alg, root, *, cpu=False):
+        if args.rank_ablation:
+            run(stage, f"summary_{stage}_{source}_{mode}_ablation", "summarize", ["--input", str(root)],
+                out / "summaries" / stage / source / mode, gpu=not cpu)
+            return
         controls = [("fp32", "fixed", None), ("fp64", "fixed", None)]
         if "adaptive_cost" in policies:
             controls.append(("fp64", "adaptive_cost", "cached"))
@@ -562,6 +591,10 @@ def _build_ranking_plan(args):
                      "--task", task, "--operator", mode, "--alg", alg,
                      "--online-check", "device", "--checker-alg", DEFAULT_SPMV if task == "pr" else DEFAULT_SPMM,
                      "--batch-sizes", args.batch_sizes, "--personalization", args.personalization if task == "ppr" else "uniform", *common]
+            if args.rank_ablation:
+                groups("gpu-smoke", f"rank_smoke_{mode}", flags, root)
+                summaries("gpu-smoke", "ranktoy", mode, alg, root)
+                continue
             run("gpu-smoke", f"rank_smoke_{mode}_fixed", "run", flags + ["--precisions", "fp32,fp64"], root / "fixed", gpu=True)
             if "adaptive_rank_cost" in policies:
                 run("gpu-smoke", f"rank_smoke_{mode}_adaptive", "run", flags + adaptive("adaptive_rank_cost"), root / "adaptive", gpu=True)
@@ -571,7 +604,8 @@ def _build_ranking_plan(args):
         mode, alg = ("spmv", args.spmv_alg) if stage == "pr" else ("spmm", args.spmm_alg)
         for source in sources:
             root = out / "experiments" / stage / source["id"]
-            run(stage, f"{stage}_{source['id']}_audit", "audit", source["selection"], root / "audit")
+            if not args.rank_ablation:  # run already records the graph audit
+                run(stage, f"{stage}_{source['id']}_audit", "audit", source["selection"], root / "audit")
             flags = [*source["selection"], "--task", stage, "--operator", mode, "--backend", "flagsparse",
                      "--device", args.device, "--alg", alg, "--batch-sizes", args.batch_sizes,
                      "--personalization", args.personalization if stage == "ppr" else "uniform",
@@ -579,6 +613,8 @@ def _build_ranking_plan(args):
             groups(stage, f"{stage}_{source['id']}_{mode}", flags, root / mode)
             summaries(stage, source["id"], mode, baselines[mode], root / mode)
     return dict(schema_version=1, suite="ranking", rank_runtime=args.rank_runtime, profile_phases=args.profile_phases, stage=args.stage, dry_run=args.dry_run, output=str(out),
+                rank_ablation=args.rank_ablation, rank_updates=args.rank_updates,
+                scales=[1, float(args.scale)] if args.rank_ablation else [1],
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=["cached"] if policies else [], quality_levels=[], quality_sweep=False,
                 numerical_diagnostic_epsilon=args.epsilon, fp32_switch_after=boundary,
@@ -586,7 +622,8 @@ def _build_ranking_plan(args):
                                       stable_checks=args.rank_stable_checks, exclude_seeds=not args.rank_include_seed),
                 save_reference_scores=args.save_reference_scores, commands=commands,
                 notes=["Ranking comparisons use one application protocol; epsilon is retained only as a numerical diagnostic.",
-                       "Ranking stages use seven GPU strategy groups and only SpMM for PPR; explicit algorithms/batches may expand individual groups.",
+                       ("Fixed ablation: one reference per graph/batch, FP64 at scale 1, CPU without fusion, skip aliases collapsed when sinks exist."
+                        if args.rank_ablation else "Ranking stages use seven GPU strategy groups and only SpMM for PPR; explicit algorithms/batches may expand individual groups."),
                        "CPU ranktoy uses FP32/FP64 controls only and is CPU_DIAGNOSTIC, never GPU performance evidence.",
                        "Ranking quality is checked per query; failed, non-applicable or incomplete results receive no speedup.",
                        "Online ranking checks, confirmation, precision probes, switches and output transfer stay in application timing.",
@@ -720,6 +757,7 @@ def collect(args):
     inventory = [{"path": path.relative_to(out).as_posix(), "bytes": path.stat().st_size}
                  for path in _bundle_files(out)]
     manifest = dict(schema_version=1, created_utc=datetime.now(timezone.utc).isoformat(), stage=args.stage,
+                    rank_ablation=plan.get("rank_ablation",False), rank_updates=plan.get("rank_updates"), scales=plan.get("scales"),
                     suite=plan.get("suite", "numerical"), ranking_protocol=plan.get("ranking_protocol"),
                     dry_run=args.dry_run, status="PLANNED" if args.dry_run else "FAILED" if failures else "PASS",
                     failed_commands=failures, command_count=len(results), commands=results, sources=plan["sources"],

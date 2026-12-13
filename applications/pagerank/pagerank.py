@@ -64,7 +64,7 @@ def _validate_mode(mode, name, initial, torch):
 
 
 def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink=None,
-          ranking_monitor=None, runtime=None):
+          ranking_monitor=None, runtime=None, update=None):
     """Solve PR (N,) or PPR (N,B), checking the original problem periodically.
 
     ``initial_state`` is the unscaled probability input. Each Mode owns a
@@ -84,6 +84,8 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
     runtime = dict(LEGACY) if runtime is None else runtime
     _validate_config(config)
     is_adaptive = isinstance(policy, AdaptivePolicy)
+    if update is not None and (is_adaptive or len(modes) != 1):
+        raise ValueError("pre-encoded RHS requires a fixed precision")
     rank_policy = is_adaptive and policy.kind == "adaptive_rank_cost"
     if rank_policy and ranking_monitor is None:
         raise ValueError("adaptive_rank_cost requires a ranking monitor")
@@ -296,14 +298,19 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
         if is_adaptive:
             adapt(0)
 
-        for iterations in range(1, config.max_iter + 1):
-            if runtime['profile_phases']:
-                _, step_ms = adaptive.measure_ms(lambda: adaptive.iteration_step(state,next_state,mode,dangling,
-                    alpha=config.alpha,scale=config.scale),state.device)
-                phase['formal_iteration_ms'] += step_ms
+        def advance():
+            if update is not None:
+                update.step(state, next_state, iterations == 1)
             else:
                 adaptive.iteration_step(state, next_state, mode, dangling,
                                         alpha=config.alpha, scale=config.scale)
+
+        for iterations in range(1, config.max_iter + 1):
+            if runtime['profile_phases']:
+                _, step_ms = adaptive.measure_ms(advance, state.device)
+                phase['formal_iteration_ms'] += step_ms
+            else:
+                advance()
             state, next_state = next_state, state
 
             if is_adaptive:
