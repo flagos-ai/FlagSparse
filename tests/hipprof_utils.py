@@ -1,0 +1,91 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""DTK hipprof capture checks. No torch dependency or device initialization."""
+
+import csv
+import json
+import math
+import os
+import re
+import shutil
+
+
+def find_hipprof():
+    if os.environ.get("HIPPROF_BIN"):
+        return shutil.which(os.environ["HIPPROF_BIN"])
+    return shutil.which("hipprof") or shutil.which("/opt/dtk/bin/hipprof")
+
+
+def _target_events(path, names):
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    events = data.get("traceEvents", []) if isinstance(data, dict) else data
+    for event in events:
+        if not isinstance(event, dict) or event.get("ph") != "X":
+            continue
+        # API arguments can contain a kernel name even when no GPU event
+        # was emitted. Only count named, positive-duration kernel records.
+        name = str(event.get("name", ""))
+        duration = event.get("dur")
+        if (any(target in name for target in names)
+                and isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0):
+            yield name
+
+
+def _target_counters(path, names):
+    # Keep vendor units and spellings. Never infer memory bytes from an
+    # unidentified counter, duration, launch geometry or dispatch ID.
+    metric = re.compile(r"(?i)(?:^|\W)(?:sq_|ta_|tcp_|tcc_|td_|spi_|grbm_|gl[12]c_|lds_|vgt_|"
+                        r"valu|salu|v_mem|vmem|wavefront|occupancy|cache|bandwidth|fetchsize|writesize|"
+                        r"memunit|l2cache|gpibusy|gpubusy|flops|readbytes|writebytes)")
+    with path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+        header = []
+        for row in csv.reader(stream):
+            if not any(target in cell for cell in row for target in names):
+                if any(metric.search(cell) for cell in row):
+                    header = row
+                continue
+            counters = {}
+            for key, value in zip(header, row):
+                if not metric.search(key):
+                    continue
+                try:
+                    number = float(value.strip().rstrip("%"))
+                except ValueError:
+                    continue
+                if math.isfinite(number):
+                    counters[key] = number
+            if counters:
+                yield counters
+
+
+def inspect_capture(tool, directory, diagnostics, code, timed_out):
+    """Treat DTK's exit code, worker completion and target evidence separately."""
+    files = sorted(p for p in directory.rglob("*") if p.is_file() and p.stat().st_size)
+    info = dict(status="PROFILE_ERROR", exit_code=code, exports=[str(p) for p in files])
+    if timed_out:
+        return dict(info, status="PROFILE_TIMEOUT", reason="hipprof exceeded its time limit")
+    if code or not diagnostics.is_file():
+        return dict(info, reason="hipprof or replay failed, or worker completion record missing")
+    try:
+        worker = json.loads(diagnostics.read_text(encoding="utf-8"))
+        info["worker_diagnostics"] = worker
+        names = [n for n in worker["kernel_names"] if n]
+        if not names:
+            return dict(info, status="PROFILE_UNAVAILABLE", reason="route exposes no compiled kernel name for matching")
+        trace = tool == "hipprof_trace"
+        suffix = ".json" if trace else ".csv"
+        reader = _target_events if trace else _target_counters
+        matches = 0
+        for path in files:
+            if path.suffix.lower() != suffix:
+                continue
+            for record in reader(path, names):
+                matches += 1
+                info.setdefault("first_target_record", record)
+        info["matched_records"] = matches
+        if not matches:
+            return dict(info, reason="no matching kernel duration" if trace else
+                        "no matching numeric PMC columns recognized, inspect raw DTK CSV and log")
+        return dict(info, status="PROFILE_OK", reason="")
+    except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
+        return dict(info, reason=f"cannot validate hipprof reports: {exc}")

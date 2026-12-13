@@ -22,6 +22,85 @@ def load_functions(relative, names, **namespace):
     return namespace
 
 
+def test_hipprof_replays_real_benchmark_worker_in_separate_passes(tmp_path):
+    functions = load_functions("tests/benchmark_utils.py", [
+        "_profiler_command", "add_profiler_arguments", "validate_profiler_arguments", "_profile_csv_path"],
+        sys=sys, _profile_python_launch_state=lambda: ("bootstrap", {}))
+    parser = argparse.ArgumentParser()
+    functions["add_profiler_arguments"](parser)
+    args = parser.parse_args(["--profile", "hipprof"])
+    args.alg, args.csv = "csr_owner_selective_tle_atomic", str(tmp_path / "results.csv")
+    for op in ("spmv_csr", "spmm_csr"):
+        functions["validate_profiler_arguments"](op, args, parser)
+    for phase, options in (("trace", ["--hip-trace", "--output-type", "0"]), ("pmc", ["--pmc", "--pmc-type", "3"])):
+        directory = tmp_path / phase
+        cmd = functions["_profiler_command"]("hipprof_" + phase, "hipprof", tmp_path / "input.pt", directory)
+        assert cmd[1:4] == options
+        assert cmd[cmd.index("-d") + 1] == str(directory)
+        assert cmd[-3:] == ["tests.benchmark_utils", "--_profile-worker", str(tmp_path / "input.pt")]
+
+
+def test_hipprof_requires_completed_replay_and_matching_target_metrics(tmp_path):
+    import json
+    from tests.hipprof_utils import inspect_capture
+    folder = tmp_path / "reports"
+    folder.mkdir()
+    worker = tmp_path / "worker.json"
+    trace = folder / "result.json"
+    pmc = folder / "result.csv"
+    def status(phase, code=0, timed_out=False):
+        return inspect_capture("hipprof_" + phase, folder, worker, code, timed_out)["status"]
+    assert status("trace") == "PROFILE_ERROR"
+    worker.write_text(json.dumps(dict(kernel_names=["alpha_selective_tle_kernel"])))
+    trace.write_text(json.dumps({"traceEvents": [dict(name="hipLaunchKernel", ph="X", dur=3,
+                                                       args=dict(kernel="alpha_selective_tle_kernel"))]}))
+    assert status("trace") == "PROFILE_ERROR"
+    trace.write_text(json.dumps([dict(name="alpha_selective_tle_kernel", ph="X", dur=3)]))
+    assert status("trace") == "PROFILE_OK"
+    for contents in ("Kernel,SQ_WAVES\n", "Kernel,SQ_WAVES\nother,1\n",
+                     "Kernel,Duration\nalpha_selective_tle_kernel,12\n",
+                     "Kernel,SQ_WAVES\nalpha_selective_tle_kernel,nan\n"):
+        pmc.write_text(contents)
+        assert status("pmc") == "PROFILE_ERROR"
+    pmc.write_text("Kernel,SQ_WAVES,TCC_HIT\nalpha_selective_tle_kernel,128,20\n")
+    assert status("pmc") == "PROFILE_OK"
+    assert status("pmc", code=1) == "PROFILE_ERROR"
+    assert status("pmc", timed_out=True) == "PROFILE_TIMEOUT"
+
+
+def test_hipprof_missing_vendor_baseline_still_replays_and_preserves_formal_row(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import json
+    from tests import hipprof_utils
+    monkeypatch.setattr(hipprof_utils, "find_hipprof", lambda: "hipprof")
+    monkeypatch.setitem(sys.modules, "flagsparse.sparse_operations._hcu", SimpleNamespace(is_hcu_runtime=lambda: True))
+    saved = {}
+    def replay(command, log, timeout):
+        target = Path(command[command.index("-d") + 1])
+        Path(saved["diagnostics_path"]).write_text(json.dumps(dict(kernel_names=["shared_multipanel_kernel"])))
+        if "--hip-trace" in command:
+            (target / "result.json").write_text(json.dumps([dict(name="shared_multipanel_kernel", ph="X", dur=2)]))
+        else:
+            (target / "result.csv").write_text("Kernel,SQ_WAVES\nshared_multipanel_kernel,128\n")
+        return 0, False
+    scope = load_functions("tests/benchmark_utils.py", [
+        "profile_benchmark_case", "_profile_csv_path", "_profiler_command", "_write_benchmark_state",
+        "_profiler_summary_status"], Path=Path, sys=sys, _profile_process=replay,
+        _profile_python_launch_state=lambda: ("bootstrap", {}), _profile_environment=lambda d: {},
+        _profile_snapshot=lambda t: dict(spec={}, sha256="hash"),
+        torch=SimpleNamespace(version=SimpleNamespace(hip="6.1"), save=lambda p, path: saved.update(p)))
+    row = dict(status="PASS", alg="csr_shared_multipanel", backend="rocm", vendor_status="SKIP",
+               vendor_ms=None, ms=0.25, compute_dtype="float32")
+    args = SimpleNamespace(profile="hipprof", warmup=2, profile_iters=1, profile_timeout=20, csv=str(tmp_path / "run.csv"))
+    original = row.copy()
+    rhs = SimpleNamespace(device=SimpleNamespace(index=0, type="cuda"))
+    result = scope["profile_benchmark_case"]("spmm_csr", args, row, (1, 2, 3), rhs, (4, 8), {})
+    assert result["status"] == "PROFILE_OK" and row == original
+    assert set(result["tools"]) == {"hipprof_trace", "hipprof_pmc"}
+    assert saved["hipprof"] and saved["alg"] == row["alg"]
+    assert result["formal_result"]["vendor_ms"] is None
+
+
 @pytest.mark.parametrize("storage", ["float16", "bfloat16"])
 @pytest.mark.parametrize("output", ["same", "float32"])
 def test_hip_low_precision_candidates_require_native_probe(storage, output):

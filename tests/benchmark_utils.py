@@ -1583,7 +1583,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
 
 def add_profiler_arguments(parser):
     """Optional diagnostics; never part of the benchmark's timed samples."""
-    parser.add_argument("--profile", choices=("nsys", "ncu", "both"), default=None)
+    parser.add_argument("--profile", choices=("nsys", "ncu", "both", "hipprof"), default=None,
+                        help="hipprof runs separate HCU trace and PMC replays after formal sampling")
     parser.add_argument("--profile-iters", type=int, default=3)
     parser.add_argument("--profile-sync", choices=("batched", "per_run"), default="batched",
                         help="independent capture only: synchronize after the batch or after every run")
@@ -1602,6 +1603,8 @@ def validate_profiler_arguments(operator, args, parser):
 
     if not getattr(args, "profile", None):
         return
+    if args.profile == "hipprof" and operator not in ("spmv_csr", "spmm_csr"):
+        parser.error("hipprof replay currently supports CSR SpMV and SpMM")
     supported = ("spmv_csr", "spmv_coo", "spmv_csc", "spmm_csr", "spmm_coo", "spmm_csc")
     if operator not in supported or (operator not in ("spmv_csr", "spmv_coo", "spmm_csr") and not getattr(args, "type_combos", None)):
         parser.error("--profile requires --type-combos, except regular SpMV CSR/COO and SpMM CSR")
@@ -1624,6 +1627,10 @@ def validate_profiler_arguments(operator, args, parser):
 def _profiler_command(tool, executable, payload_path, output_prefix, sections=()):
     bootstrap, _ = _profile_python_launch_state()
     worker = [sys.executable, "-S", "-c", bootstrap, "tests.benchmark_utils", "--_profile-worker", str(payload_path)]
+    if tool in ("hipprof_trace", "hipprof_pmc"):
+        options = ["--hip-trace", "--output-type", "0"] if tool == "hipprof_trace" else ["--pmc", "--pmc-type", "3"]
+        return [str(executable), *options, "-d", str(output_prefix),
+                "-o", str(output_prefix / "result.csv"), *worker]
     if tool == "nsys":
         return [str(executable), "profile", "--trace=cuda,nvtx", "--sample=none", "--cpuctxsw=none",
                 "--capture-range=cudaProfilerApi", "--capture-range-end=stop", "--force-overwrite=true",
@@ -1813,15 +1820,11 @@ def _profile_environment(device):
     result.update(device_name=properties.name, gpu_uuid=str(getattr(properties, "uuid", "")) or None)
     if result["gpu_uuid"] is None:
         result["gpu_uuid_reason"] = "torch CUDA device properties do not expose a UUID"
-    try:
-        driver = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-                                capture_output=True, text=True, timeout=5)
-        versions = sorted(set(line.strip() for line in driver.stdout.splitlines() if line.strip()))
-        result["driver_version"] = versions[0] if driver.returncode == 0 and len(versions) == 1 else None
-        if result["driver_version"] is None:
-            result["driver_version_reason"] = driver.stderr.strip() or "no unique driver version reported"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        result.update(driver_version=None, driver_version_reason=str(exc))
+    if getattr(torch.version, "hip", None):
+        result.update(hip_version=torch.version.hip, hip_visible_devices=os.environ.get("HIP_VISIBLE_DEVICES"),
+                      device_arch=getattr(properties, "gcnArchName", None), subgroup_width=getattr(properties, "warp_size", None))
+    else:
+        _profile_cuda_driver(result)
     for field, command in (("source_commit", ["git", "rev-parse", "HEAD"]),
                            ("source_dirty", ["git", "status", "--porcelain", "--untracked-files=no"])):
         try:
@@ -1832,6 +1835,19 @@ def _profile_environment(device):
             result[field] = None
             result[field + "_reason"] = str(exc)
     return result
+
+
+def _profile_cuda_driver(result):
+    import subprocess
+    try:
+        driver = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                                capture_output=True, text=True, timeout=5)
+        versions = sorted(set(line.strip() for line in driver.stdout.splitlines() if line.strip()))
+        result["driver_version"] = versions[0] if driver.returncode == 0 and len(versions) == 1 else None
+        if result["driver_version"] is None:
+            result["driver_version_reason"] = driver.stderr.strip() or "no unique driver version reported"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        result.update(driver_version=None, driver_version_reason=str(exc))
 
 
 def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, run_kwargs=None, out=None):
@@ -1862,19 +1878,32 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                    formal_result={key: row.get(key) for key in ("status", "reason", "ms", "gpu_ms", "process_cpu_ms",
                        "prepared_run_ms", "vendor_ms", "vendor_status", "speedup_vs_vendor")})
     payload_path = folder / "input.pt"
+    hipprof = args.profile == "hipprof"
     try:
         folder.mkdir(parents=True, exist_ok=True)
+        if hipprof:
+            from flagsparse.sparse_operations._hcu import is_hcu_runtime
+            from tests.hipprof_utils import find_hipprof, inspect_capture
         if row.get("status") not in ("PASS", "FAIL") or row.get("ms") is None:
             summary.update(status="PROFILE_SKIPPED", reason="case has no valid formal performance result")
-        elif (rhs.device.type != "cuda" or getattr(torch.version, "hip", None)
-              or row.get("backend") not in (None, "cuda")):
+        elif hipprof and (rhs.device.type != "cuda" or not getattr(torch.version, "hip", None)
+                          or not is_hcu_runtime() or row.get("backend") not in (None, "rocm", "hip")):
+            summary.update(status="PROFILE_UNAVAILABLE", reason="hipprof requires an HCU HIP runtime")
+        elif hipprof and row.get("status") != "PASS":
+            summary.update(status="PROFILE_SKIPPED", reason="HCU profiling requires a correct formal result")
+        elif not hipprof and (rhs.device.type != "cuda" or getattr(torch.version, "hip", None)
+                              or row.get("backend") not in (None, "cuda")):
             summary.update(status="PROFILE_UNAVAILABLE", reason="Nsight profiling requires native CUDA")
         else:
             requested = ("nsys", "ncu") if args.profile == "both" else (args.profile,)
-            executables = {tool: shutil.which(tool) for tool in requested}
+            if hipprof:
+                executable = find_hipprof()
+                executables = dict(hipprof_trace=executable, hipprof_pmc=executable)
+            else:
+                executables = {tool: shutil.which(tool) for tool in requested}
             if not any(executables.values()):
                 summary.update(status="PROFILE_UNAVAILABLE", reason="requested profiler executables are not on container PATH")
-                summary["tools"] = {tool: dict(status="PROFILE_UNAVAILABLE", reason="executable not found") for tool in requested}
+                summary["tools"] = {tool: dict(status="PROFILE_UNAVAILABLE", reason="executable not found") for tool in executables}
             else:
                 inputs = [_profile_snapshot(tensor) for tensor in (*arrays, rhs)]
                 summary["environment"] = _profile_environment(rhs.device)
@@ -1897,6 +1926,19 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                     info = dict(status="PROFILE_UNAVAILABLE", reason="executable not found")
                     summary["tools"][tool] = info
                     if executable is None:
+                        continue
+                    if hipprof:
+                        directory = folder / tool
+                        directory.mkdir()
+                        diagnostics = folder / (tool + "_worker.json")
+                        payload.update(hipprof=True, diagnostics_path=str(diagnostics),
+                                       artifacts_dir=str(folder / (tool + "_artifacts")))
+                        torch.save(payload, payload_path)
+                        command = _profiler_command(tool, executable, payload_path, directory)
+                        log = folder / (tool + ".log")
+                        info.update(executable=executable, command=command, log_path=str(log), report_path=str(directory))
+                        code, timed_out = _profile_process(command, log, args.profile_timeout)
+                        info.update(inspect_capture(tool, directory, diagnostics, code, timed_out))
                         continue
                     version_log = folder / (tool + "_version.log")
                     version_code, version_timeout = _profile_process([executable, "--version"], version_log, 15)
@@ -2055,7 +2097,12 @@ def _profile_worker(payload_path):
     from flagsparse.sparse_operations._spmv_csr_kernels import _portfolio_diagnostics
 
     payload = torch.load(payload_path, map_location="cpu", weights_only=False)
-    if getattr(torch.version, "hip", None) or not torch.cuda.is_available():
+    hipprof = payload.get("hipprof", False)
+    if hipprof:
+        from flagsparse.sparse_operations._hcu import is_hcu_runtime
+        if not getattr(torch.version, "hip", None) or not is_hcu_runtime() or not torch.cuda.is_available():
+            raise RuntimeError("hipprof worker requires HCU HIP")
+    elif getattr(torch.version, "hip", None) or not torch.cuda.is_available():
         raise RuntimeError("profiler worker requires native CUDA")
     device = torch.device("cuda", payload["device_index"])
     torch.cuda.set_device(device)
@@ -2088,6 +2135,34 @@ def _profile_worker(payload_path):
             yield
 
     checked = dict(kwargs, return_time=True, return_meta=True)
+    if hipprof:
+        # DTK traces the whole process. Keep the worker to the requested
+        # launches only, with no vendor, benchmark loop or CUDA range APIs.
+        names = set()
+
+        def hcu_hook(kernel, label):
+            name = getattr(kernel, "name", None) or getattr(getattr(kernel, "metadata", None), "name", None)
+            if name:
+                names.add(str(name))
+            if payload.get("profile_artifacts"):
+                compiled_hook(kernel, label)
+
+        with _portfolio_diagnostics(compiled_hook=hcu_hook):
+            for iteration in range(payload["iters"]):
+                if iteration == 0:
+                    result, _, metadata = run(prepared, rhs, **checked)
+                    for name, expected in payload["expected_meta"].items():
+                        if name not in metadata or json.dumps(metadata[name], sort_keys=True, default=str) != json.dumps(expected, sort_keys=True, default=str):
+                            raise RuntimeError(f"hipprof route mismatch for {name}")
+                else:
+                    result = run(prepared, rhs, **kwargs)
+                if payload["profile_sync"] == "per_run":
+                    torch.cuda.synchronize(device)
+        torch.cuda.synchronize(device)
+        _write_benchmark_state(payload["diagnostics_path"], dict(
+            capture_iters=payload["iters"], kernel_names=sorted(names), compiled_artifacts=compiled,
+            scope="whole HIP worker including setup and first route check", profile_sync=payload["profile_sync"]))
+        return
     with _portfolio_diagnostics(compiled_hook=compiled_hook if payload.get("profile_artifacts") else None):
         with torch.cuda.nvtx.range("flagsparse.compile_and_check"):
             _, _, metadata = run(prepared, rhs, **checked)  # compile and verify, outside capture
