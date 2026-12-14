@@ -27,6 +27,7 @@ def test_hcu_spmv_native_vendor_preserves_precision_and_gates_timing(tmp_path, m
     from types import SimpleNamespace
 
     def isolated(payload, *, log_prefix, timeout):
+        assert payload["hcu_csr_event"]
         assert payload["backend"] == "rocm" and payload["fmt"] == "csr" and not payload["matrix"]
         assert payload["compute_dtype"] == payload["output_dtype"] == dtype
         assert payload["arrays"] == ("values", "cols", "ptr") and payload["rhs"] == "x"
@@ -139,6 +140,52 @@ def test_hipprof_requires_completed_replay_and_matching_target_metrics(tmp_path)
     assert status("pmc", timed_out=True) == "PROFILE_TIMEOUT"
 
 
+def test_dtk_counter_modes_keep_per_dispatch_units(tmp_path):
+    from tests.hipprof_utils import _target_counters
+
+    csv = tmp_path / "pmc_results_123.csv"
+    csv.write_text('kernel-name,dispatch,vgpr,LDSBankConflict,L2ReadReqs,SizeOfL2Read\n'
+                   'other,0,100,0,0,0\nrowboundary_stream_kernel,6,48,1.3,116078,7428992\n'
+                   'rowboundary_stream_kernel,7,48,1.4,116078,7428992\n')
+    records = list(_target_counters(csv, ["rowboundary_stream_kernel"]))
+    assert [r["dispatch"] for r in records] == ["6", "7"]
+    assert records[0]["SizeOfL2Read"] == 7428992 and records[0]["LDSBankConflict"] == 1.3
+    txt = tmp_path / "pmc_results_456.txt"
+    txt.write_text('kernel-name:"other"\n L2 cache hit rate 0(%)\n'
+                   'kernel-name:"rowboundary_stream_kernel"\n L2 cache hit rate   83.87(%)\n')
+    assert list(_target_counters(txt, ["rowboundary_stream_kernel"]))[0]["L2CacheHit"] == 83.87
+
+
+def test_equal_condition_speedups_require_matching_dtype_samples_and_graph(tmp_path):
+    import csv
+    from tools.run_hcu_profile_checks import write_dispatch_csv
+
+    def measurement(us):
+        return dict(batch=16, repeats=15, warmup=5, event_us=us)
+
+    ours = dict(public=measurement(50), graph=measurement(20), graph_status="verified")
+    vendor = dict(public=measurement(70), graph=measurement(30), graph_status="verified")
+    tools = {key: dict(status="PROFILE_OK", measurements=values)
+             for key, values in [("hcu_dispatch", ours), ("hipsparse_dispatch", vendor)]}
+    report = dict(case_id="a", identity=dict(case=dict(dtype="float64")), tools=tools,
+                  resolved_metadata=dict(compute_dtype="float64", output_dtype="float64"))
+
+    def read():
+        path = tmp_path / "summary.csv"
+        write_dispatch_csv(path, [report])
+        with path.open() as stream:
+            return next(csv.DictReader(stream))
+
+    assert read()["graph_speedup"] == "1.5" and read()["public_speedup"] == "1.4"
+    vendor["graph_status"] = "capture_failed"
+    assert read()["graph_speedup"] == "" and read()["public_speedup"] == "1.4"
+    vendor["public"]["batch"] = 1
+    assert read()["public_speedup"] == ""
+    vendor["public"]["batch"] = 16
+    report["identity"]["case"]["dtype"] = "float32"
+    assert read()["comparison_reason"] == "compute dtype mismatch" and read()["public_speedup"] == ""
+
+
 def test_hipprof_missing_vendor_baseline_still_replays_and_preserves_formal_row(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import json
@@ -201,6 +248,13 @@ def test_hipprof_missing_vendor_baseline_still_replays_and_preserves_formal_row(
     row.update(dtype="float32")
     result = scope["profile_benchmark_case"]("spmv_csr", args, row, (1, 2, 3), rhs, (4, 8), {})
     assert set(result["tools"]) == {"hipprof_trace", "hcu_dispatch"}
+    scope["_profile_tensor_spec"] = lambda t: dict(shape=[4], dtype="torch.float64")
+    args.hipprof_pmc = "all"
+    row.update(dtype="float64", vendor_backend="hipsparse", vendor_status="PASS")
+    result = scope["profile_benchmark_case"]("spmv_csr", args, row, (1, 2, 3), rhs, (4, 8), {}, out=object())
+    assert set(result["tools"]) == {"hipprof_trace", "hipprof_pmc", "hipprof_pmc_read", "hipprof_pmc_write",
+                                    "hcu_dispatch", "hipsparse_dispatch"}
+    assert saved["dispatch"] == "hipsparse_dispatch"
 
 
 @pytest.mark.parametrize("graph_mode", ["valid", "unavailable", "stale"])
@@ -254,7 +308,7 @@ def test_dispatch_worker_never_substitutes_eager_for_graph(graph_mode, monkeypat
     monkeypatch.setitem(sys.modules, "tests.pytest.accuracy_utils", SimpleNamespace(close_tolerances=lambda d: (0, 0)))
     module = SimpleNamespace(flagsparse_spmv_csr_run=public,
                              _execute_spmv_route_with_fallback=lambda p, rhs, y: (public(p, rhs, out=y),))
-    monkeypatch.setattr(hcu_dispatch, "_sample", lambda cuda, fn: dict(event_us=fn().value))
+    monkeypatch.setattr(hcu_dispatch, "_sample", lambda cuda, fn, batch=16: dict(batch=batch, event_us=fn().value))
     reports = []
     with pytest.raises(AssertionError) if graph_mode == "stale" else nullcontext():
         hcu_dispatch.study(module, None, x, {"out": out}, {"alg_resolved": "rowboundary"},

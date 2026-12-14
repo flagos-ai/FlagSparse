@@ -55,10 +55,38 @@ def _target_events(path, names):
         yield dict(name=name, calls=len(durations), total_duration_ns=sum(durations))
 
 
+def _dtk_text_counters(path, names):
+    """DTK 25.04 default --pmc produces one labelled block per dispatch."""
+    labels = {"processed ALU instructions": "VALUBusy", "shared memory operation": "LDSInsts",
+              "shared memory bank conflict": "LDSBankConflict", "L1 cache unit is active": "L1MemoryBusy",
+              "L1 cache unit is stalled": "L1MemoryStalled", "L2 cache hit rate": "L2CacheHit",
+              "L2 cache write unit is stalled": "L2WriteUnitStalled"}
+    for section in path.read_text(encoding="utf-8-sig", errors="replace").split("kernel-name:")[1:]:
+        name, *lines = section.splitlines()
+        if not any(target in name for target in names):
+            continue
+        values = {}
+        for line in lines:
+            parts = line.strip().rsplit(None, 1)
+            if len(parts) == 2 and parts[0] in labels:
+                try:
+                    number = float(parts[1].removesuffix("(%)"))
+                except ValueError:
+                    continue
+                if math.isfinite(number):
+                    values[labels[parts[0]]] = number
+        if values:
+            yield {"kernel-name": name.strip('" '), **values}
+
+
 def _target_counters(path, names):
     # Keep vendor units and spellings. Never infer memory bytes from an
     # unidentified counter, duration, launch geometry or dispatch ID.
+    if path.suffix.lower() == ".txt":
+        yield from _dtk_text_counters(path, names)
+        return
     metric = re.compile(r"(?i)(?:^|\W)(?:sq_|ta_|tcp_|tcc_|td_|spi_|grbm_|gl[12]c_|lds_|vgt_|"
+                        r"ldsinsts|ldsbankconflict|l1memory|l2readreqs|l2writereqs|sizeofl2|l2writeunit|"
                         r"valu|salu|v_mem|vmem|wavefront|occupancy|cache|bandwidth|fetchsize|writesize|"
                         r"memunit|l2cache|gpibusy|gpubusy|flops|readbytes|writebytes)")
     with path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
@@ -79,6 +107,10 @@ def _target_counters(path, names):
                 if math.isfinite(number):
                     counters[key] = number
             if counters:
+                for key, value in zip(header, row):
+                    if key in ("kernel-name", "dispatch", "gpu-id", "grd", "wgr", "lds", "scr",
+                               "vgpr", "sgpr", "time", "performance"):
+                        counters[key] = value
                 yield counters
 
 
@@ -99,7 +131,7 @@ def inspect_capture(tool, directory, diagnostics, code, timed_out):
         trace = tool == "hipprof_trace"
         if not files:
             return dict(info, reason="DTK completed but exported no nonempty files in the capture directory")
-        suffixes = (".json", ".kernel.csv") if trace else (".csv",)
+        suffixes = (".json", ".kernel.csv") if trace else (".csv", ".txt")
         reader = _target_events if trace else _target_counters
         matches = 0
         for path in sorted(files, key=lambda p: not p.name.lower().endswith(".kernel.csv")):
@@ -111,6 +143,8 @@ def inspect_capture(tool, directory, diagnostics, code, timed_out):
             for record in reader(path, names):
                 matches += 1
                 info.setdefault("first_target_record", record)
+                if not trace:
+                    info.setdefault("target_counters", []).append(record)
         info["matched_records"] = matches
         if not matches:
             return dict(info, reason="no matching kernel duration" if trace else

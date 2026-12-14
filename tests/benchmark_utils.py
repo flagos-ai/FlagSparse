@@ -1588,7 +1588,7 @@ def add_profiler_arguments(parser):
     parser.add_argument("--profile-iters", type=int, default=3)
     parser.add_argument("--hcu-dispatch", action="store_true",
                         help="separate HCU SpMV dispatch and graph study after formal timing")
-    parser.add_argument("--hipprof-pmc", choices=("full", "probe", "off"), default="full",
+    parser.add_argument("--hipprof-pmc", choices=("full", "all", "probe", "off"), default="full",
                         help="probe checks DTK export modes on FP64 only, off retains the trace")
     parser.add_argument("--profile-sync", choices=("batched", "per_run"), default="batched",
                         help="independent capture only: synchronize after the batch or after every run")
@@ -1922,13 +1922,18 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                 executable = find_hipprof()
                 executables = dict(hipprof_trace=executable)
                 pmc = getattr(args, "hipprof_pmc", "full")
-                if pmc == "full":
+                if pmc in ("full", "all"):
                     executables["hipprof_pmc"] = executable
+                    if pmc == "all":
+                        executables.update(hipprof_pmc_read=executable, hipprof_pmc_write=executable)
                 elif pmc == "probe" and row.get("dtype") == "float64":
                     for suffix in ("", "_default", "_read", "_write"):
                         executables["hipprof_pmc" + suffix] = executable
                 if getattr(args, "hcu_dispatch", False):
                     executables["hcu_dispatch"] = sys.executable
+                    if (out is not None and not row.get("type_combo") and row.get("dtype") in ("float32", "float64")
+                            and row.get("vendor_backend") == "hipsparse" and row.get("vendor_status") == "PASS"):
+                        executables["hipsparse_dispatch"] = sys.executable
             else:
                 executables = {tool: shutil.which(tool) for tool in requested}
             if not any(executables.values()):
@@ -1961,10 +1966,10 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                         diagnostics = folder / (tool + "_worker.json")
                         payload.update(hipprof=True, diagnostics_path=str(diagnostics),
                                        artifacts_dir=str(folder / (tool + "_artifacts")),
-                                       dispatch=tool == "hcu_dispatch")
+                                       dispatch=tool if tool in ("hcu_dispatch", "hipsparse_dispatch") else None)
                         torch.save(payload, payload_path)
                         log = folder / (tool + ".log")
-                        if tool == "hcu_dispatch":
+                        if payload["dispatch"]:
                             command = [sys.executable, "-m", "tests.benchmark_utils", "--_profile-worker", str(payload_path)]
                             code, timed_out = _profile_process(command, log, args.profile_timeout)
                             info.update(exit_code=code, log_path=str(log), report_path=str(diagnostics),
@@ -2155,6 +2160,11 @@ def _profile_worker(payload_path):
     arrays = [_profile_restore(item, device) for item in payload["arrays"]]
     rhs = _profile_restore(payload["rhs"], device)
     out = _profile_restore(dict(spec=payload["out_spec"]), device) if payload["out_spec"] else None
+    if hipprof and payload.get("dispatch") == "hipsparse_dispatch":
+        from tests.hcu_dispatch import vendor_study
+        vendor_study(arrays, payload["shape"], payload["op"], rhs, out,
+                     lambda report: _write_benchmark_state(payload["diagnostics_path"], report))
+        return
     module = importlib.import_module("flagsparse.sparse_operations." + payload["operator"])
     prepare = getattr(module, "prepare_" + payload["operator"] + ("_route" if payload["operator"].startswith("spmm") else ""))
     run = getattr(module, "flagsparse_" + payload["operator"] + "_run")

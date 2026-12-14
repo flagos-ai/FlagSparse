@@ -2306,6 +2306,69 @@ def flagsparse_spmv_csr_run(
         return (y, ms) if return_time else y
 
 
+def _bind_hcu_csr_run(generic):
+    """Fast ordinary submissions for the three prepared, plan-free HCU routes."""
+    from functools import wraps
+
+    algorithms = (*_csr_config.NONRAW_ALGORITHMS, _csr_config.ALPHA_TLE_ALGORITHM)
+    half = (torch.float16, torch.bfloat16)
+
+    @wraps(generic)
+    def run(prepared, x, *, alg=None, config=None, op=None, out=None, out_dtype=None,
+            timing=False, return_time=False, return_meta=False):
+        # Overrides, transpose plans, diagnostic metadata and wide-index
+        # fallback retain the complete registered path and its error policy.
+        if (timing or return_time or return_meta or alg is not None or config is not None or op is not None
+                or type(prepared) is not PreparedCsrSpmv or prepared.alg not in algorithms
+                or prepared.transpose or prepared.non_gather_plan is not None
+                or prepared.backend_caps is None or not _csr_config.is_hcu_caps(prepared.backend_caps)
+                or _spmv_uses_int64_indices(prepared)
+                or type(x) is not torch.Tensor or (out is not None and type(out) is not torch.Tensor)):
+            return generic(prepared, x, alg=alg, config=config, op=op, out=out, out_dtype=out_dtype,
+                           timing=timing, return_time=return_time, return_meta=return_meta)
+
+        data = prepared.data
+        device, dtype = data.device, data.dtype
+        target_dtype = out.dtype if out is not None else (dtype if out_dtype is None else out_dtype)
+        # Unusual or invalid inputs get exactly the normal API diagnostics.
+        if (x.device != device or x.dtype != dtype or x.ndim != 1 or x.numel() != prepared.n_cols
+                or (out_dtype is not None and out_dtype != target_dtype)
+                or (target_dtype != dtype and not (dtype in half and target_dtype == torch.float32))
+                or (out is not None and (out.device != device or out.ndim != 1 or out.numel() != prepared.n_rows
+                    or (prepared.n_rows > 1 and out.stride(0) <= 0) or out.is_conj() or out.is_neg()))):
+            return generic(prepared, x, out=out, out_dtype=out_dtype)
+
+        # Original inputs may have been converted during prepare. Check both
+        # those views and the live kernel storage, including offset views.
+        if out is not None:
+            overlaps = torch._C._overlaps
+            if overlaps(out, x):
+                raise ValueError("out must not overlap original input storage")
+            for src in prepared.original_inputs:
+                if torch.is_tensor(src) and overlaps(out, src):
+                    raise ValueError("out must not overlap original input storage")
+            if prepared.n_rows:
+                address = out.untyped_storage().data_ptr()
+                for src in (data, prepared.kernel_indices, prepared.kernel_indptr, x):
+                    if src.numel() and address == src.untyped_storage().data_ptr():
+                        raise ValueError("out must not overlap input storage")
+        from . import _spmv_csr_kernels as kernels
+        launch = (kernels.run_alpha_spmv if prepared.alg == _csr_config.ALPHA_TLE_ALGORITHM
+                  else kernels.run_nonraw_spmv)
+        with _spmv_device_context(device):
+            if out is None and target_dtype != dtype:
+                out = torch.empty(prepared.n_rows, dtype=target_dtype, device=device)
+            return launch(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
+
+    return run
+
+
+if _is_rocm_runtime():
+    from ._hcu import is_hcu_runtime as _is_hcu_runtime
+    if _is_hcu_runtime():
+        flagsparse_spmv_csr_run = _bind_hcu_csr_run(flagsparse_spmv_csr_run)
+
+
 def flagsparse_spmv_csr(
     data=None,
     indices=None,

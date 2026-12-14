@@ -853,12 +853,19 @@ def _isolated_benchmark_worker(request, response):
                         result["vendor_library_identity_reason"] = f"expected one loaded sparse library; found {names}"
             except OSError as exc:
                 result["vendor_library_identity_reason"] = str(exc)
-        stage = "vendor_first_run"
-        plan.run()
-        torch.cuda.synchronize(device)
-        print("vendor timing", flush=True)
-        stage = "vendor_timing"
-        actual, elapsed = cuda_event_benchmark_filtered(plan.run, payload["warmup"], payload["iters"])
+        if payload.get("hcu_csr_event"):
+            # Same initial run, warmup, stream events, end synchronization
+            # and filtering as measure_route in the parent HCU CSR benchmark.
+            from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark
+            stage = "vendor_timing"
+            actual, elapsed = event_benchmark(plan.run, payload["warmup"], payload["iters"])
+        else:
+            stage = "vendor_first_run"
+            plan.run()
+            torch.cuda.synchronize(device)
+            print("vendor timing", flush=True)
+            stage = "vendor_timing"
+            actual, elapsed = cuda_event_benchmark_filtered(plan.run, payload["warmup"], payload["iters"])
         stage = "correctness"
         actual = actual.cpu()
         metrics = tensor_accuracy_metrics(actual, golden, payload["rtol"], payload["atol"])

@@ -3803,6 +3803,55 @@ _NONRAW_CSR_CASES = [
 ]
 
 
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", [*_NONRAW_CSR_CASES, "csr_owner_selective_tle_atomic"])
+@pytest.mark.parametrize("dtype,output_dtype", _PORTFOLIO_CSR_TYPES[:6])
+def test_spmv_csr_hcu_prepared_submission(alg, dtype, output_dtype, monkeypatch):
+    """Exercise the ordinary, no-metadata call on changing views of the same plan."""
+    if not spmv_mod._csr_config.is_hcu_caps(spmv_mod._spmv_backend_caps(accelerator_device())):
+        pytest.skip("HCU ordinary submission")
+    from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+
+    lengths = [0, 1, 64, 65, 127, 128, 257, 0]
+    a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32, torch.int32, n=len(lengths))
+    a.fill_(1 / 16)
+    x.fill_(1 / 8)
+    prepared = _new_prepared(a, col, ptr, shape, alg)
+    run = spmv_mod.flagsparse_spmv_csr_run
+    name = "run_alpha_spmv" if alg == "csr_owner_selective_tle_atomic" else "run_nonraw_spmv"
+    original = getattr(kernels, name)
+    submissions = []
+
+    def observe(*args, **kwargs):
+        submissions.append(kwargs.get("hcu_output_only", False))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(kernels, name, observe)
+    expected = (torch.tensor(lengths, device=x.device, dtype=torch.float64) / 128).to(output_dtype)
+    backing = torch.full((2 * len(lengths),), float("nan"), device=x.device, dtype=output_dtype)
+    out = backing[1::2]
+    assert run(prepared, x, out=out) is out
+    torch.testing.assert_close(out, expected)
+    assert torch.isnan(backing[::2]).all()
+    x.neg_()
+    torch.testing.assert_close(run(prepared, x, out_dtype=output_dtype), -expected)
+    assert submissions == [True, True]
+    with pytest.raises(ValueError, match="overlap"):
+        run(prepared, x, out=x)
+    with pytest.raises(ValueError, match="overlap"):
+        run(prepared, x, out=a[1:1 + len(lengths)])
+    with pytest.raises(ValueError, match="stride"):
+        run(prepared, x, out=out[:1].expand(len(lengths)))
+    with pytest.raises(ValueError, match="length"):
+        run(prepared, x[:-1], out=out)
+    with pytest.raises(ValueError, match="conflicts"):
+        run(prepared, x, out=out, out_dtype=torch.int32)
+    assert len(submissions) == 2
+    result, meta = run(prepared, x, out=out, return_meta=True)
+    torch.testing.assert_close(result, -expected)
+    assert not submissions[-1] and meta["alg_resolved"] == alg
+
+
 def _nonraw_csr_prepare(a, col, ptr, shape, alg, **kwargs):
     if spmv_mod._backend_name() not in spmv_mod.get_spmv_csr_algorithm_spec(alg)["backends"]:
         pytest.skip("native non-Raw CSR launch profile unavailable")

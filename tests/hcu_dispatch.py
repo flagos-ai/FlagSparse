@@ -29,7 +29,7 @@ def _sample(cuda, fn, repeats=15, batch=16):
         samples.append(dict(submit_us=(submitted - begin) / (1000 * batch),
                             event_us=start.elapsed_time(end) * 1000 / batch,
                             wall_us=(finished - begin) / (1000 * batch)))
-    return dict(batch=batch, samples=samples,
+    return dict(batch=batch, repeats=repeats, warmup=5, samples=samples,
                 **{key: median(s[key] for s in samples) for key in samples[0]})
 
 
@@ -49,12 +49,23 @@ def _host_profile(fn, count=40):
     return dict(calls=count, functions=sorted(records, key=lambda r: -r["self_us"]))
 
 
+def vendor_study(arrays, shape, op, rhs, out, save):
+    """Native hipSPARSE on an identical private snapshot, outside hipprof."""
+    from flagsparse.sparse_operations._spmv_csr_benchmark import golden_csr
+    from tests.cusparse_generic_baseline import prepare_spmv
+
+    reference = golden_csr(*arrays, rhs, shape, op).to(rhs.device)
+    plan = prepare_spmv("csr", arrays, shape, rhs, out, op, rhs.dtype, backend="rocm")
+    try:
+        _measure(plan.run, rhs, out, reference, save, {}, True, "hipsparse")
+    finally:
+        plan.close()
+
+
 def study(module, prepared, rhs, kwargs, expected_meta, save):
     import json
     import torch
-    from tests.pytest.accuracy_utils import close_tolerances
 
-    cuda = torch.cuda
     run = module.flagsparse_spmv_csr_run
     value, _, meta = run(prepared, rhs, **dict(kwargs, return_time=True, return_meta=True))
     for key, expected in expected_meta.items():
@@ -65,7 +76,6 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
     out = kwargs.get("out")
     if out is None:
         out = torch.empty_like(value)
-    rtol, atol = close_tolerances(out.dtype)
     fixed = dict(kwargs, out=out)
 
     def public():
@@ -76,6 +86,22 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
         # private worker only. This is not an alternative public entry point.
         return module._execute_spmv_route_with_fallback(prepared, rhs, out)[0]
 
+    controls = {"route": route}
+    if hasattr(run, "__wrapped__"):
+        controls["generic"] = lambda: run.__wrapped__(prepared, rhs, **fixed)
+    if "out" not in kwargs:
+        controls["public_allocating"] = lambda: run(prepared, rhs, **kwargs)
+    _measure(public, rhs, out, reference, save, controls, "out" in kwargs, "flagsparse")
+
+
+def _measure(public, rhs, out, reference, save, controls, reused, provider):
+    """Both providers use one stream, fixed output, the same samples and one op per graph."""
+    import torch
+    from tests.pytest.accuracy_utils import close_tolerances
+
+    cuda = torch.cuda
+    rtol, atol = close_tolerances(out.dtype)
+
     def check(fn, expected):
         out.fill_(float("nan"))
         actual = fn()
@@ -84,16 +110,21 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
         torch.testing.assert_close(out, expected, atol=atol, rtol=rtol, equal_nan=False)
 
     report = dict(status="PROFILE_ERROR", graph_status="not_started", units="us_per_call",
-                  reference="validated eager route", fixed_out=True, formal_out_reused="out" in kwargs)
+                  provider=provider, fixed_out=True, formal_out_reused=reused,
+                  reference="CPU golden" if provider == "hipsparse" else "validated eager route")
     with cuda.stream(cuda.Stream(device=rhs.device)):
         # The original stream populated the inputs and the reference.
         cuda.synchronize(rhs.device)
-        for name, fn in (("public", public), ("route", route)):
-            check(fn, reference)
-            report[name] = _sample(cuda, fn)
+        check(public, reference)
+        for name, batch in (("single", 1), ("public", 16)):
+            report[name] = _sample(cuda, public, batch=batch)
             torch.testing.assert_close(out, reference, atol=atol, rtol=rtol)
-        if "out" not in kwargs:
-            report["public_allocating"] = _sample(cuda, lambda: run(prepared, rhs, **kwargs))
+        for name, fn in controls.items():
+            if name != "public_allocating":
+                check(fn, reference)
+            else:
+                torch.testing.assert_close(fn(), reference, atol=atol, rtol=rtol)
+            report[name] = _sample(cuda, fn)
         report["host_profile"] = _host_profile(public)
         cuda.synchronize(rhs.device)
         report.update(status="PROFILE_OK", graph_status="capture_pending")
@@ -120,11 +151,12 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
             check(replay, -reference)
             rhs.neg_()
             check(replay, reference)
-            times = _sample(cuda, replay)
+            single = _sample(cuda, replay, batch=1)
+            times = _sample(cuda, replay, batch=16)
             torch.testing.assert_close(out, reference, atol=atol, rtol=rtol)
         except Exception as exc:
             report.update(status="PROFILE_ERROR", graph_status="replay_failed", reason=str(exc))
             save(report)
             raise
-        report.update(graph_status="verified", graph=times)
+        report.update(graph_status="verified", graph=times, graph_single=single)
         save(report)

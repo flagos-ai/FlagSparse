@@ -5,6 +5,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -19,7 +20,7 @@ ALGORITHMS = {
     "spmm": ("csr_shared_multipanel",),
 }
 CASES = {
-    "spmv": ("test_spmv_csr_nonraw_native_contract", "test_spmv_csr_alpha_csr_native",
+    "spmv": ("test_spmv_csr_hcu_prepared_submission", "test_spmv_csr_nonraw_native_contract", "test_spmv_csr_alpha_csr_native",
              "test_spmv_csr_alpha_hcu_wave64", "test_spmv_csr_alpha_csr_variants"),
     "spmm": ("test_spmm_csr_nonraw_multipanel",),
 }
@@ -97,7 +98,10 @@ def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False, disp
     trace = sum(r["tools"].get("hipprof_trace", {}).get("status") == "PROFILE_OK" for r in reports)
     counters = [v for r in reports for k, v in r["tools"].items() if k.startswith("hipprof_pmc")]
     pmc = sum(v["status"] == "PROFILE_OK" for v in counters)
-    pmc_label = {"off": "off", "full": f"{pmc}/{expected}", "probe": f"probe({pmc}/4)"}[pmc_mode]
+    pmc_label = {"off": "off", "full": f"{pmc}/{expected}", "probe": f"probe({pmc}/4)",
+                 "all": f"{pmc}/{3 * expected}"}[pmc_mode]
+    if counters:
+        write_pmc_csv(folder / (name + ".pmc.csv"), reports)
     vendor = "disabled" if group == "mixed" and skip_mixed_vendor else f"{vendor_passed}/{expected} errors={vendor_errors}"
     message = f"{name} benchmark={passed}/{expected} vendor={vendor} trace={trace}/{expected} PMC={pmc_label}"
     failed = vendor_errors or any(n != expected for n in (len(rows), passed, len(reports), trace))
@@ -107,22 +111,68 @@ def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False, disp
         graphs = sum(s.get("measurements", {}).get("graph_status") == "verified" for s in studies)
         message += f" dispatch={complete}/{expected} graph_verified={graphs}/{expected}"
         failed |= complete != expected
+        if group == "regular":
+            vendors = [r["tools"].get("hipsparse_dispatch", {}) for r in reports]
+            paired = sum(s.get("status") == "PROFILE_OK" for s in vendors)
+            replayed = sum(s.get("measurements", {}).get("graph_status") == "verified" for s in vendors)
+            message += f" hipSPARSE_dispatch={paired}/{expected} hipSPARSE_graph={replayed}/{expected}"
+            failed |= vendor_passed != expected or paired != expected
         write_dispatch_csv(folder / (name + ".dispatch.csv"), reports)
     if pmc_mode == "probe":
         failed |= len(counters) != 4 or any(v.get("exit_code") != 0 or not v.get("worker_diagnostics") for v in counters)
     elif pmc_mode == "full":
         failed |= pmc != expected
+    elif pmc_mode == "all":
+        required = {"hipprof_pmc": "L2CacheHit", "hipprof_pmc_read": "SizeOfL2Read",
+                    "hipprof_pmc_write": "SizeOfL2Write"}
+        failed |= pmc != 3 * expected or any(
+            not any(metric in row for row in report["tools"].get(tool, {}).get("target_counters", []))
+            for report in reports for tool, metric in required.items())
     if failed:
         raise RuntimeError(f"{message}, see {name}.log and {name}_profiles")
     return message
 
 
+def write_pmc_csv(path, reports):
+    rows = []
+    for report in reports:
+        for tool, info in report["tools"].items():
+            for record in info.get("target_counters", []):
+                case = report["identity"]["case"]
+                rows.append(dict(case_id=report["case_id"], alg=case["alg"], dtype=case["dtype"],
+                                 output_dtype=report["resolved_metadata"].get("output_dtype"),
+                                 pass_name=tool, **record))
+    if rows:
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            fields = list(dict.fromkeys(key for row in rows for key in row))
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def _paired_speedup(ours, vendor, mode):
+    if mode.startswith("graph") and any(s.get("graph_status") != "verified" for s in (ours, vendor)):
+        return None
+    a, b = ours.get(mode, {}), vendor.get(mode, {})
+    if any(a.get(k) is None or a[k] != b.get(k) for k in ("batch", "warmup", "repeats")):
+        return None
+    if not all(isinstance(t, (float, int)) and math.isfinite(t) and t > 0
+               for t in (a.get("event_us"), b.get("event_us"))):
+        return None
+    return b["event_us"] / a["event_us"]
+
+
 def write_dispatch_csv(path, reports):
     """Keep batch diagnostics separate from single-call benchmark and vendor timings."""
-    modes = ("public", "public_allocating", "route", "graph")
+    paired_modes = ("single", "public", "graph_single", "graph")
+    modes = (*paired_modes, "public_allocating", "generic", "route")
     metrics = ("submit_us", "event_us", "wall_us")
     fields = ["case_id", "dtype", "output_dtype", "graph_status", "graph_reason", "trace_kernel_us"]
     fields.extend(f"{mode}_{metric}" for mode in modes for metric in metrics)
+    fields += ["compute_dtype", "vendor_compute_dtype", "comparison_reason", "vendor_graph_status",
+               "vendor_graph_reason"]
+    fields.extend(f"vendor_{mode}_{metric}" for mode in paired_modes for metric in metrics)
+    fields.extend(f"{mode}_speedup" for mode in paired_modes)
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -139,6 +189,21 @@ def write_dispatch_csv(path, reports):
             for mode in modes:
                 for metric in metrics:
                     row[f"{mode}_{metric}"] = study.get(mode, {}).get(metric)
+            vendor = tools.get("hipsparse_dispatch", {}).get("measurements", {})
+            row.update(compute_dtype=report.get("resolved_metadata", {}).get("compute_dtype"),
+                       vendor_compute_dtype=row["dtype"] if vendor else None,
+                       vendor_graph_status=vendor.get("graph_status"),
+                       vendor_graph_reason=vendor.get("graph_reason") or vendor.get("reason"))
+            for mode in paired_modes:
+                for metric in metrics:
+                    row[f"vendor_{mode}_{metric}"] = vendor.get(mode, {}).get(metric)
+            if not all(tools.get(k, {}).get("status") == "PROFILE_OK" for k in ("hcu_dispatch", "hipsparse_dispatch")):
+                row["comparison_reason"] = "no validated pair"
+            elif not row["compute_dtype"] or row["compute_dtype"] != row["vendor_compute_dtype"]:
+                row["comparison_reason"] = "compute dtype mismatch"
+            else:
+                for mode in paired_modes:
+                    row[f"{mode}_speedup"] = _paired_speedup(study, vendor, mode)
             writer.writerow(row)
 
 
@@ -147,8 +212,8 @@ def main():
     parser.add_argument("--regular", type=int, default=0)
     parser.add_argument("--mixed", type=int, default=1)
     parser.add_argument("--hcu-dispatch", action="store_true", help="study SpMV host submission and graph replay")
-    parser.add_argument("--pmc-mode", choices=("full", "probe", "off"), default="full",
-                        help="probe tests four DTK modes on regular FP64 Rowboundary only; off retains all traces")
+    parser.add_argument("--pmc-mode", choices=("full", "all", "probe", "off"), default="full",
+                        help="all collects standard, read and write counters for each case. probe uses FP64 Rowboundary only")
     parser.add_argument("--benchmark-only", action="store_true",
                         help="skip quick/normal for previously validated kernels, keep per-matrix correctness checks")
     parser.add_argument("--skip-mixed-vendor", action="store_true",

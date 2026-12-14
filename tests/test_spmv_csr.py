@@ -201,7 +201,7 @@ def _hcu_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, ato
     from tests.cusparse_generic_baseline import benchmark_isolated
 
     logs = Path(args.csv_csr + ".vendor_logs") if args.csv_csr else Path("vendor_logs/spmv_csr")
-    payload = dict(fmt="csr", backend="rocm", matrix=False, shape=shape,
+    payload = dict(fmt="csr", backend="rocm", matrix=False, shape=shape, hcu_csr_event=True,
                    arrays=tuple(t.detach().cpu() for t in (data, indices, indptr)),
                    rhs=x.detach().cpu(), output_shape=tuple(reference.shape), output_stride=(1,),
                    output_dtype=data.dtype, compute_dtype=data.dtype, op_a=op, op_b="non",
@@ -355,9 +355,9 @@ def main(argv=None):
         fields += ["execution_kernel", "nnz_prepare_ms", "nnz_metadata_bytes"]
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
         hcu_c_api = (not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
-                     and not common._is_hipsparse_available())
+                     and (args.hcu_dispatch or not common._is_hipsparse_available()))
         if hcu_c_api:
-            fields += ["vendor_binding", "vendor_version", "vendor_compute_dtype", "vendor_status_code",
+            fields += ["vendor_binding", "vendor_version", "vendor_compute_dtype", "comparison_reason", "vendor_status_code",
                        "vendor_probe_stage", "vendor_exit_code", "vendor_error_stage", "vendor_stderr", "vendor_stdout"]
     from benchmark_utils import CSR_LOCALITY_FIELDS, CSR_EXPERIMENT_FIELDS
     fields += CSR_EXPERIMENT_FIELDS
@@ -616,6 +616,11 @@ def main(argv=None):
                                         and row["ms"] > 0
                                         else None
                                     )
+                                    if hcu_c_api and dtype in (torch.float32, torch.float64):
+                                        if row.get("vendor_status") != "PASS" or not ok:
+                                            row.update(speedup_vs_vendor=None, comparison_reason="missing validated pair")
+                                        elif row.get("vendor_compute_dtype") != row.get("compute_dtype"):
+                                            row.update(speedup_vs_vendor=None, comparison_reason="compute dtype mismatch")
                                     failures += not ok
                                 except NotImplementedError as exc:
                                     # New native routes use a precise capability error.

@@ -651,7 +651,7 @@ def rowboundary_stream_kernel(A, I, P, X, Y, COUNTERS, M, XS, YS,
         tl.store(COUNTERS + pid * 6 + slot, counts, slot < 6)
 
 
-def run_nonraw_spmv(prepared, x, out, timing, phase):
+def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
     """Independent native state/head kernels; diagnostics never allocate in normal runs."""
     alg, cfg = prepared.alg, prepared.config
     atomic = alg == "csr_owner_state_stream_atomic"
@@ -694,6 +694,9 @@ def run_nonraw_spmv(prepared, x, out, timing, phase):
         if target is not y:
             y.copy_(target)
 
+    if hcu_output_only:
+        compute()
+        return y
     _, compute_ms = phase(compute, timing)
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
         execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
@@ -3386,7 +3389,7 @@ def alpha_boundary_fixup(OWNER, PART, Y, M, SLOTS, YS,
         tl.store(Y + 2 * offset + 1, old_im + tl.sum(im, 0))
 
 
-def run_alpha_spmv(prepared, x, out, timing, phase):
+def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
     """AlphaSparse task families, invocation-local plans, unchanged Raw ABI."""
     from . import _spmv_csr_config as policy
     cfg, alg = prepared.config, prepared.alg
@@ -3549,6 +3552,9 @@ def run_alpha_spmv(prepared, x, out, timing, phase):
         if target is not y:
             y.copy_(target)
 
+    if hcu_output_only:
+        compute()
+        return y
     _, compute_ms = phase(compute, timing)
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=process_ms if timing else None,
         compute_ms=compute_ms, compute_dtype=str(compute_dtype).removeprefix("torch."),

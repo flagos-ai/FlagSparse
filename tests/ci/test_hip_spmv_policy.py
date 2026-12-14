@@ -22,6 +22,62 @@ def caps(width=64, arch="gfx90a"):
     return policy.BackendCaps("rocm", arch, "hip", width, 1024, True, True, True)
 
 
+def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch):
+    from contextlib import nullcontext
+    from tests.ci.test_hip_benchmark_metrics import load_functions
+
+    class Tensor:
+        device, ndim, dtype = "device", 1, "float32"
+
+        def __init__(self, address):
+            self.address = address
+
+        def numel(self):
+            return 8
+
+        def is_conj(self):
+            return False
+
+        is_neg = is_conj
+
+        def stride(self, dim):
+            return 1
+
+        def untyped_storage(self):
+            return SimpleNamespace(data_ptr=lambda: self.address)
+
+    def launch(p, x, out, timing, phase, *, hcu_output_only):
+        assert hcu_output_only and not timing
+        return out
+
+    kernels = SimpleNamespace(run_nonraw_spmv=launch, run_alpha_spmv=launch)
+    monkeypatch.setitem(sys.modules, "_hcu_test_route", SimpleNamespace(_spmv_csr_kernels=kernels))
+    torch = SimpleNamespace(Tensor=Tensor, float16="f16", bfloat16="bf16", float32="float32", int64="int64",
+                            is_tensor=lambda x: isinstance(x, Tensor),
+                            _C=SimpleNamespace(_overlaps=lambda a, b: a is b))
+    env = load_functions("src/flagsparse/sparse_operations/spmv_csr.py",
+                         ["_bind_hcu_csr_run", "_spmv_uses_int64_indices"],
+                         __package__="_hcu_test_route", _csr_config=policy, PreparedCsrSpmv=SimpleNamespace,
+                         torch=torch, _spmv_phase=None, _spmv_device_context=lambda dev: nullcontext())
+    run = env["_bind_hcu_csr_run"](lambda *args, **kwargs: "generic")
+    a, col, ptr, x, out, original = map(Tensor, range(6))
+    hcu = replace(caps(), compiler_backend="hcu")
+    p = SimpleNamespace(backend_caps=hcu, data=a, kernel_indices=col, kernel_indptr=ptr, n_rows=8, n_cols=8,
+                        non_gather_plan=None, original_inputs=(original, col, ptr), transpose=False)
+    for p.alg in (*policy.NONRAW_ALGORITHMS, policy.ALPHA_TLE_ALGORITHM):
+        assert run(p, x, out=out) is out
+        for invalid in (original, x, Tensor(a.address)):
+            with pytest.raises(ValueError, match="overlap"):
+                run(p, x, out=invalid)
+        for override in (dict(config={}), dict(op="trans"), dict(return_meta=True), dict(timing=True)):
+            assert run(p, x, out=out, **override) == "generic"
+    for p.backend_caps in (caps(), replace(hcu, backend="cuda", target="cuda"), replace(hcu, subgroup_width=32)):
+        assert run(p, x, out=out) == "generic"
+    p.backend_caps = hcu
+    col.dtype = "int64"
+    assert run(p, x, out=out) == "generic"
+
+
 def configure(target, *, mean=3, maximum=8, config=None, alg="auto", dtype="float64", transpose=False):
     """Execute the actual public prepare-route body with host-only inputs."""
     tree = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
