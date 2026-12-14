@@ -741,6 +741,26 @@ def _numpy_classified_kernel():
     return namespace["abc_merge_classified_kernel"], Language, Pointer
 
 
+def test_hcu_predictive_window_matches_exclusive_row_ends():
+    import numpy as np
+
+    tl, pointer = _numpy_kernel_language()
+    search = _merge_kernel_functions({"_alpha_owner_search"}, {"tl": tl})["_alpha_owner_search"]
+    rng = np.random.default_rng(716)
+    for m in (1, 7, 8, 9, 16, 65, 2049, 32768):
+        lengths = rng.integers(0, 5, size=m)
+        lengths[1:m // 2] = 0
+        lengths[-1] = 3
+        ptr = np.r_[0, lengths.cumsum()]
+        pos = tl.arange(0, int(ptr[-1]) + 5)
+        live = (pos < ptr[-1]) & (pos % 13 != 1)
+        owner = np.searchsorted(ptr[1:], pos, side="right")
+        for distance in (0, 7, 8, 9, m):
+            seed = tl.maximum(owner - distance, 0)
+            got = search(pointer(ptr), pos, live, seed, m, m.bit_length(), True, True)
+            np.testing.assert_array_equal(got, np.where(live, owner, 0))
+
+
 def test_hcu_selective_tle_owner_across_empty_rows():
     """Replay the gfx936 failure with production search, segmented scan and writes."""
     import numpy as np
@@ -753,7 +773,7 @@ def test_hcu_selective_tle_owner_across_empty_rows():
     cases = [[1, 5, 2, 0, 32, 0, 256, 33] + [0] * 35 + [4097, 1, 0]]
     # The next owner can be the very last row. Include jumps just beyond
     # powers of two, and a shorter jump where binary refinement is needed.
-    cases += [[1] + [0] * gap + [1, 1, 62] for gap in (3, 4, 32, 64, 128, 1024)]
+    cases += [[1] + [0] * gap + [1, 1, 62] for gap in (3, 4, 6, 7, 8, 32, 64, 128, 1024)]
     for lengths in cases:
         ptr = np.r_[0, np.cumsum(lengths)].astype(np.int64)
         m, z = len(lengths), int(ptr[-1])

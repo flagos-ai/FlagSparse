@@ -47,13 +47,79 @@ def test_hcu_spmv_native_vendor_preserves_precision_and_gates_timing(tmp_path, m
     assert result["vendor_ms"] == (1.5 if status == "PASS" else None)
 
 
+def test_hcu_csr_samples_use_public_call_and_check_its_output(monkeypatch):
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+
+    def submit(prepared, rhs, *, out, **kwargs):
+        if kwargs.get("return_meta"):
+            out[:] = ["generic"]
+            return out, {"process_cpu_ms": 0}
+        assert not kwargs
+        out[:] = ["public"]
+        return out
+
+    def events(fn, warmup, iters, *, samples_out):
+        assert (warmup, iters) == (2, 3)
+        samples_out.extend([1, 2, 3])
+        return fn(), 2
+
+    module = "flagsparse.sparse_operations._spmv_csr_benchmark"
+    monkeypatch.setitem(sys.modules, module, SimpleNamespace(event_benchmark=events))
+    mixed = load_functions("tests/benchmark_utils.py", ["_hcu_csr_public_samples"])["_hcu_csr_public_samples"]
+    out = []
+    value, meta, samples = mixed(submit, None, None, out, 2, 3)
+    assert value is out and value == ["public"] and meta["ms"] == 2 and samples == [1, 2, 3]
+    regular = load_functions("src/flagsparse/sparse_operations/_spmv_csr_benchmark.py", ["measure_route"],
+                             flagsparse_spmv_csr_run=submit, event_benchmark=events,
+                             _spmv_device_context=nullcontext, policy=SimpleNamespace(is_hcu_caps=lambda caps: True),
+                             torch=SimpleNamespace(empty=lambda *a, **kw: [], empty_like=lambda x: []))["measure_route"]
+    prepared = SimpleNamespace(data=SimpleNamespace(device=0, dtype="float64"), backend_caps="hcu",
+                               transpose=False, n_rows=1)
+    result, meta = regular(prepared, None, 2, 3, samples_out=[])
+    assert result == ["public"] and meta["ms"] == 2
+
+
+def test_hcu_profile_directory_isolates_results_and_runs_gates_once(tmp_path, monkeypatch):
+    import csv
+    from tools import run_hcu_profile_checks as runner
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/run_hip_tests.sbatch").touch()
+    for name, field in (("a", "real"), ("b", "complex"), ("c", "pattern")):
+        path = tmp_path / "data" / name / "same.mtx"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"%%MatrixMarket matrix coordinate {field} general\n")
+    monkeypatch.setattr(sys, "argv", ["runner", "--ops", "spmv", "--matrix", "data"])
+    gates = []
+
+    def bench(folder, gpu, group, op, alg, matrix, *args):
+        (folder / f"{group}_{alg}.csv").write_text(f"matrix,status\n{matrix},PASS\n")
+        if matrix.parent.name == "a" and group == "regular":
+            raise RuntimeError("profile failed")
+        return "ok"
+
+    monkeypatch.setattr(runner, "accuracy", lambda d, g, group, op, mode: gates.append((group, mode)))
+    monkeypatch.setattr(runner, "benchmark", bench)
+    assert runner.main() == 1
+    assert sorted(gates) == [(g, m) for g in ("mixed", "regular") for m in ("normal", "quick")]
+    root = next(tmp_path.glob("hcu_profile_*"))
+    with (root / "matrices.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["status"] for r in rows] == ["FAIL", "SKIP", "PASS"]
+    with (root / "performance.csv").open() as stream:
+        results = list(csv.DictReader(stream))
+    assert len(results) == 12 and {r["folder"] for r in results} == {"matrix_00001", "matrix_00003"}
+
+
 def test_hcu_profile_benchmark_only_keeps_nonraw_and_regular_vendor(tmp_path, monkeypatch):
     from tools import run_hcu_profile_checks as runner
 
     monkeypatch.chdir(tmp_path)
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools/run_hip_tests.sbatch").touch()
-    (tmp_path / "sample.mtx").touch()
+    (tmp_path / "sample.mtx").write_text("%%MatrixMarket matrix coordinate integer general\n")
     monkeypatch.setattr(sys, "argv", ["runner", "--ops", "spmv", "--benchmark-only", "--skip-mixed-vendor",
                                      "--matrix", "sample.mtx", "--regular", "2", "--mixed", "5"])
     calls = []
@@ -66,7 +132,8 @@ def test_hcu_profile_benchmark_only_keeps_nonraw_and_regular_vendor(tmp_path, mo
         count = 4 if gpu == 5 else 2
         vendor = "SKIP" if gpu == 5 else "PASS"
         options[options.index("--csv") + 1].write_text(
-            "status,gpu_logical_gbs,vendor_status\n" + f"PASS,10,{vendor}\n" * count)
+            "status,gpu_logical_gbs,vendor_status,event_time_boundary,output_reused\n"
+            + f"PASS,10,{vendor},outer_event_public_prepared_run,True\n" * count)
         for i in range(count):
             case = folder / (name + "_profiles") / str(i)
             case.mkdir(parents=True)

@@ -105,6 +105,11 @@ def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False, disp
     vendor = "disabled" if group == "mixed" and skip_mixed_vendor else f"{vendor_passed}/{expected} errors={vendor_errors}"
     message = f"{name} benchmark={passed}/{expected} vendor={vendor} trace={trace}/{expected} PMC={pmc_label}"
     failed = vendor_errors or any(n != expected for n in (len(rows), passed, len(reports), trace))
+    if op == "spmv":
+        public = sum(r.get("event_time_boundary") == "outer_event_public_prepared_run"
+                     and r.get("output_reused") == "True" for r in rows)
+        message += f" public={public}/{expected}"
+        failed |= public != expected or (group == "regular" and vendor_passed != expected)
     if dispatch:
         studies = [r["tools"].get("hcu_dispatch", {}) for r in reports]
         complete = sum(s.get("status") == "PROFILE_OK" for s in studies)
@@ -207,6 +212,33 @@ def write_dispatch_csv(path, reports):
             writer.writerow(row)
 
 
+def matrix_inputs(root):
+    """Keep real coordinate inputs only. The real loader drops imaginary parts."""
+    paths = (sorted(p for p in root.rglob("*") if p.suffix.lower() == ".mtx" and p.is_file())
+             if root.is_dir() else [root])
+    for path in paths:
+        try:
+            with path.open("rb") as stream:
+                header = stream.readline(1024).lower().split()
+            if (len(header) == 5 and header[:3] == [b"%%matrixmarket", b"matrix", b"coordinate"]
+                    and header[3] in (b"real", b"integer", b"pattern")):
+                yield path, ""
+            else:
+                yield path, "requires real, integer or pattern coordinate MatrixMarket data"
+        except OSError as exc:
+            yield path, str(exc)
+
+
+def collect_performance(folder, writer):
+    for group in ("regular", "mixed"):
+        for alg in ALGORITHMS["spmv"]:
+            path = folder / f"{group}_{alg}.csv"
+            if path.exists():
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    for row in csv.DictReader(stream):
+                        writer.writerow(dict(row, folder=folder.name, group=group))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--regular", type=int, default=0)
@@ -219,7 +251,7 @@ def main():
     parser.add_argument("--skip-mixed-vendor", action="store_true",
                         help="retain mixed correctness, timing and hipprof but disable low-precision vendor probes")
     parser.add_argument("--ops", nargs="+", choices=tuple(ALGORITHMS), default=list(ALGORITHMS))
-    parser.add_argument("--matrix", type=Path, help="one real-valued MatrixMarket file (default: generated calibration)")
+    parser.add_argument("--matrix", type=Path, help="one .mtx or a recursive SpMV matrix directory (default: calibration)")
     args = parser.parse_args()
     if args.hcu_dispatch and set(args.ops) != {"spmv"}:
         parser.error("--hcu-dispatch requires --ops spmv")
@@ -229,19 +261,28 @@ def main():
         parser.error("run from the FlagSparse repository root")
     if args.regular == args.mixed or min(args.regular, args.mixed) < 0:
         parser.error("choose two distinct nonnegative logical device IDs")
-    if args.matrix and (args.matrix.suffix.lower() != ".mtx" or not args.matrix.is_file()):
-        parser.error("--matrix requires one .mtx file")
+    dataset = args.matrix and args.matrix.is_dir()
+    if dataset and set(args.ops) != {"spmv"}:
+        parser.error("matrix directories require --ops spmv")
+    if args.matrix and not dataset and (args.matrix.suffix.lower() != ".mtx" or not args.matrix.is_file()):
+        parser.error("--matrix requires an existing .mtx file or directory")
+    inputs = list(matrix_inputs(args.matrix.resolve())) if args.matrix else []
+    if args.matrix and not inputs:
+        parser.error("no .mtx files found")
+    if not dataset and inputs and inputs[0][1]:
+        parser.error(inputs[0][1])
     folder = Path.cwd() / f"hcu_profile_{datetime.now():%Y%m%d_%H%M%S}_{os.getpid()}"
     folder.mkdir()
     print(f"Results: {folder}", flush=True)
-    matrix = args.matrix.resolve() if args.matrix else folder / "calibration.mtx"
     if not args.matrix:
+        matrix = folder / "calibration.mtx"
         make_input(matrix)
+        inputs = [(matrix, "")]
     failed = False
     lanes = {"regular": args.regular, "mixed": args.mixed}
     with ThreadPoolExecutor(max_workers=2) as pool, (folder / "summary.txt").open("w", encoding="utf-8") as summary:
-        def pair(task, op, argument, *extra):
-            jobs = {group: pool.submit(task, folder, gpu, group, op, argument, *extra)
+        def pair(task, op, argument, *extra, workdir=folder):
+            jobs = {group: pool.submit(task, workdir, gpu, group, op, argument, *extra)
                     for group, gpu in lanes.items()}
             ok = True
             for group, job in jobs.items():
@@ -262,10 +303,44 @@ def main():
                 if not pair(accuracy, op, mode):
                     failed = True
                     ops.remove(op)
-        for op in ops:
-            for alg in ALGORITHMS[op]:
-                if not pair(benchmark, op, alg, matrix, args.skip_mixed_vendor, args.hcu_dispatch, args.pmc_mode):
-                    failed = True
+        def measure(matrix, workdir):
+            ok = True
+            for op in ops:
+                for alg in ALGORITHMS[op]:
+                    if not pair(benchmark, op, alg, matrix, args.skip_mixed_vendor, args.hcu_dispatch,
+                                args.pmc_mode, workdir=workdir):
+                        ok = False
+            return ok
+
+        if not dataset:
+            failed |= not measure(inputs[0][0], folder)
+        elif ops:
+            fields = ("folder group matrix m n nnz alg dtype type_combo compute_dtype status reason "
+                      "event_time_boundary output_reused ms gpu_ms prepared_run_ms gpu_logical_gbs "
+                      "vendor_status vendor_compute_dtype vendor_ms speedup_vs_vendor comparison_reason").split()
+            with (folder / "matrices.csv").open("w", newline="", encoding="utf-8") as index, \
+                    (folder / "performance.csv").open("w", newline="", encoding="utf-8") as perf:
+                manifest = csv.writer(index)
+                manifest.writerow(["matrix", "folder", "status", "reason"])
+                writer = csv.DictWriter(perf, fieldnames=fields, extrasaction="ignore")
+                writer.writeheader()
+                tested = 0
+                for i, (matrix, reason) in enumerate(inputs, 1):
+                    if reason:
+                        manifest.writerow([matrix, "", "SKIP", reason])
+                    else:
+                        tested += 1
+                        workdir = folder / f"matrix_{i:05d}"
+                        workdir.mkdir()
+                        print(workdir.name, matrix, file=summary, flush=True)
+                        ok = measure(matrix, workdir)
+                        failed |= not ok
+                        collect_performance(workdir, writer)
+                        manifest.writerow([matrix, workdir.name, "PASS" if ok else "FAIL", "" if ok else "see summary.txt"])
+                        perf.flush()
+                    index.flush()
+                print(f"Tested {tested}/{len(inputs)} matrices; see matrices.csv", flush=True)
+                failed |= not tested
     print(f"Results: {folder}", flush=True)
     return int(failed)
 

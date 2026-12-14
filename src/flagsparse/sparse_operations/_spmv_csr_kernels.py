@@ -3233,16 +3233,26 @@ def portfolio_storage_layout_kernel(A, I, P, X, Y, M, XS, YS,
 
 @triton.jit
 def _alpha_owner_search(P, POS, LIVE, SEED, M, STEPS: tl.constexpr, PREDICT: tl.constexpr,
-                        FIRST_STEP: tl.constexpr = 1):
+                        HCU_WINDOW: tl.constexpr = False):
     lo = tl.where(LIVE, SEED, 0).to(tl.int64)
     hi = tl.zeros(POS.shape, tl.int64) + tl.cast(M, tl.int64) - 1
-    if PREDICT:
+    if PREDICT and HCU_WINDOW:
+        # The worker's first owner or the preceding wave's last owner is
+        # a lower bound. Split once at eight rows, then refine exactly.
+        # A miss retains the entire suffix, including arbitrarily many
+        # empty rows. Equality at an exclusive row end belongs on the right.
+        probe = lo + tl.minimum(hi - lo, 7)
+        end = tl.load(P + probe + 1, LIVE, 0).to(tl.int64)
+        beyond = LIVE & (end <= POS)
+        lo = tl.where(beyond, probe + 1, lo)
+        hi = tl.where(LIVE & ~beyond, probe, hi)
+    elif PREDICT:
         for _ in tl.static_range(3):
             end = tl.load(P + lo + 1, LIVE & (lo < M), 0).to(tl.int64)
             lo = tl.where(LIVE & (end <= POS) & (lo + 1 < M), lo + 1, lo)
         origin = lo
         reach = lo
-        step = tl.full(POS.shape, FIRST_STEP, tl.int64)
+        step = tl.full(POS.shape, 1, tl.int64)
         for _ in range(STEPS):
             end = tl.load(P + reach + 1, LIVE & (reach < M), 0).to(tl.int64)
             advance = LIVE & (end <= POS) & (reach + 1 < M)
@@ -3307,14 +3317,13 @@ def alpha_selective_tle_kernel(A, I, P, X, Y, M, Z, XS, YS,
         live = pos < Z
         miss = live & (~valid | (pos >= stop))
         search_seed = predict if PREDICT else tl.zeros((W, V), tl.int64)
-        # Only the HCU route uses V=64. The first probe checks origin,
-        # so STEPS probes with step=1 reach only origin + 2**(STEPS-1).
-        # Start at 2 to span M rows. lo=reach+1 keeps the intervening
-        # row in the binary search even when that first jump overshoots.
-        located = _alpha_owner_search(P, pos, miss, search_seed, M, STEPS, PREDICT,
-                                      2 if V == 64 else 1)
+        # Only the HCU route uses V=64.
+        located = _alpha_owner_search(P, pos, miss, search_seed, M, STEPS, PREDICT, V == 64)
         next_owner = tl.where(miss, located, owner)
-        next_stop = tl.load(P + next_owner + 1, live, 0).to(tl.int64)
+        if V == 64:
+            next_stop = tl.where(miss, tl.load(P + next_owner + 1, miss, 0).to(tl.int64), stop)
+        else:
+            next_stop = tl.load(P + next_owner + 1, live, 0).to(tl.int64)
         changed = valid & (~live | (next_owner != owner))
         flush = tl.sum(changed.to(tl.int32), 1)[:, None] > 0
         ro = tl.gather(owner, reverse, 1)

@@ -1047,6 +1047,21 @@ def parse_vendor_options(operator, args):
     return algorithms, preprocessing, cases, lengths
 
 
+def _hcu_csr_public_samples(run, prepared, rhs, out, warmup, iters):
+    """Measure the same plan-free public call as regular HCU CSR and hipSPARSE."""
+    from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark
+
+    # Collect diagnostics before sampling so they cannot overwrite the checked result.
+    _, meta = run(prepared, rhs, out=out, return_meta=True)
+    if meta["process_cpu_ms"] != 0:
+        raise RuntimeError("HCU public CSR timing requires a plan-free route")
+    samples = []
+    value, ms = event_benchmark(lambda: run(prepared, rhs, out=out), warmup, iters,
+                                samples_out=samples)
+    meta.update(gpu_ms=ms, op_gpu_ms=ms, ms=ms, op_total_ms=ms)
+    return value, meta, samples
+
+
 def run_type_combo_benchmark(operator, args, parser, argv=None):
     """Explicit combinations in the original six CLIs, using registered runs.
 
@@ -1418,16 +1433,31 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                     kwargs["dense_layout"] = layout
                             # Compile and validate once even when --warmup=0.
                             progress("first_run_compile_and_execute", row)
-                            run(prepared, rhs, **kwargs)
-                            progress("warmup", row)
-                            for _ in range(args.warmup):
+                            public_out = None
+                            if (operator == "spmv_csr" and backend == "rocm"
+                                    and prepared.backend_caps is not None
+                                    and module._csr_config.is_hcu_caps(prepared.backend_caps)
+                                    and prepared.alg in (*module._csr_config.NONRAW_ALGORITHMS,
+                                                         module._csr_config.ALPHA_TLE_ALGORITHM)
+                                    and not prepared.transpose and prepared.non_gather_plan is None
+                                    and not module._spmv_uses_int64_indices(prepared)):
+                                public_out = torch.empty(prepared.n_rows, dtype=output_dtype, device=rhs.device)
+                                kwargs["out"] = public_out
+                                progress("public_warmup_and_event_samples", row)
+                                result, meta, gpu = _hcu_csr_public_samples(
+                                    run, prepared, rhs, public_out, args.warmup, args.iters)
+                                cpu = [0.0] * len(gpu)
+                            else:
                                 run(prepared, rhs, **kwargs)
-                            progress("event_samples", row)
-                            gpu, cpu = [], []
-                            for _ in range(args.iters):
-                                result, elapsed, meta = run(prepared, rhs, **kwargs)
-                                gpu.append(float(meta.get("gpu_ms", elapsed)))
-                                cpu.append(float(meta.get("process_cpu_ms", 0.0)))
+                                progress("warmup", row)
+                                for _ in range(args.warmup):
+                                    run(prepared, rhs, **kwargs)
+                                progress("event_samples", row)
+                                gpu, cpu = [], []
+                                for _ in range(args.iters):
+                                    result, elapsed, meta = run(prepared, rhs, **kwargs)
+                                    gpu.append(float(meta.get("gpu_ms", elapsed)))
+                                    cpu.append(float(meta.get("process_cpu_ms", 0.0)))
                             row.update(paired_timing_summary(cpu, gpu))
                             if getattr(args, "task_diagnostics", False):
                                 row["timing_samples"] = dict(cpu_ms=cpu, gpu_ms=gpu)
@@ -1446,7 +1476,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 import time
                                 progress("wall_samples", row)
                                 wall_samples = []
-                                wall_kwargs = dict(out_dtype=output_dtype)
+                                if public_out is not None:
+                                    wall_kwargs = dict(out=torch.empty_like(public_out))
+                                else:
+                                    wall_kwargs = dict(out_dtype=output_dtype)
                                 if matrix:
                                     wall_kwargs["op_b"] = op_b
                                     if fmt in ("csr", "coo"):
@@ -1488,8 +1521,12 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             row["metadata"] = meta
                             if operator == "spmv_csr":
                                 row["consumer_timing_scope"] = meta.get("consumer_timing_scope")
-                                row.update(output_reused=False, event_time_boundary="internal_event_after_public_validation",
-                                           output_allocation_policy="allocated_inside_each_run")
+                                if public_out is not None:
+                                    row.update(output_reused=True, event_time_boundary="outer_event_public_prepared_run",
+                                               output_allocation_policy="out_allocated_before_sampling")
+                                else:
+                                    row.update(output_reused=False, event_time_boundary="internal_event_after_public_validation",
+                                               output_allocation_policy="allocated_inside_each_run")
                                 if getattr(args, "task_diagnostics", False):
                                     progress("task_diagnostics_outside_sampling", row)
                                     row.update(write_csr_task_diagnostics(csv_path, row, prepared, rhs, result, args.task_diagnostic_repeats))
@@ -1523,7 +1560,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                         vendor_status="PENDING", vendor_reason="baseline resolution not completed"))
                                     # Cache only results for this exact input condition, never device plans.
                                     vendor_key = (source_name, combo, tuple(shape), op, op_b, tuple(rhs.stride()),
-                                                  output_stride, index, ptr, backend, vendor_alg, preprocess)
+                                                  output_stride, index, ptr, backend, vendor_alg, preprocess,
+                                                  public_out is not None)
                                     vendor_result = vendor_results.get(vendor_key)
                                     if vendor_result is None:
                                         row.update(vendor_status="PENDING", vendor_reason="baseline resolution not completed")
@@ -1538,6 +1576,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                                        device_index=rhs.device.index or 0, vendor_alg=vendor_alg,
                                                        vendor_preprocess=preprocess, diagnostic=bool(diagnostic),
                                                        narrow_tolerances=close_tolerances(dtype))
+                                        if public_out is not None:
+                                            payload["hcu_csr_event"] = True
                                         progress("vendor_worker", row)
                                         vendor_result = vendor.benchmark_isolated(
                                             payload, log_prefix=vendor_log_dir / f"case_{vendor_case:06d}_variant_{len(vendor_results)}",
@@ -1566,13 +1606,13 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             emit(row)
                         if getattr(args, "profile", None) and row["status"] in ("PASS", "FAIL") and row.get("ms", 0) > 0:
                             progress("profiler_outside_sampling", row)
-                            profile_kwargs = dict(out_dtype=output_dtype)
+                            profile_kwargs = {} if public_out is not None else dict(out_dtype=output_dtype)
                             if matrix:
                                 profile_kwargs["op_b"] = op_b
                                 if fmt in ("csr", "coo"):
                                     profile_kwargs["dense_layout"] = layout
                             profile_benchmark_case(operator, args, row, arrays, rhs, shape,
-                                                   config, run_kwargs=profile_kwargs)
+                                                   config, run_kwargs=profile_kwargs, out=public_out)
                             progress("profile_completed", row)
         progress("benchmark_completed", {})
     finally:

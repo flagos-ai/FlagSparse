@@ -178,9 +178,13 @@ def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out
         value, gpu_ms = event_benchmark(
             timed_op, warmup, iters, samples_out=samples_out
         )
-        # A separate invocation collects metadata and optional phase events.
+        # HCU diagnostics use the generic path. Don't let that path overwrite
+        # the public fast-path result before the caller checks correctness.
+        diagnostics_out = out
+        if prepared.backend_caps is not None and policy.is_hcu_caps(prepared.backend_caps):
+            diagnostics_out = torch.empty_like(out)
         _, meta = flagsparse_spmv_csr_run(
-            prepared, x, out=out, return_meta=True, timing=timing
+            prepared, x, out=diagnostics_out, return_meta=True, timing=timing
         )
         meta.update(gpu_ms=gpu_ms, op_gpu_ms=gpu_ms)
         meta["ms"] = meta["process_cpu_ms"] + gpu_ms
