@@ -64,7 +64,7 @@ def accuracy(folder, gpu, group, op, mode):
     return f"{name} passed={len(cases)}"
 
 
-def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False):
+def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False, dispatch=False, pmc_mode="full"):
     name = f"{group}_{alg}"
     output = folder / (name + ".csv")
     options = ["--op", "non", "--dense-cols", "64"] if op == "spmm" else ["--ops", "non"]
@@ -75,6 +75,11 @@ def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False):
                     "bfloat16:bfloat16:bfloat16,bfloat16:bfloat16:float32"]
         if skip_mixed_vendor:
             options.append("--no-vendor")
+    if dispatch:
+        options.append("--hcu-dispatch")
+    if pmc_mode == "probe" and (group != "regular" or alg != "csr_rowboundary_stream_reduce"):
+        pmc_mode = "off"
+    options += ["--hipprof-pmc", pmc_mode]
     invoke(folder, gpu, name, f"tests/test_{op}_csr.py", [
         matrix, "--alg", alg, "--exclude-raw", "--index-dtype", "int32", *options,
         "--perf-metrics", "--warmup", "10", "--iters", "50", "--csv", output,
@@ -89,19 +94,61 @@ def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False):
                         (op == "spmm" and group == "regular" and r.get("cusparse_ms") not in (None, "", "N/A"))
                         for r in rows)
     reports = [json.loads(p.read_text(encoding="utf-8")) for p in folder.glob(name + "_profiles/*/summary.json")]
-    trace, pmc = (sum(r["tools"].get(tool, {}).get("status") == "PROFILE_OK" for r in reports)
-                  for tool in ("hipprof_trace", "hipprof_pmc"))
+    trace = sum(r["tools"].get("hipprof_trace", {}).get("status") == "PROFILE_OK" for r in reports)
+    counters = [v for r in reports for k, v in r["tools"].items() if k.startswith("hipprof_pmc")]
+    pmc = sum(v["status"] == "PROFILE_OK" for v in counters)
+    pmc_label = {"off": "off", "full": f"{pmc}/{expected}", "probe": f"probe({pmc}/4)"}[pmc_mode]
     vendor = "disabled" if group == "mixed" and skip_mixed_vendor else f"{vendor_passed}/{expected} errors={vendor_errors}"
-    message = f"{name} benchmark={passed}/{expected} vendor={vendor} trace={trace}/{expected} PMC={pmc}/{expected}"
-    if vendor_errors or any(n != expected for n in (len(rows), passed, len(reports), trace, pmc)):
+    message = f"{name} benchmark={passed}/{expected} vendor={vendor} trace={trace}/{expected} PMC={pmc_label}"
+    failed = vendor_errors or any(n != expected for n in (len(rows), passed, len(reports), trace))
+    if dispatch:
+        studies = [r["tools"].get("hcu_dispatch", {}) for r in reports]
+        complete = sum(s.get("status") == "PROFILE_OK" for s in studies)
+        graphs = sum(s.get("measurements", {}).get("graph_status") == "verified" for s in studies)
+        message += f" dispatch={complete}/{expected} graph_verified={graphs}/{expected}"
+        failed |= complete != expected
+        write_dispatch_csv(folder / (name + ".dispatch.csv"), reports)
+    if pmc_mode == "probe":
+        failed |= len(counters) != 4 or any(v.get("exit_code") != 0 or not v.get("worker_diagnostics") for v in counters)
+    elif pmc_mode == "full":
+        failed |= pmc != expected
+    if failed:
         raise RuntimeError(f"{message}, see {name}.log and {name}_profiles")
     return message
+
+
+def write_dispatch_csv(path, reports):
+    """Keep batch diagnostics separate from single-call benchmark and vendor timings."""
+    modes = ("public", "public_allocating", "route", "graph")
+    metrics = ("submit_us", "event_us", "wall_us")
+    fields = ["case_id", "dtype", "output_dtype", "graph_status", "graph_reason", "trace_kernel_us"]
+    fields.extend(f"{mode}_{metric}" for mode in modes for metric in metrics)
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for report in sorted(reports, key=lambda r: r["case_id"]):
+            tools = report["tools"]
+            study = tools.get("hcu_dispatch", {}).get("measurements", {})
+            row = dict(case_id=report["case_id"], dtype=report["identity"]["case"]["dtype"],
+                       output_dtype=report.get("resolved_metadata", {}).get("output_dtype"),
+                       graph_status=study.get("graph_status", "missing"),
+                       graph_reason=study.get("graph_reason") or study.get("reason"))
+            record = tools.get("hipprof_trace", {}).get("first_target_record", {})
+            if isinstance(record, dict) and record.get("calls") and record.get("total_duration_ns"):
+                row["trace_kernel_us"] = record["total_duration_ns"] / (1000 * record["calls"])
+            for mode in modes:
+                for metric in metrics:
+                    row[f"{mode}_{metric}"] = study.get(mode, {}).get(metric)
+            writer.writerow(row)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--regular", type=int, default=0)
     parser.add_argument("--mixed", type=int, default=1)
+    parser.add_argument("--hcu-dispatch", action="store_true", help="study SpMV host submission and graph replay")
+    parser.add_argument("--pmc-mode", choices=("full", "probe", "off"), default="full",
+                        help="probe tests four DTK modes on regular FP64 Rowboundary only; off retains all traces")
     parser.add_argument("--benchmark-only", action="store_true",
                         help="skip quick/normal for previously validated kernels, keep per-matrix correctness checks")
     parser.add_argument("--skip-mixed-vendor", action="store_true",
@@ -109,6 +156,10 @@ def main():
     parser.add_argument("--ops", nargs="+", choices=tuple(ALGORITHMS), default=list(ALGORITHMS))
     parser.add_argument("--matrix", type=Path, help="one real-valued MatrixMarket file (default: generated calibration)")
     args = parser.parse_args()
+    if args.hcu_dispatch and set(args.ops) != {"spmv"}:
+        parser.error("--hcu-dispatch requires --ops spmv")
+    if args.pmc_mode == "probe" and "spmv" not in args.ops:
+        parser.error("--pmc-mode probe requires spmv")
     if not Path("tools/run_hip_tests.sbatch").is_file():
         parser.error("run from the FlagSparse repository root")
     if args.regular == args.mixed or min(args.regular, args.mixed) < 0:
@@ -148,7 +199,7 @@ def main():
                     ops.remove(op)
         for op in ops:
             for alg in ALGORITHMS[op]:
-                if not pair(benchmark, op, alg, matrix, args.skip_mixed_vendor):
+                if not pair(benchmark, op, alg, matrix, args.skip_mixed_vendor, args.hcu_dispatch, args.pmc_mode):
                     failed = True
     print(f"Results: {folder}", flush=True)
     return int(failed)

@@ -123,6 +123,11 @@ def test_hipprof_requires_completed_replay_and_matching_target_metrics(tmp_path)
     kernel_csv.unlink()
     trace.write_text(json.dumps([dict(name="alpha_selective_tle_kernel", ph="X", dur=3)]))
     assert status("trace") == "PROFILE_OK"
+    trace.write_text(json.dumps({"traceEvents": [
+        dict(name="alpha_selective_tle_kernel", ph="X", dur="3", args=dict(BeginNs="10000", EndNs="13280")),
+        dict(name="alpha_selective_tle_kernel", ph="X", dur="4", args=dict(BeginNs="15000", EndNs="19120"))]}))
+    record = inspect_capture("hipprof_trace", folder, worker, 0, False)["first_target_record"]
+    assert record["calls"] == 2 and record["total_duration_ns"] == 7400
     for contents in ("Kernel,SQ_WAVES\n", "Kernel,SQ_WAVES\nother,1\n",
                      "Kernel,Duration\nalpha_selective_tle_kernel,12\n",
                      "Kernel,SQ_WAVES\nalpha_selective_tle_kernel,nan\n"):
@@ -141,12 +146,19 @@ def test_hipprof_missing_vendor_baseline_still_replays_and_preserves_formal_row(
     monkeypatch.setattr(hipprof_utils, "find_hipprof", lambda: "hipprof")
     monkeypatch.setitem(sys.modules, "flagsparse.sparse_operations._hcu", SimpleNamespace(is_hcu_runtime=lambda: True))
     saved = {}
-    def replay(command, log, timeout):
-        target = Path(command[command.index("-d") + 1])
+    def replay(command, log, timeout, *, cwd=None):
+        if saved["dispatch"]:
+            assert command[1:4] == ["-m", "tests.benchmark_utils", "--_profile-worker"]
+            Path(saved["diagnostics_path"]).write_text(json.dumps(dict(
+                status="PROFILE_OK", graph_status="capture_failed", graph_reason="not supported",
+                public={"submit_us": 23}, host_profile={"functions": []})))
+            return 0, False
+        target = Path(command[command.index("-d") + 1]) if "-d" in command else cwd
+        assert cwd == (None if "--hip-trace" in command else target)
         Path(saved["diagnostics_path"]).write_text(json.dumps(dict(kernel_names=["shared_multipanel_kernel"])))
         if "--hip-trace" in command:
             (target / "result.json").write_text(json.dumps([dict(name="shared_multipanel_kernel", ph="X", dur=2)]))
-        else:
+        elif "--pmc-read" not in command:
             (target / "result.csv").write_text("Kernel,SQ_WAVES\nshared_multipanel_kernel,128\n")
         return 0, False
     scope = load_functions("tests/benchmark_utils.py", [
@@ -165,6 +177,105 @@ def test_hipprof_missing_vendor_baseline_still_replays_and_preserves_formal_row(
     assert set(result["tools"]) == {"hipprof_trace", "hipprof_pmc"}
     assert saved["hipprof"] and saved["alg"] == row["alg"]
     assert result["formal_result"]["vendor_ms"] is None
+
+    from tools.run_hcu_profile_checks import write_dispatch_csv
+    args.hcu_dispatch, args.hipprof_pmc = True, "probe"
+    row.update(alg="csr_rowboundary_stream_reduce", dtype="float64", output_dtype="float64")
+    result = scope["profile_benchmark_case"]("spmv_csr", args, row, (1, 2, 3), rhs, (4, 8), {})
+    tools = result["tools"]
+    assert len(tools) == 6 and tools["hipprof_trace"]["status"] == "PROFILE_OK"
+    assert tools["hipprof_pmc_read"]["status"] == "PROFILE_ERROR"
+    assert "no nonempty files" in tools["hipprof_pmc_read"]["reason"]
+    assert "-d" not in tools["hipprof_pmc_default"]["command"]
+    assert "--pmc-write" in tools["hipprof_pmc_write"]["command"]
+    assert tools["hcu_dispatch"]["status"] == "PROFILE_OK"
+    assert "host_profile" not in tools["hcu_dispatch"]["measurements"]
+    output = tmp_path / "dispatch.csv"
+    write_dispatch_csv(output, [result])
+    import csv
+    with output.open() as stream:
+        entry = next(csv.DictReader(stream))
+    assert entry["public_submit_us"] == "23"
+    assert entry["trace_kernel_us"] == "2.0"
+    assert entry["graph_status"] == "capture_failed" and entry["graph_submit_us"] == ""
+    row.update(dtype="float32")
+    result = scope["profile_benchmark_case"]("spmv_csr", args, row, (1, 2, 3), rhs, (4, 8), {})
+    assert set(result["tools"]) == {"hipprof_trace", "hcu_dispatch"}
+
+
+@pytest.mark.parametrize("graph_mode", ["valid", "unavailable", "stale"])
+def test_dispatch_worker_never_substitutes_eager_for_graph(graph_mode, monkeypatch):
+    import copy
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from tests import hcu_dispatch
+
+    class Tensor:
+        device, dtype = 0, "float32"
+
+        def __init__(self, value):
+            self.value = value
+
+        def detach(self):
+            return self
+
+        def clone(self):
+            return Tensor(self.value)
+
+        def data_ptr(self):
+            return id(self)
+
+        def fill_(self, value):
+            self.value = value
+
+        def neg_(self):
+            self.value *= -1
+
+        def __neg__(self):
+            return Tensor(-self.value)
+
+    def assert_close(actual, reference, **kwargs):
+        assert actual.value == reference.value
+
+    x, out = Tensor(7), Tensor(0)
+
+    def public(prepared, rhs, *, out, return_meta=False, **kwargs):
+        out.fill_(2 * rhs.value)
+        return (out, 0, {"alg_resolved": "rowboundary"}) if return_meta else out
+
+    def graph():
+        if graph_mode == "unavailable":
+            raise RuntimeError("capture unavailable")
+        return SimpleNamespace(replay=lambda: out.fill_(14 if graph_mode == "stale" else 2 * x.value))
+
+    cuda = SimpleNamespace(Stream=lambda device: 1, stream=lambda stream: nullcontext(), synchronize=lambda d: None,
+                           CUDAGraph=graph, current_stream=lambda: 1, graph=lambda g, stream: nullcontext())
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, testing=SimpleNamespace(assert_close=assert_close)))
+    monkeypatch.setitem(sys.modules, "tests.pytest.accuracy_utils", SimpleNamespace(close_tolerances=lambda d: (0, 0)))
+    module = SimpleNamespace(flagsparse_spmv_csr_run=public,
+                             _execute_spmv_route_with_fallback=lambda p, rhs, y: (public(p, rhs, out=y),))
+    monkeypatch.setattr(hcu_dispatch, "_sample", lambda cuda, fn: dict(event_us=fn().value))
+    reports = []
+    with pytest.raises(AssertionError) if graph_mode == "stale" else nullcontext():
+        hcu_dispatch.study(module, None, x, {"out": out}, {"alg_resolved": "rowboundary"},
+                           lambda state: reports.append(copy.deepcopy(state)))
+    result = reports[-1]
+    assert result["public"] == result["route"] and result["host_profile"]["functions"]
+    assert result["graph_status"] == {"valid": "verified", "unavailable": "capture_failed",
+                                      "stale": "replay_failed"}[graph_mode]
+    assert ("graph" in result) == (graph_mode == "valid")
+    assert (result["status"] == "PROFILE_ERROR") == (graph_mode == "stale")
+
+
+def test_dispatch_sample_reports_separate_per_call_intervals(monkeypatch):
+    from types import SimpleNamespace
+    from tests import hcu_dispatch
+
+    ticks = iter([0, 4000, 10000, 15000, 23000, 29000])
+    monkeypatch.setattr(hcu_dispatch, "perf_counter_ns", lambda: next(ticks))
+    event = SimpleNamespace(record=lambda: None, synchronize=lambda: None, elapsed_time=lambda end: 0.006)
+    result = hcu_dispatch._sample(SimpleNamespace(Event=lambda **kw: event), lambda: None, repeats=2, batch=2)
+    assert [result[k] for k in ("submit_us", "event_us", "wall_us")] == [3, 3, 6]
 
 
 @pytest.mark.parametrize("storage", ["float16", "bfloat16"])

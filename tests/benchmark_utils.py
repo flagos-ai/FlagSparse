@@ -1586,6 +1586,10 @@ def add_profiler_arguments(parser):
     parser.add_argument("--profile", choices=("nsys", "ncu", "both", "hipprof"), default=None,
                         help="hipprof runs separate HCU trace and PMC replays after formal sampling")
     parser.add_argument("--profile-iters", type=int, default=3)
+    parser.add_argument("--hcu-dispatch", action="store_true",
+                        help="separate HCU SpMV dispatch and graph study after formal timing")
+    parser.add_argument("--hipprof-pmc", choices=("full", "probe", "off"), default="full",
+                        help="probe checks DTK export modes on FP64 only, off retains the trace")
     parser.add_argument("--profile-sync", choices=("batched", "per_run"), default="batched",
                         help="independent capture only: synchronize after the batch or after every run")
     parser.add_argument("--profile-artifacts", action="store_true",
@@ -1601,6 +1605,10 @@ def _profile_csv_path(args, operator):
 def validate_profiler_arguments(operator, args, parser):
     import math
 
+    if getattr(args, "hcu_dispatch", False) and (operator != "spmv_csr" or args.profile != "hipprof"):
+        parser.error("--hcu-dispatch requires SpMV CSR and --profile hipprof")
+    if getattr(args, "hipprof_pmc", "full") != "full" and args.profile != "hipprof":
+        parser.error("--hipprof-pmc requires --profile hipprof")
     if not getattr(args, "profile", None):
         return
     if args.profile == "hipprof" and operator not in ("spmv_csr", "spmm_csr"):
@@ -1625,14 +1633,22 @@ def validate_profiler_arguments(operator, args, parser):
 
 
 def _profiler_command(tool, executable, payload_path, output_prefix, sections=()):
-    if tool in ("hipprof_trace", "hipprof_pmc"):
+    if tool.startswith("hipprof_"):
         # DTK 25.04 joins the application argv and runs it through /bin/sh.
         # Keep Python source out of the command line. _profile_process
         # already supplies the project and interpreter paths in PYTHONPATH.
         import shlex
         worker = [shlex.quote(sys.executable), "-m", "tests.benchmark_utils",
                   "--_profile-worker", shlex.quote(str(payload_path))]
-        options = ["--hip-trace", "--output-type", "0"] if tool == "hipprof_trace" else ["--pmc", "--pmc-type", "3"]
+        options = {
+            "hipprof_trace": ["--hip-trace", "--output-type", "0"],
+            "hipprof_pmc": ["--pmc", "--pmc-type", "3"],
+            "hipprof_pmc_default": ["--pmc"],
+            "hipprof_pmc_read": ["--pmc-read", "--pmc-type", "3"],
+            "hipprof_pmc_write": ["--pmc-write", "--pmc-type", "3"],
+        }[tool]
+        if tool == "hipprof_pmc_default":
+            return [str(executable), *options, *worker]
         return [str(executable), *options, "-d", str(output_prefix),
                 "-o", str(output_prefix / "result.csv"), *worker]
     bootstrap, _ = _profile_python_launch_state()
@@ -1727,7 +1743,7 @@ def _profile_python_launch_state():
     return bootstrap, environment
 
 
-def _profile_process(command, log_path, timeout):
+def _profile_process(command, log_path, timeout, *, cwd=None):
     """Own one process group and propagate cancellation; never kill by process name."""
     import os
     import signal
@@ -1736,7 +1752,7 @@ def _profile_process(command, log_path, timeout):
 
     _, environment = _profile_python_launch_state()
     with Path(log_path).open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(command, cwd=_PROJECT_ROOT, stdout=log, stderr=subprocess.STDOUT,
+        process = subprocess.Popen(command, cwd=cwd or _PROJECT_ROOT, stdout=log, stderr=subprocess.STDOUT,
                                    start_new_session=os.name == "posix", env=environment)
         handlers = {}
 
@@ -1904,7 +1920,15 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
             requested = ("nsys", "ncu") if args.profile == "both" else (args.profile,)
             if hipprof:
                 executable = find_hipprof()
-                executables = dict(hipprof_trace=executable, hipprof_pmc=executable)
+                executables = dict(hipprof_trace=executable)
+                pmc = getattr(args, "hipprof_pmc", "full")
+                if pmc == "full":
+                    executables["hipprof_pmc"] = executable
+                elif pmc == "probe" and row.get("dtype") == "float64":
+                    for suffix in ("", "_default", "_read", "_write"):
+                        executables["hipprof_pmc" + suffix] = executable
+                if getattr(args, "hcu_dispatch", False):
+                    executables["hcu_dispatch"] = sys.executable
             else:
                 executables = {tool: shutil.which(tool) for tool in requested}
             if not any(executables.values()):
@@ -1934,16 +1958,32 @@ def profile_benchmark_case(operator, args, row, arrays, rhs, shape, config, *, r
                     if executable is None:
                         continue
                     if hipprof:
-                        directory = folder / tool
-                        directory.mkdir()
                         diagnostics = folder / (tool + "_worker.json")
                         payload.update(hipprof=True, diagnostics_path=str(diagnostics),
-                                       artifacts_dir=str(folder / (tool + "_artifacts")))
+                                       artifacts_dir=str(folder / (tool + "_artifacts")),
+                                       dispatch=tool == "hcu_dispatch")
                         torch.save(payload, payload_path)
-                        command = _profiler_command(tool, executable, payload_path, directory)
                         log = folder / (tool + ".log")
+                        if tool == "hcu_dispatch":
+                            command = [sys.executable, "-m", "tests.benchmark_utils", "--_profile-worker", str(payload_path)]
+                            code, timed_out = _profile_process(command, log, args.profile_timeout)
+                            info.update(exit_code=code, log_path=str(log), report_path=str(diagnostics),
+                                        status="PROFILE_TIMEOUT" if timed_out else "PROFILE_ERROR",
+                                        reason="dispatch worker failed or did not finish")
+                            if diagnostics.is_file():
+                                report = json.loads(diagnostics.read_text(encoding="utf-8"))
+                                info["measurements"] = {k: v for k, v in report.items() if k != "host_profile"}
+                                if not code and not timed_out:
+                                    info.update(status=report["status"], reason=report.get("reason", ""))
+                            continue
+                        directory = folder / tool
+                        directory.mkdir()
+                        command = _profiler_command(tool, executable, payload_path, directory)
                         info.update(executable=executable, command=command, log_path=str(log), report_path=str(directory))
-                        code, timed_out = _profile_process(command, log, args.profile_timeout)
+                        # Some DTK builds export relative to the process cwd.
+                        # Keep each probe isolated, including simultaneous card runs.
+                        process_options = {"cwd": directory} if tool.startswith("hipprof_pmc") else {}
+                        code, timed_out = _profile_process(command, log, args.profile_timeout, **process_options)
                         info.update(inspect_capture(tool, directory, diagnostics, code, timed_out))
                         continue
                     version_log = folder / (tool + "_version.log")
@@ -2122,6 +2162,11 @@ def _profile_worker(payload_path):
     kwargs = dict(payload["run_kwargs"], timing=False, return_time=False, return_meta=False)
     if out is not None:
         kwargs["out"] = out
+    if hipprof and payload.get("dispatch"):
+        from tests.hcu_dispatch import study
+        study(module, prepared, rhs, kwargs, payload["expected_meta"],
+              lambda report: _write_benchmark_state(payload["diagnostics_path"], report))
+        return
     compiled, seen_kernels, stages, counters = [], set(), set(), []
 
     def compiled_hook(kernel, label):

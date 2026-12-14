@@ -31,16 +31,28 @@ def _target_events(path, names):
         return
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     events = data.get("traceEvents", []) if isinstance(data, dict) else data
+    by_kernel = {}
     for event in events:
         if not isinstance(event, dict) or event.get("ph") != "X":
             continue
         # API arguments can contain a kernel name even when no GPU event
         # was emitted. Only count named, positive-duration kernel records.
         name = str(event.get("name", ""))
-        duration = event.get("dur")
-        if (any(target in name for target in names)
-                and isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0):
-            yield name
+        if not any(target in name for target in names):
+            continue
+        args = event.get("args") or {}
+        try:
+            # DTK 25.04 stores timestamps as strings and rounds Chrome dur to us.
+            if "BeginNs" in args and "EndNs" in args:
+                duration_ns = int(args["EndNs"]) - int(args["BeginNs"])
+            else:
+                duration_ns = float(event.get("dur", 0)) * 1000
+        except (ValueError, TypeError):
+            continue
+        if math.isfinite(duration_ns) and duration_ns > 0:
+            by_kernel.setdefault(name, []).append(duration_ns)
+    for name, durations in by_kernel.items():
+        yield dict(name=name, calls=len(durations), total_duration_ns=sum(durations))
 
 
 def _target_counters(path, names):
@@ -85,11 +97,16 @@ def inspect_capture(tool, directory, diagnostics, code, timed_out):
         if not names:
             return dict(info, status="PROFILE_UNAVAILABLE", reason="route exposes no compiled kernel name for matching")
         trace = tool == "hipprof_trace"
+        if not files:
+            return dict(info, reason="DTK completed but exported no nonempty files in the capture directory")
         suffixes = (".json", ".kernel.csv") if trace else (".csv",)
         reader = _target_events if trace else _target_counters
         matches = 0
-        for path in files:
+        for path in sorted(files, key=lambda p: not p.name.lower().endswith(".kernel.csv")):
             if not path.name.lower().endswith(suffixes):
+                continue
+            if trace and matches and path.suffix.lower() == ".json":
+                # The same launches can appear in both DTK exports.
                 continue
             for record in reader(path, names):
                 matches += 1
