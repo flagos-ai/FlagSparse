@@ -1625,12 +1625,18 @@ def validate_profiler_arguments(operator, args, parser):
 
 
 def _profiler_command(tool, executable, payload_path, output_prefix, sections=()):
-    bootstrap, _ = _profile_python_launch_state()
-    worker = [sys.executable, "-S", "-c", bootstrap, "tests.benchmark_utils", "--_profile-worker", str(payload_path)]
     if tool in ("hipprof_trace", "hipprof_pmc"):
+        # DTK 25.04 joins the application argv and runs it through /bin/sh.
+        # Keep Python source out of the command line. _profile_process
+        # already supplies the project and interpreter paths in PYTHONPATH.
+        import shlex
+        worker = [shlex.quote(sys.executable), "-m", "tests.benchmark_utils",
+                  "--_profile-worker", shlex.quote(str(payload_path))]
         options = ["--hip-trace", "--output-type", "0"] if tool == "hipprof_trace" else ["--pmc", "--pmc-type", "3"]
         return [str(executable), *options, "-d", str(output_prefix),
                 "-o", str(output_prefix / "result.csv"), *worker]
+    bootstrap, _ = _profile_python_launch_state()
+    worker = [sys.executable, "-S", "-c", bootstrap, "tests.benchmark_utils", "--_profile-worker", str(payload_path)]
     if tool == "nsys":
         return [str(executable), "profile", "--trace=cuda,nvtx", "--sample=none", "--cpuctxsw=none",
                 "--capture-range=cudaProfilerApi", "--capture-range-end=stop", "--force-overwrite=true",

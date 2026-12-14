@@ -22,7 +22,63 @@ def load_functions(relative, names, **namespace):
     return namespace
 
 
+@pytest.mark.parametrize("dtype, status", [("float64", "PASS"), ("float32", "FAIL")])
+def test_hcu_spmv_native_vendor_preserves_precision_and_gates_timing(tmp_path, monkeypatch, dtype, status):
+    from types import SimpleNamespace
+
+    def isolated(payload, *, log_prefix, timeout):
+        assert payload["backend"] == "rocm" and payload["fmt"] == "csr" and not payload["matrix"]
+        assert payload["compute_dtype"] == payload["output_dtype"] == dtype
+        assert payload["arrays"] == ("values", "cols", "ptr") and payload["rhs"] == "x"
+        assert timeout == 30 and log_prefix.name == "case_000001"
+        return dict(vendor_status=status, vendor_ms=1.5, compute_dtype="vendor_only")
+
+    def tensor(name):
+        return SimpleNamespace(dtype=dtype, device=SimpleNamespace(index=0),
+                               detach=lambda: SimpleNamespace(cpu=lambda: name))
+
+    monkeypatch.setitem(sys.modules, "tests.cusparse_generic_baseline", SimpleNamespace(benchmark_isolated=isolated))
+    run = load_functions("tests/test_spmv_csr.py", ["_hcu_native_vendor"], Path=Path)["_hcu_native_vendor"]
+    args = SimpleNamespace(csv_csr=str(tmp_path / "bench.csv"), vendor_timeout=30, iters=10, warmup=2)
+    result = run(tensor("values"), tensor("cols"), tensor("ptr"), tensor("x"), (4, 3), "non",
+                 SimpleNamespace(shape=(4,)), 1e-6, 1e-6, args, 1)
+    assert "compute_dtype" not in result and result["vendor_status"] == status
+    assert result["vendor_ms"] == (1.5 if status == "PASS" else None)
+
+
+def test_hcu_profile_benchmark_only_keeps_nonraw_and_regular_vendor(tmp_path, monkeypatch):
+    from tools import run_hcu_profile_checks as runner
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/run_hip_tests.sbatch").touch()
+    (tmp_path / "sample.mtx").touch()
+    monkeypatch.setattr(sys, "argv", ["runner", "--ops", "spmv", "--benchmark-only", "--skip-mixed-vendor",
+                                     "--matrix", "sample.mtx", "--regular", "2", "--mixed", "5"])
+    calls = []
+
+    def invoke(folder, gpu, name, entry, options):
+        assert entry == "tests/test_spmv_csr.py"
+        assert "--exclude-raw" in options and options[options.index("--profile") + 1] == "hipprof"
+        assert ("--no-vendor" in options) == (gpu == 5)
+        calls.append((gpu, options[options.index("--alg") + 1]))
+        count = 4 if gpu == 5 else 2
+        vendor = "SKIP" if gpu == 5 else "PASS"
+        options[options.index("--csv") + 1].write_text(
+            "status,gpu_logical_gbs,vendor_status\n" + f"PASS,10,{vendor}\n" * count)
+        for i in range(count):
+            case = folder / (name + "_profiles") / str(i)
+            case.mkdir(parents=True)
+            (case / "summary.json").write_text(
+                '{"tools":{"hipprof_trace":{"status":"PROFILE_OK"},"hipprof_pmc":{"status":"PROFILE_OK"}}}')
+
+    monkeypatch.setattr(runner, "invoke", invoke)
+    assert runner.main() == 0
+    assert sorted(calls) == sorted((gpu, alg) for gpu in (2, 5) for alg in runner.ALGORITHMS["spmv"])
+
+
 def test_hipprof_replays_real_benchmark_worker_in_separate_passes(tmp_path):
+    import shlex
     functions = load_functions("tests/benchmark_utils.py", [
         "_profiler_command", "add_profiler_arguments", "validate_profiler_arguments", "_profile_csv_path"],
         sys=sys, _profile_python_launch_state=lambda: ("bootstrap", {}))
@@ -34,10 +90,13 @@ def test_hipprof_replays_real_benchmark_worker_in_separate_passes(tmp_path):
         functions["validate_profiler_arguments"](op, args, parser)
     for phase, options in (("trace", ["--hip-trace", "--output-type", "0"]), ("pmc", ["--pmc", "--pmc-type", "3"])):
         directory = tmp_path / phase
-        cmd = functions["_profiler_command"]("hipprof_" + phase, "hipprof", tmp_path / "input.pt", directory)
+        payload = tmp_path / "run with spaces & quotes'" / "input.pt"
+        cmd = functions["_profiler_command"]("hipprof_" + phase, "hipprof", payload, directory)
         assert cmd[1:4] == options
         assert cmd[cmd.index("-d") + 1] == str(directory)
-        assert cmd[-3:] == ["tests.benchmark_utils", "--_profile-worker", str(tmp_path / "input.pt")]
+        # Reproduce DTK joining argv before invoking the shell.
+        worker = shlex.split(" ".join(cmd[cmd.index("-o") + 2:]))
+        assert worker == [sys.executable, "-m", "tests.benchmark_utils", "--_profile-worker", str(payload)]
 
 
 def test_hipprof_requires_completed_replay_and_matching_target_metrics(tmp_path):
@@ -55,6 +114,13 @@ def test_hipprof_requires_completed_replay_and_matching_target_metrics(tmp_path)
     trace.write_text(json.dumps({"traceEvents": [dict(name="hipLaunchKernel", ph="X", dur=3,
                                                        args=dict(kernel="alpha_selective_tle_kernel"))]}))
     assert status("trace") == "PROFILE_ERROR"
+    kernel_csv = folder / "result.csv.kernel.csv"
+    header = '"Name","Pars","Calls","TotalDurationNs","AverageNs","Percentage"\n'
+    kernel_csv.write_text(header)
+    assert status("trace") == "PROFILE_ERROR"
+    kernel_csv.write_text(header + '"alpha_selective_tle_kernel","",3,7200,2400,100\n')
+    assert status("trace") == "PROFILE_OK"
+    kernel_csv.unlink()
     trace.write_text(json.dumps([dict(name="alpha_selective_tle_kernel", ph="X", dur=3)]))
     assert status("trace") == "PROFILE_OK"
     for contents in ("Kernel,SQ_WAVES\n", "Kernel,SQ_WAVES\nother,1\n",

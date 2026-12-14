@@ -196,6 +196,25 @@ def synthetic_cases(torch, dtype, device):
         yield name, (a.to(device), col.to(device), ptr.to(device), (len(lengths), n))
 
 
+def _hcu_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, atol, args, case_id):
+    """Use the isolated hipSPARSE C API when the optional hip-python binding is absent."""
+    from tests.cusparse_generic_baseline import benchmark_isolated
+
+    logs = Path(args.csv_csr + ".vendor_logs") if args.csv_csr else Path("vendor_logs/spmv_csr")
+    payload = dict(fmt="csr", backend="rocm", matrix=False, shape=shape,
+                   arrays=tuple(t.detach().cpu() for t in (data, indices, indptr)),
+                   rhs=x.detach().cpu(), output_shape=tuple(reference.shape), output_stride=(1,),
+                   output_dtype=data.dtype, compute_dtype=data.dtype, op_a=op, op_b="non",
+                   golden=reference, rtol=rtol, atol=atol, warmup=args.warmup, iters=args.iters,
+                   device_index=x.device.index or 0)
+    result = benchmark_isolated(payload, log_prefix=logs / f"case_{case_id:06d}", timeout=args.vendor_timeout)
+    vendor = {k: v for k, v in result.items() if k.startswith("vendor_")}
+    vendor.update(vendor_backend="hipsparse", vendor_binding="isolated_c_api")
+    if vendor.get("vendor_status") != "PASS":
+        vendor["vendor_ms"] = None
+    return vendor
+
+
 def main(argv=None):
     p = parser()
     from benchmark_utils import add_type_combo_arguments, run_type_combo_benchmark
@@ -331,8 +350,15 @@ def main(argv=None):
                    "useful_gflops", "logical_gbs", "gnnz_s", "gpu_useful_gflops", "gpu_logical_gbs",
                    "metrics_reason", "prepared_run_ms", "prepared_run_time_basis",
                    "prepared_useful_gflops", "prepared_logical_gbs", "cpu_gpu_overlap_risk"]
+    hcu_c_api = False
     if common._is_rocm_runtime():
         fields += ["execution_kernel", "nnz_prepare_ms", "nnz_metadata_bytes"]
+        from flagsparse.sparse_operations._hcu import is_hcu_runtime
+        hcu_c_api = (not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
+                     and not common._is_hipsparse_available())
+        if hcu_c_api:
+            fields += ["vendor_binding", "vendor_version", "vendor_compute_dtype", "vendor_status_code",
+                       "vendor_probe_stage", "vendor_exit_code", "vendor_error_stage", "vendor_stderr", "vendor_stdout"]
     from benchmark_utils import CSR_LOCALITY_FIELDS, CSR_EXPERIMENT_FIELDS
     fields += CSR_EXPERIMENT_FIELDS
     if args.locality_diagnostics:
@@ -341,6 +367,7 @@ def main(argv=None):
     csv_file = None
     writer = None
     failures = 0
+    vendor_case = 0
     if args.csv_csr:
         Path(args.csv_csr).parent.mkdir(parents=True, exist_ok=True)
         csv_file = open(args.csv_csr, "w", newline="", encoding="utf-8")
@@ -442,7 +469,16 @@ def main(argv=None):
                                         "disabled" if args.no_vendor else None
                                     ),
                                 )
-                                if not args.no_vendor:
+                                if hcu_c_api and dtype in (torch.float32, torch.float64):
+                                    vendor_case += 1
+                                    try:
+                                        vendor.update(_hcu_native_vendor(data, ci, rp, x, shape, op, ref, rtol,
+                                                                         atol, args, vendor_case))
+                                    except Exception as exc:
+                                        vendor.update(vendor_backend="hipsparse", vendor_binding="isolated_c_api",
+                                                      vendor_status="ERROR", vendor_reason=str(exc),
+                                                      vendor_error_stage="parent")
+                                elif not args.no_vendor:
                                     try:
                                         vendor.update(
                                             measure_vendor(

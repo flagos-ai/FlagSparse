@@ -17,6 +17,18 @@ def find_hipprof():
 
 
 def _target_events(path, names):
+    if path.name.lower().endswith(".kernel.csv"):
+        # Some DTK builds export a kernel summary even without Chrome JSON.
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                name = row.get("Name") or ""
+                if not any(target in name for target in names):
+                    continue
+                calls = int(row.get("Calls") or 0)
+                duration = float(row.get("TotalDurationNs") or 0)
+                if calls > 0 and math.isfinite(duration) and duration > 0:
+                    yield dict(name=name, calls=calls, total_duration_ns=duration)
+        return
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     events = data.get("traceEvents", []) if isinstance(data, dict) else data
     for event in events:
@@ -73,11 +85,11 @@ def inspect_capture(tool, directory, diagnostics, code, timed_out):
         if not names:
             return dict(info, status="PROFILE_UNAVAILABLE", reason="route exposes no compiled kernel name for matching")
         trace = tool == "hipprof_trace"
-        suffix = ".json" if trace else ".csv"
+        suffixes = (".json", ".kernel.csv") if trace else (".csv",)
         reader = _target_events if trace else _target_counters
         matches = 0
         for path in files:
-            if path.suffix.lower() != suffix:
+            if not path.name.lower().endswith(suffixes):
                 continue
             for record in reader(path, names):
                 matches += 1

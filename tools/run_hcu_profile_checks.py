@@ -64,7 +64,7 @@ def accuracy(folder, gpu, group, op, mode):
     return f"{name} passed={len(cases)}"
 
 
-def benchmark(folder, gpu, group, op, alg, matrix):
+def benchmark(folder, gpu, group, op, alg, matrix, skip_mixed_vendor=False):
     name = f"{group}_{alg}"
     output = folder / (name + ".csv")
     options = ["--op", "non", "--dense-cols", "64"] if op == "spmm" else ["--ops", "non"]
@@ -73,6 +73,8 @@ def benchmark(folder, gpu, group, op, alg, matrix):
     else:
         options += ["--type-combos", "float16:float16:float16,float16:float16:float32,"
                     "bfloat16:bfloat16:bfloat16,bfloat16:bfloat16:float32"]
+        if skip_mixed_vendor:
+            options.append("--no-vendor")
     invoke(folder, gpu, name, f"tests/test_{op}_csr.py", [
         matrix, "--alg", alg, "--exclude-raw", "--index-dtype", "int32", *options,
         "--perf-metrics", "--warmup", "10", "--iters", "50", "--csv", output,
@@ -81,21 +83,29 @@ def benchmark(folder, gpu, group, op, alg, matrix):
     with output.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     expected = 2 if group == "regular" else 4
-    if len(rows) != expected or any(r["status"] != "PASS" or r.get("vendor_status") in ("ERROR", "FAIL")
-                                    or not r.get("gpu_logical_gbs") for r in rows):
-        raise RuntimeError(f"benchmark or vendor error, see {output.name}")
+    passed = sum(r["status"] == "PASS" and bool(r.get("gpu_logical_gbs")) for r in rows)
+    vendor_errors = sum(r.get("vendor_status") in ("ERROR", "FAIL") for r in rows)
+    vendor_passed = sum(r.get("vendor_status") == "PASS" or
+                        (op == "spmm" and group == "regular" and r.get("cusparse_ms") not in (None, "", "N/A"))
+                        for r in rows)
     reports = [json.loads(p.read_text(encoding="utf-8")) for p in folder.glob(name + "_profiles/*/summary.json")]
-    good = sum(all(r["tools"].get(t, {}).get("status") == "PROFILE_OK"
-                   for t in ("hipprof_trace", "hipprof_pmc")) for r in reports)
-    if len(reports) != expected or good != expected:
-        raise RuntimeError(f"trace+PMC verified={good}/{expected}, see {name}_profiles and {name}.log")
-    return f"{name} benchmark+trace+PMC={good}/{expected}"
+    trace, pmc = (sum(r["tools"].get(tool, {}).get("status") == "PROFILE_OK" for r in reports)
+                  for tool in ("hipprof_trace", "hipprof_pmc"))
+    vendor = "disabled" if group == "mixed" and skip_mixed_vendor else f"{vendor_passed}/{expected} errors={vendor_errors}"
+    message = f"{name} benchmark={passed}/{expected} vendor={vendor} trace={trace}/{expected} PMC={pmc}/{expected}"
+    if vendor_errors or any(n != expected for n in (len(rows), passed, len(reports), trace, pmc)):
+        raise RuntimeError(f"{message}, see {name}.log and {name}_profiles")
+    return message
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--regular", type=int, default=0)
     parser.add_argument("--mixed", type=int, default=1)
+    parser.add_argument("--benchmark-only", action="store_true",
+                        help="skip quick/normal for previously validated kernels, keep per-matrix correctness checks")
+    parser.add_argument("--skip-mixed-vendor", action="store_true",
+                        help="retain mixed correctness, timing and hipprof but disable low-precision vendor probes")
     parser.add_argument("--ops", nargs="+", choices=tuple(ALGORITHMS), default=list(ALGORITHMS))
     parser.add_argument("--matrix", type=Path, help="one real-valued MatrixMarket file (default: generated calibration)")
     args = parser.parse_args()
@@ -129,14 +139,16 @@ def main():
             return ok
 
         ops = list(dict.fromkeys(args.ops))
-        for mode in ("quick", "normal"):
+        if args.benchmark_only:
+            print("quick/normal skipped by --benchmark-only", file=summary, flush=True)
+        for mode in (() if args.benchmark_only else ("quick", "normal")):
             for op in ops.copy():
                 if not pair(accuracy, op, mode):
                     failed = True
                     ops.remove(op)
         for op in ops:
             for alg in ALGORITHMS[op]:
-                if not pair(benchmark, op, alg, matrix):
+                if not pair(benchmark, op, alg, matrix, args.skip_mixed_vendor):
                     failed = True
     print(f"Results: {folder}", flush=True)
     return int(failed)

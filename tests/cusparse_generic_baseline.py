@@ -778,8 +778,12 @@ def _isolated_benchmark_worker(request, response):
     # Only load the private request written by the parent invocation.
     payload = torch.load(request, map_location="cpu", weights_only=False)
     plan = None
+    # Low-precision combinations accumulate in FP32. A regular HCU CSR
+    # SpMV fallback can also request native FP64 scalars and descriptors.
+    compute_dtype = payload.get("compute_dtype", torch.float32)
+    compute_name = str(compute_dtype).removeprefix("torch.")
     result = dict(vendor_backend="hipsparse" if payload["backend"] == "rocm" else "cusparse",
-                  vendor_format=payload["fmt"], vendor_compute_dtype="float32",
+                  vendor_format=payload["fmt"], vendor_compute_dtype=compute_name,
                   vendor_a_dtype=str(payload["arrays"][0].dtype),
                   vendor_rhs_dtype=str(payload["rhs"].dtype),
                   vendor_output_dtype=str(payload["output_dtype"]),
@@ -798,15 +802,15 @@ def _isolated_benchmark_worker(request, response):
         started = time.perf_counter()
         if payload["matrix"]:
             plan = prepare_spmm(payload["fmt"], arrays, payload["shape"], rhs, out,
-                                payload["op_a"], payload["op_b"], torch.float32, backend=payload["backend"],
+                                payload["op_a"], payload["op_b"], compute_dtype, backend=payload["backend"],
                                 algorithm=payload.get("vendor_alg", "default"),
                                 preprocess=payload.get("vendor_preprocess"))
         else:
             plan = prepare_spmv(payload["fmt"], arrays, payload["shape"], rhs, out,
-                                payload["op_a"], torch.float32, backend=payload["backend"])
+                                payload["op_a"], compute_dtype, backend=payload["backend"])
         torch.cuda.synchronize(device)
         result.update(plan.metadata, vendor_prepare_wall_ms=(time.perf_counter()-started)*1000,
-                      vendor_compute_dtype="float32")
+                      vendor_compute_dtype=compute_name)
         print(f"vendor first run: {plan.metadata}", flush=True)
         golden = payload["golden"].to(payload["output_dtype"])
         diagnostics, snapshots = {}, {}
