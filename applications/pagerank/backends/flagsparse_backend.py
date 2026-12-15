@@ -131,7 +131,7 @@ class FlagSparseBackend:
             raise RuntimeError("FlagSparse backend requires an available CUDA/DCU GPU")
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
-        torch.cuda.get_device_properties(device)  # Invalid ordinals are real errors.
+        properties = torch.cuda.get_device_properties(device)  # Invalid ordinals are real errors.
         # Direct `python -m applications.pagerank run/smoke` must obey the same
         # compiler contract as the collector, before importing native kernels.
         from tools.ci.flagtree_environment import collect_flagtree_identity, flagtree_identity_errors
@@ -150,7 +150,17 @@ class FlagSparseBackend:
         self._torch, self._fs = torch, fs
         self._compiler_identity = compiler_identity
         self.device = device
-        self._backend = "rocm" if torch.version.hip else "cuda"
+        self._backend = "rocm" if getattr(torch.version, "hip", None) else "cuda"
+        self._gpu_identity = {"accelerator": "cuda"}
+        if self._backend == "rocm":
+            try:
+                compiler = import_module("triton._flagtree_backend").FLAGTREE_BACKEND
+            except (ImportError, AttributeError):
+                compiler = "unknown"
+            # Keep the public FlagSparse backend name 'rocm'. HCU is the compiler
+            # identity, not a torch device type or an operator registry key.
+            self._gpu_identity = dict(accelerator="dcu" if compiler == "hcu" else "hip",
+                                      compiler_backend=compiler, gcn_arch=getattr(properties, "gcnArchName", None))
 
     def list_algorithms(self, form="vector"):
         if form not in ("vector", "batch"):
@@ -247,7 +257,8 @@ class FlagSparseBackend:
         torch = self._torch
         return dict(backend="flagsparse", platform=self._backend, device=str(self.device),
                     device_name=torch.cuda.get_device_name(self.device), torch_version=str(torch.__version__),
-                    cuda_version=torch.version.cuda, hip_version=torch.version.hip,
+                    cuda_version=getattr(torch.version, "cuda", None), hip_version=getattr(torch.version, "hip", None),
+                    **self._gpu_identity,
                     flagsparse_version=str(getattr(self._fs, "__version__", "unknown")),
                     flagsparse_import_path=str(self._fs.__file__), gpu_available=True,
                     compiler_identity=deepcopy(self._compiler_identity))

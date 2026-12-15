@@ -100,6 +100,18 @@ def test_apply_uses_public_run_once_and_preserves_out(backend, form, batch_size,
         assert backend._fs.prepares[0][2]["index_fallback_policy"] == "strict"
 
 
+@pytest.mark.parametrize("form,b", [("vector", None), ("batch", 32)])
+def test_hip_mixed_uses_public_rocm_route(backend, form, b):
+    backend._backend = "rocm"
+    product = backend.bind_product(object(), PRECISIONS["fp16_fp32"], form=form, batch_size=b)
+    assert backend._fs.queries[-1]["backend"] == "rocm"
+    shape = (3,) if b is None else (3, b)
+    out = Tensor(shape, "float32")
+    assert product.apply(Tensor(shape, "float16"), out=out) is out
+    assert backend._fs.prepares[-1][0] == form
+    assert backend._fs.runs[-1]["out_dtype"] == "float32"
+
+
 def test_list_does_not_hide_unsupported_candidates(backend):
     assert backend.list_algorithms("vector") == ["legacy_segbin", "other_candidate"]
     assert backend._fs.queries[-1] == {}

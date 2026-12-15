@@ -29,6 +29,8 @@ PRECISIONS = ("fp64", "fp32", "fp16_fp16", "fp16_fp32", "bf16_bf16", "bf16_fp32"
 LOW_PRECISIONS = PRECISIONS[2:]
 DEFAULT_SPMV = "legacy_segbin"
 DEFAULT_SPMM = "csr_row_panel"
+GPU_REQUIREMENTS = {"auto": "--require-gpu", "cuda": "--require-cuda",
+                    "hip": "--require-hip", "dcu": "--require-hcu"}
 ADAPTIVE_POLICIES = ("adaptive_error", "adaptive_cost")
 ADAPTIVE_VARIANTS = ("legacy", "cached")
 DEFAULT_EPSILONS = "1e-6,1e-3"
@@ -47,7 +49,9 @@ def parser():
     p.add_argument("--orientation", choices=["row_to_col", "col_to_row"], default=None)
     p.add_argument("--spmv-alg", default=DEFAULT_SPMV)
     p.add_argument("--spmm-alg", default=DEFAULT_SPMM)
-    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--device", default="cuda:0", help="PyTorch device, e.g. cuda:0 on both NVIDIA and HIP/DCU")
+    p.add_argument("--gpu-platform", choices=tuple(GPU_REQUIREMENTS), default="auto",
+                   help="require a matching GPU runtime before collecting; dcu also requires FlagTree HCU")
     p.add_argument("--expected-triton-version", help="GPU stages require current-environment FlagTree; optionally pin its actual Triton series, e.g. 3.6")
     p.add_argument("--repeat", type=int, default=5)
     p.add_argument("--batch-sizes", help="default numerical: 1,8,32; default ranking: 32")
@@ -129,6 +133,8 @@ def _quality_levels(args):
 
 def _validate(args):
     ranking = args.suite == "ranking"
+    if args.stage != "cpu" and args.device.split(":")[0] in ("hip", "rocm", "hcu", "dcu"):
+        raise ValueError("PyTorch HIP/DCU uses --device cuda:0. Select Hygon with --gpu-platform dcu.")
     if args.rank_updates is not None and not args.rank_ablation:
         raise ValueError("--rank-updates requires --rank-ablation")
     if args.rank_ablation:
@@ -262,6 +268,16 @@ def _sources(args):
             for i, graph in enumerate(graphs)]
 
 
+def _gpu_probe(args, out):
+    # HIP PyTorch exposes cuda:N too. Require the actual HCU compiler for a DCU run.
+    flags = [sys.executable, "tools/ci/check_gpu_environment.py", GPU_REQUIREMENTS[args.gpu_platform],
+             "--require-triton", "--require-flagtree", "--expected-python-prefix", sys.prefix,
+             "--metadata", str(out / "gpu_environment.json")]
+    if args.expected_triton_version:
+        flags += ["--expected-triton-version", args.expected_triton_version]
+    return flags
+
+
 def build_plan(args):
     """Build only argv lists. No backend is imported and no matrix is opened."""
     _validate(args)
@@ -356,11 +372,7 @@ def build_plan(args):
     if args.save_reference_scores:
         common += ["--save-reference-scores"]
     if any(stage != "cpu" for stage in stages):
-        add("gpu-environment", "environment_probe", "gpu_environment",
-            [python, "tools/ci/check_gpu_environment.py", "--require-gpu", "--require-triton", "--require-flagtree",
-             "--expected-python-prefix", sys.prefix,
-             "--metadata", str(out / "gpu_environment.json")] +
-            (["--expected-triton-version", args.expected_triton_version] if args.expected_triton_version else []))
+        add("gpu-environment", "environment_probe", "gpu_environment", _gpu_probe(args, out))
     if "cpu" in stages:
         for folder in ("cpu", "solver_cpu"):
             pytest("cpu", folder)
@@ -439,6 +451,7 @@ def build_plan(args):
                     summary(stage, source["id"], quality_root, "spmm", baselines["spmm"], "spmm", quality=quality)
                     summary(stage, source["id"], quality_root, "columnwise_spmv", baselines["spmv"], "columnwise_spmv", quality=quality)
     return dict(schema_version=1, suite="numerical", stage=args.stage, dry_run=args.dry_run, output=str(out),
+                gpu_platform=args.gpu_platform,
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=adaptive_variants if policies else [], quality_levels=quality_levels,
                 quality_sweep=args.epsilons is not None, fp32_switch_after=fp32_boundary, commands=commands,
@@ -495,6 +508,8 @@ def _build_ranking_plan(args):
                 f"applications/pagerank/tests/{folder}", "-q", f"--junitxml={junit}"]
         if folder == "gpu":
             argv += ["--require-flagtree"]
+            if args.rank_ablation and not {"combined", "fused"}.intersection(args.rank_updates.split(",")):
+                argv += ["--ignore=applications/pagerank/tests/gpu/test_fused_update.py"]
             if args.expected_triton_version:
                 argv += ["--expected-triton-version", args.expected_triton_version]
         add(stage, "gpu_pytest" if folder == "gpu" else "pytest", f"pytest_{folder}", argv,
@@ -565,11 +580,7 @@ def _build_ranking_plan(args):
                 out / "summaries" / stage / source / label, gpu=not cpu)
 
     if any(stage != "cpu" for stage in stages):
-        flags = [python, "tools/ci/check_gpu_environment.py", "--require-gpu", "--require-triton", "--require-flagtree",
-                 "--expected-python-prefix", sys.prefix, "--metadata", str(out / "gpu_environment.json")]
-        if args.expected_triton_version:
-            flags += ["--expected-triton-version", args.expected_triton_version]
-        add("gpu-environment", "environment_probe", "gpu_environment", flags)
+        add("gpu-environment", "environment_probe", "gpu_environment", _gpu_probe(args, out))
     if "cpu" in stages:
         for folder in ("cpu", "solver_cpu"):
             tests("cpu", folder)
@@ -613,7 +624,7 @@ def _build_ranking_plan(args):
             groups(stage, f"{stage}_{source['id']}_{mode}", flags, root / mode)
             summaries(stage, source["id"], mode, baselines[mode], root / mode)
     return dict(schema_version=1, suite="ranking", rank_runtime=args.rank_runtime, profile_phases=args.profile_phases, stage=args.stage, dry_run=args.dry_run, output=str(out),
-                rank_ablation=args.rank_ablation, rank_updates=args.rank_updates,
+                gpu_platform=args.gpu_platform, rank_ablation=args.rank_ablation, rank_updates=args.rank_updates,
                 scales=[1, float(args.scale)] if args.rank_ablation else [1],
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=["cached"] if policies else [], quality_levels=[], quality_sweep=False,
@@ -757,6 +768,7 @@ def collect(args):
     inventory = [{"path": path.relative_to(out).as_posix(), "bytes": path.stat().st_size}
                  for path in _bundle_files(out)]
     manifest = dict(schema_version=1, created_utc=datetime.now(timezone.utc).isoformat(), stage=args.stage,
+                    gpu_platform=plan.get("gpu_platform", "auto"),
                     rank_ablation=plan.get("rank_ablation",False), rank_updates=plan.get("rank_updates"), scales=plan.get("scales"),
                     suite=plan.get("suite", "numerical"), ranking_protocol=plan.get("ranking_protocol"),
                     dry_run=args.dry_run, status="PLANNED" if args.dry_run else "FAILED" if failures else "PASS",

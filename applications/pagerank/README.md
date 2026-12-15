@@ -1,5 +1,7 @@
 # PageRank / PPR 实验模块
 
+海光 DCU 请看 [DCU 首次验证与复测命令](DCU_PAGERANK.md)。数值和排名采集均可加 `--gpu-platform dcu` 强制检查 HIP、FlagTree HCU 和实际编译执行。PyTorch 设备仍填 `--device cuda:0`。
+
 ## 2026-12-13 数值缩放、输出位宽与更新消融
 
 使用 `collect_experiments --suite ranking --rank-ablation` 启动独立的固定精度对照。默认使用 controlled 判停、同一批起点和独立 FP64 参考。旧七组采集不加该开关，行为保持不变。新模式只存源码哈希、运行配置、后端信息、逐次指标、失败列、共享参考 Top-K 和汇总，不生成归档、完整分数向量或逐轮排名文件。具体命令和指标见 [复测说明](RANK_ABLATION.md)。

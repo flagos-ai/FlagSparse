@@ -9,19 +9,20 @@ from applications.pagerank.backends import flagsparse_backend as adapter
 from tools.ci import flagtree_environment as identity
 
 
-def runtime(monkeypatch, compiler):
+def runtime(monkeypatch, compiler, *, hip=None, compiler_backend=None):
     device = SimpleNamespace(type="cuda", index=0)
     torch = SimpleNamespace(device=lambda value: device, __version__="test",
-                            version=SimpleNamespace(hip=None, cuda="test"),
+                            version=SimpleNamespace(hip=hip, cuda=None if hip else "test"),
                             cuda=SimpleNamespace(is_available=lambda: True,
-                                                 get_device_properties=lambda d: None,
+                                                 get_device_properties=lambda d: SimpleNamespace(gcnArchName="gfx936"),
                                                  get_device_name=lambda d: "test"))
     library = SimpleNamespace(__file__=str(Path(adapter.__file__).resolve().parents[3] / "src/flagsparse/__init__.py"))
     imported = []
 
     def load(name):
         imported.append(name)
-        return {"torch": torch, "flagsparse": library}[name]
+        return {"torch": torch, "flagsparse": library,
+                "triton._flagtree_backend": SimpleNamespace(FLAGTREE_BACKEND=compiler_backend)}[name]
 
     monkeypatch.setattr(adapter, "import_module", load)
     calls = []
@@ -46,3 +47,12 @@ def test_valid_flagtree_identity_is_recorded_and_not_checked_per_product_call(mo
     assert report["compiler_identity"] == compiler
     report["compiler_identity"]["triton"]["version"] = "changed by consumer"
     assert backend.environment()["compiler_identity"]["triton"]["version"] == "3.6.0"
+
+
+@pytest.mark.parametrize("compiler_backend,accelerator", [("hcu", "dcu"), ("amd", "hip")])
+def test_hip_uses_rocm_registry_and_records_hcu_separately(monkeypatch, compiler_backend, accelerator):
+    compiler = {"status": "PASS", "ownership": {"verified": True}, "triton": {"version": "3.6.0"}}
+    backend, _, _ = runtime(monkeypatch, compiler, hip="6.1", compiler_backend=compiler_backend)
+    report = backend.environment()
+    assert report["platform"] == "rocm" and report["accelerator"] == accelerator
+    assert report["compiler_backend"] == compiler_backend and report["gcn_arch"] == "gfx936"

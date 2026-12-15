@@ -1,5 +1,7 @@
 # 数值缩放与更新优化的 GPU 复测
 
+默认自动识别 CUDA 或 HIP。海光平台建议先按 [DCU 验证步骤](DCU_PAGERANK.md) 跑通两种算子，再对照本文指标。正式采集加 `--gpu-platform dcu`，设备名仍为 `cuda:0`。
+
 在已同步源码的 FlagSparse 仓库根目录使用 Bash。当前 Python 应能加载 FlagTree、PyTorch 和本库。以下命令默认使用 Triton 3.6 和 PyTorch 的 cuda:0 设备名。根据安装版本调整版本检查。输出目录使用时间和进程号，重复运行不会覆盖已有数据。
 
 ~~~bash
