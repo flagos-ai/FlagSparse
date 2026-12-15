@@ -4,6 +4,9 @@
 # Run from the checkout root. One process group per visible HCU.
 set -euo pipefail
 umask 022
+if (( $# > 1 )) || [[ $# == 1 && $1 != --skip-mixed ]]; then
+    echo 'Usage: bash tools/check_hcu_dual.sh [--skip-mixed]'; exit 2
+fi
 test -f src/flagsparse/__init__.py || { echo 'Run at FlagSparse root'; exit 2; }
 if [[ -f "$HOME/.hcu-flagtree.env" ]]; then source "$HOME/.hcu-flagtree.env"; fi
 export HCU_TOOLCHAIN_LOADED=1
@@ -64,12 +67,16 @@ if any(int(r[k]) for r in cases for k in ("integer_bad", "fp64_control_bad", "ou
 PY
 }
 
-echo "HCU ${cards[0]}: Mixed diagnostics, then TLE Raw. HCU ${cards[1]}: PageRank + PPR."
-(
-    pin_card 0
-    run_mixed
-) >"$out/mixed.log" 2>&1 &
-mixed=$!
+echo "HCU ${cards[0]}: TLE Raw after optional Mixed diagnostics. HCU ${cards[1]}: PageRank + PPR."
+if [[ ${1:-} == --skip-mixed ]]; then
+    echo "Mixed diagnostics skipped by request" >"$out/mixed.log"
+else
+    (
+        pin_card 0
+        run_mixed
+    ) >"$out/mixed.log" 2>&1 &
+    mixed=$!
+fi
 (
     pin_card 1
     export HCU_PR_SOLVE=1
@@ -78,8 +85,12 @@ mixed=$!
 pagerank=$!
 
 mv_rc=0; raw_rc=0; pr_rc=0
-wait "$mixed" || mv_rc=$?
-echo "Mixed collection exit=$mv_rc. Starting Raw."
+mv_status=skipped
+if [[ ${1:-} != --skip-mixed ]]; then
+    wait "$mixed" || mv_rc=$?
+    mv_status=$mv_rc
+fi
+echo "Mixed collection: $mv_status. Starting Raw."
 (
     pin_card 0
     export HCU_RAW_FULL=1
@@ -91,7 +102,7 @@ raw=$!
 wait "$raw" || raw_rc=$?
 wait "$pagerank" || pr_rc=$?
 {
-    echo "mixed_diagnostic_exit=$mv_rc raw_exit=$raw_rc pagerank_exit=$pr_rc"
+    echo "mixed_diagnostic_exit=$mv_status raw_exit=$raw_rc pagerank_exit=$pr_rc"
     for job in mixed raw pagerank; do
         echo "--- $job ---"
         tail -n 18 "$out/$job.log"

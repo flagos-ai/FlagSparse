@@ -20,9 +20,10 @@ echo "HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES-<unset>} ROCR_VISIBLE_DEVICES=${
 # Shared tests for the prepared SpMV entry and non-transposed SpMM.
 for mode in quick normal; do
     rc=0
-    "$PY" -m pytest -q -ra --tb=short --mode "$mode" -m 'not tle_raw' \
+    "$PY" -m pytest -q -ra --tb=short \
         tests/pytest/test_spmv_csr_accuracy.py::test_spmv_csr_hcu_prepared_submission \
         tests/pytest/test_spmm_csr_accuracy.py::test_spmm_csr_nonraw_multipanel \
+        --mode="$mode" -m 'not tle_raw' \
         -k 'hcu_prepared_submission or (non-non and not regular-c64 and not regular-c128)' \
         --junitxml="$OUT/$mode.xml" >"$OUT/$mode.log" 2>&1 || rc=$?
     "$PY" - "$OUT/$mode.xml" "$rc" <<'PY'
@@ -33,7 +34,7 @@ cases = list(ET.parse(p).iter("testcase")) if p.exists() else []
 bad = sum(any(c.find(t) is not None for t in ("failure", "error", "skipped")) for c in cases)
 mv = sum("hcu_prepared_submission" in c.get("name", "") for c in cases)
 mm = sum("nonraw_multipanel" in c.get("name", "") for c in cases)
-print(p.stem, "SpMV", mv, "SpMM", mm, "failed/skipped", bad)
+print(p.stem, "exit", sys.argv[2], "SpMV", mv, "SpMM", mm, "failed/skipped", bad)
 if int(sys.argv[2]) or bad or mv != 18 or mm != (12 if p.stem == "quick" else 144):
     raise SystemExit(f"STOP: see {p.with_suffix('.log')}")
 PY

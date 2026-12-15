@@ -108,3 +108,22 @@ def test_missing_git_and_operator_sources_are_explicit(tmp_path, monkeypatch):
 def test_application_directory_cannot_escape_repository(tmp_path):
     with pytest.raises(ValueError, match="inside repository"):
         source_snapshot.build_code_snapshot(tmp_path, tmp_path.parent)
+
+
+def test_selected_external_kernel_is_hashed_without_collecting_siblings(tmp_path, monkeypatch):
+    monkeypatch.setattr(source_snapshot, "_git", lambda *args: None)
+    repo = tmp_path / "app"
+    local = make_sources(repo)
+    external = tmp_path / "environment" / "flagsparse"
+    external.mkdir(parents=True)
+    kernel = external / "__init__.py"
+    kernel.write_text("version = 1")
+    (external.parent / "other.py").write_text("unrelated")
+    def snapshot():
+        return source_snapshot.build_code_snapshot(repo, operator_root=external)[0]
+    first = snapshot()
+    assert list(first["operator_files"]) == ["__init__.py"]
+    local.write_text("other_version = 2")
+    assert first["operator_source_hash"] == snapshot()["operator_source_hash"]
+    kernel.write_text("version = 2")
+    assert first["operator_source_hash"] != snapshot()["operator_source_hash"]

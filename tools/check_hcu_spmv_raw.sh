@@ -29,10 +29,10 @@ if "raw.call" not in TLE_SUPPORTED_PRIMITIVES:
     raise RuntimeError("missing raw.call")
 print("arch", rt._offload_arch(), "raw.call_smem", "raw.call_smem" in TLE_SUPPORTED_PRIMITIVES)
 print("DTK", rt.HIPBackend.path_to_rocm(), "LLVM", rt.HIPBackend.path_to_rocm_llvm())
+# Match prepare_hcu_raw. The 0.7.1a1 HCU lld probe reads a missing knob.
+# Let the actual Raw launch report any linker error.
 for name, resolve in [("clang", rt.HIPBackend.path_to_rocm_clang),
-                      ("llvm-extract", lambda: rt._resolve_llvm_tool("llvm-extract")),
-                      ("ld.lld", rt.HIPBackend.path_to_rocm_lld)]:
-    # Keep the ld.lld symlink name: LLVM's multicall driver selects its mode from argv[0].
+                      ("llvm-extract", lambda: rt._resolve_llvm_tool("llvm-extract"))]:
     path = Path(resolve())
     banner = subprocess.check_output([str(path), "--version"], text=True, stderr=subprocess.STDOUT)
     version = re.search(r"\b\d+\.\d+(?:\.\d+)?", banner)
@@ -42,7 +42,7 @@ cat "$OUT/raw-tools.log"
 run_cases() {
     local stage=$1 mode=$2 selector=$3 filter=$4 expected=$5 rc=0
     python -m pytest -q -ra --tb=long "tests/pytest/test_spmv_csr_accuracy.py::$selector" \
-        --mode "$mode" -m tle_raw -k "$filter" -o junit_family=xunit1 \
+        --mode="$mode" -m tle_raw -k "$filter" -o junit_family=xunit1 \
         --junitxml="$OUT/$stage.xml" >"$OUT/$stage.log" 2>&1 || rc=$?
     python - "$OUT/$stage.xml" "$rc" "$expected" <<'PY'
 import sys, xml.etree.ElementTree as ET

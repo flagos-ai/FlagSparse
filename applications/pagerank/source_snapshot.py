@@ -1,6 +1,7 @@
 """Bounded source identities for both the application and sparse operators."""
 
 import hashlib
+import importlib.util
 import platform
 import subprocess
 import sys
@@ -38,7 +39,15 @@ def _files(repo_root, directory, suffixes):
     return manifest
 
 
-def build_code_snapshot(repo_root, application_root=None):
+def flagsparse_package():
+    """Locate the package selected by Python without loading any GPU modules."""
+    spec = importlib.util.find_spec("flagsparse")
+    if spec and spec.origin and spec.submodule_search_locations is not None:
+        return Path(spec.origin).resolve().parent
+    return None
+
+
+def build_code_snapshot(repo_root, application_root=None, *, operator_root=None):
     """Return manifest and patch without inheriting an enclosing Git repository.
 
     Source hashes remain available for uploaded directories without their own
@@ -61,7 +70,10 @@ def build_code_snapshot(repo_root, application_root=None):
         commit, status, diff = "unversioned", "", ""
         git_reason = "repository_root_mismatch" if top is not None else "git_unavailable_or_not_a_repository"
     application = _files(repo_root, application_root, {".py", ".json", ".ini", ".txt"})
-    operators = _files(repo_root, repo_root / "src" / "flagsparse", OPERATOR_SOURCE_SUFFIXES)
+    local = repo_root / "src" / "flagsparse"
+    directory = Path(operator_root).resolve() if operator_root else local
+    external = directory != local
+    operators = _files(directory if external else repo_root, directory, OPERATOR_SOURCE_SUFFIXES)
     snapshot = {
         "commit": commit, "status": status,
         "git_scope": "repository" if own_repository else "unversioned",
@@ -69,7 +81,7 @@ def build_code_snapshot(repo_root, application_root=None):
         "tracked_patch_sha256": hashlib.sha256(diff.encode()).hexdigest(),
         "application_source_hash": identity(application), "application_files": application,
         "operator_source_hash": identity(operators), "operator_files": operators,
-        "operator_source_scope": "src/flagsparse/**/*{" + ",".join(sorted(OPERATOR_SOURCE_SUFFIXES)) + "}; excluding caches/binaries",
+        "operator_source_scope": (str(directory) if external else "src/flagsparse") + "/**/*{" + ",".join(sorted(OPERATOR_SOURCE_SUFFIXES)) + "}; excluding caches/binaries",
         "operator_source_available": bool(operators),
         "python": sys.version, "platform": platform.platform(),
     }

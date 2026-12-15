@@ -241,10 +241,10 @@ def configuration(args):
     return cfg
 
 
-def code_snapshot():
-    from .source_snapshot import build_code_snapshot
+def code_snapshot(provider=None):
+    from .source_snapshot import build_code_snapshot, flagsparse_package
 
-    return build_code_snapshot(REPO_ROOT)
+    return build_code_snapshot(REPO_ROOT, operator_root=flagsparse_package() if provider == "flagsparse" else None)
 
 
 def snapshot_identity(snapshot):
@@ -587,7 +587,7 @@ def run_experiments(cfg, args):
     smoke = args.command == "smoke"
     command_start = time.perf_counter()
     out = create_output(args.output)
-    snapshot, patch = code_snapshot()
+    snapshot, patch = code_snapshot(cfg["execution"]["provider"])
     ablate = getattr(args, "rank_ablation", False)
     if ablate:
         from .update_variants import ablation_cases, parse_updates
@@ -720,7 +720,7 @@ def run_experiments(cfg, args):
         path = out / f"{stem}.jsonl"
         if path.exists():
             write_csv(out / f"{stem}.csv", [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()])
-    final_snapshot, _ = code_snapshot()
+    final_snapshot, _ = code_snapshot(cfg["execution"]["provider"])
     stable = snapshot_identity(snapshot) == snapshot_identity(final_snapshot)
     write_json(out / "run_timing.json", {"command_wall_ms": (time.perf_counter()-command_start)*1000,
                "includes": "all selected cases, input loading, independent references, setup, solves, verification and output",

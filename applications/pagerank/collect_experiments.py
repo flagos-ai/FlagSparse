@@ -508,6 +508,10 @@ def _build_ranking_plan(args):
                 f"applications/pagerank/tests/{folder}", "-q", f"--junitxml={junit}"]
         if folder == "gpu":
             argv += ["--require-flagtree"]
+            if args.gpu_platform == "dcu" and (os.environ.get("PAGERANK_FLAGSPARSE_INIT")
+                                               or importlib.util.find_spec("flagsparse") is not None):
+                # Do not let pytest.ini prepend the bundled src over an explicitly selected library.
+                argv += ["-o", "pythonpath=../.."]
             if args.rank_ablation and not {"combined", "fused"}.intersection(args.rank_updates.split(",")):
                 argv += ["--ignore=applications/pagerank/tests/gpu/test_fused_update.py"]
             if args.expected_triton_version:

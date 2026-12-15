@@ -154,7 +154,7 @@ python -m pip install -e . --no-deps --no-build-isolation
 python -m applications.pagerank --help
 ```
 
-第二行将当前库加入所用解释器的搜索路径；要求已有 setuptools/wheel，且不负责安装GPU依赖。CPU `audit/reference` 无需安装 FlagSparse 或 torch。不要从外层带有 `flagsparse.py` 的目录启动，适配器会检查导入是否来自当前仓库的 `src/flagsparse`。
+第二行将当前库加入所用解释器的搜索路径。要求已有 setuptools/wheel，GPU 依赖需由环境提供。CPU `audit/reference` 无需安装 FlagSparse 或 torch。也可以使用当前 Python 环境中的其他 FlagSparse 包。实际路径记录在 backend.jsonl 的 environment.flagsparse_import_path，请留意当前目录中同名文件的遮蔽。
 
 本次开发已建立工作区独立环境 `../.venv-pagerank`，包含 CPU torch、SciPy，并继承现有 pytest。在本机 PowerShell 可将命令中的 `python` 换成：
 

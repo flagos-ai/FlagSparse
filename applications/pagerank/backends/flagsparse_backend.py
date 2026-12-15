@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from copy import deepcopy
 from importlib import import_module
+import os
 from pathlib import Path
 
 from . import UnsupportedError
@@ -142,11 +143,10 @@ class FlagSparseBackend:
         try:
             fs = import_module("flagsparse")
         except ImportError as exc:
-            raise RuntimeError("FlagSparse import failed; use this checkout's src package") from exc
-        expected = Path(__file__).resolve().parents[3] / "src" / "flagsparse" / "__init__.py"
-        actual = Path(fs.__file__).resolve() if getattr(fs, "__file__", None) else None
-        if actual != expected.resolve():
-            raise RuntimeError(f"wrong FlagSparse import: {actual}; expected {expected}")
+            raise RuntimeError("FlagSparse import failed; check the active Python environment or PYTHONPATH") from exc
+        selected = os.environ.get("PAGERANK_FLAGSPARSE_INIT")
+        if selected and Path(fs.__file__).resolve() != Path(selected).resolve():
+            raise RuntimeError(f"FlagSparse import mismatch: loaded {fs.__file__}, selected {selected}")
         self._torch, self._fs = torch, fs
         self._compiler_identity = compiler_identity
         self.device = device
