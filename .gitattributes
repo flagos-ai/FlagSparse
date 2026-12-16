@@ -1,5 +1,6 @@
 # Slurm rejects CRLF batch scripts, including after checkout on Windows.
 *.sbatch text eol=lf
+applications/pagerank/retest_dcu_spmv.sh text eol=lf
 tools/check_hcu_pagerank_products.sh text eol=lf
 tools/check_hcu_spmv_raw.sh text eol=lf
 tools/check_hcu_dual.sh text eol=lf

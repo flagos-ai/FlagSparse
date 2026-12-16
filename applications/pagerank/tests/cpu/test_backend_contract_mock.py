@@ -213,7 +213,7 @@ def test_later_repeat_failure_keeps_prior_rows_and_actual_repeat_number(tmp_path
 
     cfg = load_config(overrides={"execution": {"provider": "torch", "device": "cpu"},
                                  "precisions": ["fp64"], "repeat": 3, "warmup_steps": 0})
-    monkeypatch.setattr(benchmark, "code_snapshot", lambda: (
+    monkeypatch.setattr(benchmark, "code_snapshot", lambda provider=None: (
         {"commit": "test-only", "tracked_patch_sha256": "test", "application_source_hash": "test", "application_files": {}}, ""))
     original = pagerank.solve
     calls = 0

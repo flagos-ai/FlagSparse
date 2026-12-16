@@ -149,6 +149,7 @@ def _ranking_aggregate(run_id, case_id, members):
     invariants = ("comparison_key", "goal", "graph_id", "graph_hash", "query_hash", "alpha",
                   "backend", "device", "operator", "algorithm", "precision", "policy_kind", "policy",
                   "scale", "rank_update", "dangling_count", "skip_dangling", "fused_update",
+                  "fixed_rounds", "product_calls_per_sample",
                   "batch_size", "max_iter", "check_every", "rank_runtime", "adaptive_probe_strategy", "code_identity", "ranking_protocol", *_RANKING_IDENTITIES)
     inconsistent = [name for name in invariants if any(r.get(name) != first.get(name) for r in members)]
     complete = (type(expected) is int and expected > 0 and len(good) == expected == len(members)
@@ -248,9 +249,26 @@ def _ranking_aggregate(run_id, case_id, members):
     row['median_phase_timings'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('phase_timings',{})})
         if (v := [r['phase_timings'][k] for r in good if type(r.get('phase_timings',{}).get(k)) in (float,int) and math.isfinite(r['phase_timings'][k])])}
     if "rank_update" in first:
+        if "fixed_rounds" in first:
+            # Diagnostic times include quality misses. Qualified ratios still use the
+            # all-repeats gate and the budget-specific comparison key below.
+            observed = [r for r in members if r.get("execution_status") == "OK"]
+            n = first["fixed_rounds"]
+            propagation = _median([r["phase_timings"] for r in observed], "formal_iteration_ms")
+            row.update(fixed_rounds=n, observed_query_ms=_median(observed, "rank_query_wall_ms"),
+                       observed_iterations=_median(observed, "iterations"),
+                       observed_prepare_ms=_median(observed, "query_prepare_ms"),
+                       observed_check_ms=_median(observed, "rank_check_ms"),
+                       observed_confirm_ms=_median(observed, "rank_confirm_ms"),
+                       observed_output_ms=_median(observed, "rank_output_ms"),
+                       observed_product_ms=_median(observed, "product_ms"),
+                       observed_propagation_ms=propagation,
+                       observed_step_ms=propagation / n if n and propagation else None)
         for key in ("rank_update", "dangling_count", "skip_dangling", "fused_update"):
             row[key] = first.get(key)
         row["policy_variant"] = "fixed/" + first["rank_update"]
+        if "fixed_rounds" in first:
+            row["policy_variant"] += f"/{first['fixed_rounds'] or 'online'}"
     row['median_runtime_counters'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('runtime_counters',{})})
         if (v := [r['runtime_counters'][k] for r in good if type(r.get('runtime_counters',{}).get(k)) in (float,int)])}
     for field in ("adaptive_profile_ms", "adaptive_decision_count", "adaptive_full_search_count", "adaptive_guard_only_count",

@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -13,7 +14,7 @@ import xml.etree.ElementTree as ET
 from . import collect_experiments as collector
 from .screen_matrices import DEFAULT_DATA_DIR
 from .source_snapshot import flagsparse_package
-from .update_variants import UPDATES, ablation_cases
+from .update_variants import UPDATES, PRODUCT_CALLS, ablation_cases, parse_rounds, parse_updates
 
 
 GRAPHS = {
@@ -36,12 +37,21 @@ def parser():
                    help="replace default graph lists for both tasks; repeat for more files, relative to --data-dir or absolute")
     p.add_argument("--spmv-alg", default="csr_rowboundary_stream_reduce,csr_owner_state_stream_atomic")
     p.add_argument("--spmm-alg", default="csr_row_panel,csr_shared_multipanel")
-    p.add_argument("--plain", action="store_true", help="only original and skip, without Triton update")
+    updates = p.add_mutually_exclusive_group()
+    updates.add_argument("--plain", action="store_true", help="only original and skip, without Triton update")
+    updates.add_argument("--rank-updates", help="explicit update list including original")
+    p.add_argument("--fixed-rounds", help="extra independent query lengths and product benchmark")
+    p.add_argument("--repeat", type=int, help="repetitions per case (default 5, smoke/pilot 1)")
     p.add_argument("--dry-run", action="store_true")
     return p
 
 
 def stages(args):
+    parse_rounds(args.fixed_rounds)
+    updates = parse_updates(args.rank_updates if args.rank_updates is not None else
+                            ("original,skip" if args.plain else ",".join(UPDATES)))
+    if args.repeat is not None and args.repeat < 1:
+        raise ValueError("--repeat must be positive")
     selected = {"all": ("smoke", "pr", "ppr"), "pilot": ("pr", "ppr")}.get(args.stage, (args.stage,))
     for stage in selected:
         smoke = stage == "smoke"
@@ -52,9 +62,11 @@ def stages(args):
                  "--spmv-alg", args.spmv_alg, "--spmm-alg", args.spmm_alg,
                  "--batch-sizes", "32", "--personalization", "seed", "--seed", "42", "--alpha", "0.85",
                  "--scale", "256", "--max-iter", "500", "--check-every", "5", "--warmup", "2",
-                 "--repeat", "1" if smoke or pilot else "5", "--rank-k", "100",
+                 "--repeat", str(args.repeat or (1 if smoke or pilot else 5)), "--rank-k", "100",
                  "--rank-min-recall", "0.99", "--rank-min-ndcg", "0.99", "--rank-stable-checks", "3",
-                 "--rank-updates", "original,skip" if args.plain else ",".join(UPDATES)]
+                 "--rank-updates", ",".join(updates)]
+        if args.fixed_rounds is not None:
+            flags += ["--fixed-rounds", args.fixed_rounds]
         if not smoke and args.manifest:
             flags += ["--manifest", str(args.manifest.expanduser().resolve())]
         elif not smoke:
@@ -90,6 +102,8 @@ def verify_run(cmd):
     graph, = json.loads((root / "graphs.json").read_text(encoding="utf-8"))
     expected = ablation_cases(PRECISIONS, option("--alg").split(","), option("--rank-updates").split(","),
                               float(option("--scale")), graph["dangling_count"])
+    budgets = parse_rounds(option("--fixed-rounds") if "--fixed-rounds" in argv else None)
+    expected = [(*case, n) for n in (None, *budgets) for case in expected]
     bindings = list(read_lines(root / "backend.jsonl"))
     routes = {r["case_id"]: r for r in bindings}
     if len(routes) != len(expected) or len(bindings) != len(expected):
@@ -113,8 +127,21 @@ def verify_run(cmd):
                 or checker["alg_requested"] != option("--checker-alg")
                 or checker["capability_status"] != "preflight_executed"):
             raise ValueError(f"{cid}: unexpected DCU route, see {root / 'backend.jsonl'}")
+        n = row.get("fixed_rounds")
+        if n is not None:
+            counters = row["runtime_counters"]
+            ms = row["phase_timings"]["formal_iteration_ms"]
+            if (row["iterations"] != n or row["max_iter"] != n or row["termination_reason"] != "FIXED_ROUNDS"
+                    or counters["fp64_checker_calls"] != 0 or counters["topk_extractions"] != 1
+                    or row["rank_check_ms"] != 0 or row["rank_confirm_ms"] != 0
+                    or not math.isfinite(ms) or not 0 < ms <= row["rank_query_wall_ms"]):
+                raise ValueError(f"{cid}: invalid fixed-round timing or extra checks")
+        elif budgets and row["rank_update"] == "original":
+            if (row["product_calls_per_sample"] != PRODUCT_CALLS or not math.isfinite(row["product_ms"])
+                    or row["product_ms"] <= 0):
+                raise ValueError(f"{cid}: missing product timing")
         failed += row["ranking_quality"] != "PASS"
-        seen[precision, alg, row["rank_update"], row["scale"], row["repeat"]] += 1
+        seen[precision, alg, row["rank_update"], row["scale"], n, row["repeat"]] += 1
     if seen != Counter((*case, i) for case in expected for i in range(repeat)):
         raise ValueError(f"incomplete or duplicate results in {root}")
     if cmd["effective_exit_code"] != (2 if failed else 0):
@@ -133,6 +160,7 @@ def overview(cases):
     for precision, winner in best.items():
         group = [c for c in cases if c["precision"] == precision]
         row = dict(graph=cases[0]["graph_id"], operator=cases[0]["operator"], precision=precision,
+                   fixed_rounds=cases[0].get("fixed_rounds"),
                    eligible=sum(c["eligible"] for c in group), total=len(group))
         for key in ("algorithm", "rank_update", "scale", "case_id", "median_rank_query_ms",
                     "vs_same_scale_fp32", "vs_original_update"):
@@ -143,10 +171,37 @@ def overview(cases):
         yield row
 
 
+def timing_rows(cases):
+    """One graph and one budget. Raw diagnostics never qualify a query."""
+    controls = {(c["algorithm"], c["rank_update"], c["scale"]): c
+                for c in cases if c["precision"] == "fp32"}
+    for c in cases:
+        row = {k: c.get(k) for k in (
+            "graph_id", "operator", "algorithm", "rank_update", "precision", "scale", "fixed_rounds",
+            "eligible", "passed", "expected", "worst_recall_tie_at_k", "worst_ndcg_ref_at_k",
+            "observed_iterations", "observed_product_ms", "observed_propagation_ms", "observed_step_ms",
+            "observed_prepare_ms", "observed_check_ms", "observed_confirm_ms", "observed_output_ms", "observed_query_ms",
+            "vs_same_scale_fp32", "vs_original_fp32", "vs_fp64", "vs_unscaled", "case_id")}
+        row["mode"] = "fixed" if c.get("fixed_rounds") else "online"
+        base = controls[c["algorithm"], c["rank_update"], c["scale"]]
+        for phase in ("product", "step"):
+            field = f"observed_{phase}_ms"
+            row[f"raw_{phase}_ratio_fp32"] = base[field] / c[field] if c.get(field) and base.get(field) else None
+        yield row
+
+
+def write_table(path, rows):
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def audit(stage):
     root = Path(stage.output)
     commands = json.loads((root / "bundle_manifest.json").read_text(encoding="utf-8"))["commands"]
     rows, failures, errors = [], 0, []
+    timings = []
     pending = None
     for cmd in commands:
         try:
@@ -169,7 +224,11 @@ def audit(stage):
                 if any(not c["eligible"] and c["ranking_status_counts"].get("PASS") == c["expected"]
                        for c in cases):
                     raise ValueError("ranking passed but timing or repeat evidence is invalid")
-                rows.extend(overview(cases))
+                for n in (None, *parse_rounds(stage.fixed_rounds)):
+                    group = [c for c in cases if c.get("fixed_rounds") == n]
+                    rows.extend(overview(group))
+                    if stage.fixed_rounds:
+                        timings.extend(timing_rows(group))
                 pending = None
         except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as exc:
             errors.append(f"{cmd['log']}: {exc}")
@@ -179,10 +238,12 @@ def audit(stage):
         return "ERROR"
     if not rows or pending is not None:
         return "ERROR"
-    with (root / "best.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows(rows)
+    write_table(root / "best.csv", rows)
+    if timings:
+        write_table(root / "timings.csv", timings)
+        for n in (None, *parse_rounds(stage.fixed_rounds)):
+            group = [t for t in timings if t["fixed_rounds"] == n]
+            print(f"{n or 'online'}: {sum(t['eligible'] for t in group)}/{len(group)} qualified configurations")
     return "QUALITY_MISS" if failures else "PASS"
 
 

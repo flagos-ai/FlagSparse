@@ -1,6 +1,19 @@
 """Fixed-policy update ablations. No imports of GPU dependencies at CLI startup."""
 
 UPDATES = ("original", "skip", "fused", "combined")
+PRODUCT_CALLS = 20
+
+
+def parse_rounds(value):
+    if value is None:
+        return ()
+    parts = [s.strip() for s in value.split(",")]
+    if not all(s.isascii() and s.isdecimal() for s in parts):
+        raise ValueError("--fixed-rounds needs comma-separated positive integers")
+    rounds = tuple(map(int, parts))
+    if min(rounds) < 1 or len(set(rounds)) != len(rounds):
+        raise ValueError("--fixed-rounds needs distinct positive integers")
+    return rounds
 
 
 def parse_updates(value):

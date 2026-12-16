@@ -62,6 +62,7 @@ def parser():
     p.add_argument("--rank-ablation", action="store_true",
                    help="fixed precision/output, scale and update controls with compact evidence")
     p.add_argument("--rank-updates", help="comma-separated ablation updates including original (default all)")
+    p.add_argument("--fixed-rounds", help="also measure independent fixed-length queries and product latency")
     p.add_argument("--start-precision", choices=LOW_PRECISIONS, default="fp16_fp32")
     p.add_argument("--switches", default="10:fp32,40:fp64", help="completed iterations; every boundary must be a multiple of K")
     p.add_argument("--fp32-switch-after", type=int, help="FP32-to-FP64 control boundary; default matches the low-precision schedule's final FP64 boundary")
@@ -135,6 +136,11 @@ def _validate(args):
     ranking = args.suite == "ranking"
     if args.stage != "cpu" and args.device.split(":")[0] in ("hip", "rocm", "hcu", "dcu"):
         raise ValueError("PyTorch HIP/DCU uses --device cuda:0. Select Hygon with --gpu-platform dcu.")
+    if args.fixed_rounds is not None:
+        from .update_variants import parse_rounds
+        parse_rounds(args.fixed_rounds)
+        if not args.rank_ablation or args.profile_phases:
+            raise ValueError("--fixed-rounds requires --rank-ablation without --profile-phases")
     if args.rank_updates is not None and not args.rank_ablation:
         raise ValueError("--rank-updates requires --rank-ablation")
     if args.rank_ablation:
@@ -550,6 +556,8 @@ def _build_ranking_plan(args):
                 updates = [u for u in updates if u in ("original", "skip")]
             opts = ["--rank-ablation", "--rank-updates", ",".join(updates),
                     "--precisions", "fp32,fp64" if cpu else "fp32,fp64,fp16_fp16,fp16_fp32"]
+            if args.fixed_rounds is not None:
+                opts += ["--fixed-rounds", args.fixed_rounds]
             run(stage, f"{name}_ablation", "run", [*flags, *opts], root / "ablation", gpu=not cpu)
             return
         variants = [("fp64", ["--precisions", "fp64"]), ("fp32", ["--precisions", "fp32"])]
@@ -629,6 +637,7 @@ def _build_ranking_plan(args):
             summaries(stage, source["id"], mode, baselines[mode], root / mode)
     return dict(schema_version=1, suite="ranking", rank_runtime=args.rank_runtime, profile_phases=args.profile_phases, stage=args.stage, dry_run=args.dry_run, output=str(out),
                 gpu_platform=args.gpu_platform, rank_ablation=args.rank_ablation, rank_updates=args.rank_updates,
+                fixed_rounds=args.fixed_rounds,
                 scales=[1, float(args.scale)] if args.rank_ablation else [1],
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=["cached"] if policies else [], quality_levels=[], quality_sweep=False,
@@ -774,6 +783,7 @@ def collect(args):
     manifest = dict(schema_version=1, created_utc=datetime.now(timezone.utc).isoformat(), stage=args.stage,
                     gpu_platform=plan.get("gpu_platform", "auto"),
                     rank_ablation=plan.get("rank_ablation",False), rank_updates=plan.get("rank_updates"), scales=plan.get("scales"),
+                    fixed_rounds=plan.get("fixed_rounds"),
                     suite=plan.get("suite", "numerical"), ranking_protocol=plan.get("ranking_protocol"),
                     dry_run=args.dry_run, status="PLANNED" if args.dry_run else "FAILED" if failures else "PASS",
                     failed_commands=failures, command_count=len(results), commands=results, sources=plan["sources"],

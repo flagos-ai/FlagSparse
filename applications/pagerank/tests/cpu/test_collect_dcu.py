@@ -1,3 +1,4 @@
+import csv
 import json
 import sys
 
@@ -70,8 +71,40 @@ def test_plan(tmp_path, stage, counts):
             assert config["batch_sizes"] == [32]
 
 
-def test_verify_route_and_incomplete_repeats(tmp_path):
+def test_spmv_retest_plan(tmp_path):
+    graphs = ["amazon0601", "auto", "cage12", "roadNet-TX"]
+    algs = "csr_row_scalar_bound,csr_static_layout_reduce"
+    args = dcu.parser().parse_args([
+        "--dry-run", "--stage", "pr", "--output", str(tmp_path), "--spmv-alg", algs,
+        "--rank-updates", "original", "--fixed-rounds", "10,20,30,45,60", "--repeat", "5",
+        *[s for graph in graphs for s in ("--matrix", graph + ".mtx")]])
+    job, = dcu.stages(args)
+    plan = collector.build_plan(job)
+    runs = [cmd for cmd in plan["commands"] if cmd["kind"] == "run"]
+    assert len(runs) == 4
+    for cmd, name in zip(runs, graphs):
+        cli = parser().parse_args(cmd["argv"][3:])
+        configuration(cli)
+        assert str(cli.matrix).endswith(name + ".mtx")
+        assert cli.task == "pr" and cli.operator == "spmv" and cli.alg == algs
+        assert cli.checker_alg == "legacy_segbin" and cli.rank_runtime == "controlled"
+        assert cli.personalization == "uniform" and cli.orientation == "row_to_col"
+        assert cli.repeat == 5 and cli.warmup == 2 and cli.check_every == 5 and cli.max_iter == 500
+        assert cli.rank_updates == "original" and cli.fixed_rounds == "10,20,30,45,60"
+        assert float(cli.scale) == 256 and not cli.save_scores and not cli.save_reference_scores
+
+
+@pytest.mark.parametrize("value", ["", "0", "-1", "10,,20", "10,10", "1.5"])
+def test_invalid_budgets(value):
+    with pytest.raises(ValueError, match="fixed-rounds"):
+        dcu.parse_rounds(value)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_verify_route_and_incomplete_repeats(tmp_path, fixed):
     args = dcu.parser().parse_args(["--dry-run", "--stage", "pr", "--plain", "--output", str(tmp_path)])
+    if fixed:
+        args.fixed_rounds = "10,45"
     job = next(dcu.stages(args))
     plan = collector.build_plan(job)
     cmd = next(c for c in plan["commands"] if c["kind"] == "run")
@@ -79,7 +112,8 @@ def test_verify_route_and_incomplete_repeats(tmp_path):
     (tmp_path / "graphs.json").write_text('[{"dangling_count": 3}]')
     cases = dcu.ablation_cases(dcu.PRECISIONS, args.spmv_alg.split(","), ["original", "skip"], 256, 3)
     rows, routes = [], []
-    for cid, (p, alg, u, scale) in enumerate(cases):
+    cases = [(*c, n) for n in (None, *dcu.parse_rounds(args.fixed_rounds)) for c in cases]
+    for cid, (p, alg, u, scale, n) in enumerate(cases):
         routes.append(dict(case_id=cid, environment=dict(accelerator="dcu", platform="rocm", compiler_backend="hcu"),
                            products={p: dict(alg_requested=alg, alg_resolved=alg)},
                            checker=dict(precision="fp64", alg_requested="legacy_segbin",
@@ -88,6 +122,10 @@ def test_verify_route_and_incomplete_repeats(tmp_path):
             rows.append(dict(case_id=cid, precision=p, algorithm=alg, operator="spmv", rank_update=u,
                              scale=scale, repeat=i, expected_repeats=5, execution_status="OK", status="PASS",
                              evidence="REAL_GPU", code_stable=True, batch_size=1, goal="ranking",
+                             fixed_rounds=n, iterations=n, max_iter=n, termination_reason="FIXED_ROUNDS" if n else "RANK_RULE",
+                             runtime_counters=dict(fp64_checker_calls=0, topk_extractions=1),
+                             phase_timings=dict(formal_iteration_ms=4), rank_query_wall_ms=5,
+                             rank_check_ms=0, rank_confirm_ms=0, product_calls_per_sample=20, product_ms=0.1,
                              ranking_quality="PASS", ranking_quality_by_column=["PASS"]))
     rows[-1].update(status="RANKING_FAIL", ranking_quality="FAIL", ranking_quality_by_column=["FAIL"])
 
@@ -96,17 +134,26 @@ def test_verify_route_and_incomplete_repeats(tmp_path):
 
     write("backend.jsonl", routes)
     write("application.jsonl", rows)
-    assert dcu.verify_run(cmd) == (set(range(14)), 1)
-    summary = [dict(case_id=i, run_id="r", comparison_key="q", graph_id="g", operator="spmv",
-                    precision=case[0], eligible=i != 13, median_rank_query_ms=5,
-                    ranking_status_counts={"PASS": 5 if i != 13 else 4}, expected=5)
+    assert dcu.verify_run(cmd) == (set(range(len(cases))), 1)
+    summary = [dict(case_id=i, run_id="r", comparison_key=f"q{case[4]}", graph_id="g", operator="spmv",
+                    precision=case[0], algorithm=case[1], rank_update=case[2], scale=case[3], fixed_rounds=case[4],
+                    eligible=i != len(cases)-1, median_rank_query_ms=5, observed_step_ms=0.1 if case[4] else None,
+                    ranking_status_counts={"PASS": 5 if i != len(cases)-1 else 4}, expected=5)
                for i, case in enumerate(cases)]
     write("summary.json", [{"cases": summary}])
     job.output = str(tmp_path)
     write("bundle_manifest.json", [{"commands": [cmd, dict(kind="summarize", effective_exit_code=0,
                                                          output=str(tmp_path), log="summary.log")]}])
     assert dcu.audit(job) == "QUALITY_MISS"
-    assert len((tmp_path / "best.csv").read_text().splitlines()) == 5
+    assert len((tmp_path / "best.csv").read_text().splitlines()) == (13 if fixed else 5)
+    if fixed:
+        table = list(csv.DictReader((tmp_path / "timings.csv").read_text().splitlines()))
+        assert len(table) == 42 and table[-1]["raw_step_ratio_fp32"] == "1.0"
+        assert table[-1]["vs_same_scale_fp32"] == ""
+        rows[-1]["runtime_counters"]["fp64_checker_calls"] = 1
+        write("application.jsonl", rows)
+        with pytest.raises(ValueError, match="fixed-round"):
+            dcu.verify_run(cmd)
     write("application.jsonl", rows[:-1])
     with pytest.raises(ValueError, match="incomplete"):
         dcu.verify_run(cmd)

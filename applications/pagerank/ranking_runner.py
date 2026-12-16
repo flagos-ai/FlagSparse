@@ -94,6 +94,18 @@ def _write_rank_details(out, artifact_root, graph, queries, cfg, reference_id, r
     return digest, filename
 
 
+def _product_sample(mode, initial, scale, calls):
+    """Synchronized wall time per public API call on a prepared, constant RHS."""
+    from .adaptive import measure_ms
+    mode.rhs.copy_(initial * scale)
+
+    def block():
+        for _ in range(calls):
+            mode.product.apply(mode.rhs, out=mode.out)
+
+    return measure_ms(block, initial.device)[1] / calls
+
+
 def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_record,
                      out_dir, save_scores, *, artifact_root=None):
     import numpy as np
@@ -113,6 +125,9 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
     compact = "rank_update" in base_record
     variant = base_record.get("rank_update", "original")
     timing_contract = RANK_TIMING_CONTRACT if runtime['preparation']=='legacy' else 'registered_query_device_materialization_v2'
+    budget = base_record.get("fixed_rounds")
+    if budget is not None:
+        timing_contract += "_fixed_rounds_v1"
     if runtime['profile_phases']:
         timing_contract += '_synchronized_profile'
     if runtime['engine']=='optimized':
@@ -254,6 +269,7 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         events = []
         try:
             result = solve(initial_state=initial, dangling=dangling, modes=modes, checker=checker,
+                           fixed_rounds=budget,
                            policy=policy, config=sc, ranking_monitor=monitor, runtime=runtime, update=update,
                            event_sink=None if compact else lambda kind, point: events.append((kind, point)))
             backend.synchronize()
@@ -289,7 +305,8 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
                    ranking_quality=rank["ranking_quality"], ranking_protocol_id=rank_protocol_id,
                    ranking_protocol=asdict(protocol), candidate_mask_hash=candidate_hash,
                    reference_id=reference_id, reference_artifact=os.path.relpath(reference_path, out_dir),
-                   ranking_stop_rule_id=identity({"rule": STOP_RULE, "protocol": rank_protocol_id}),
+                   ranking_stop_rule_id=identity({"rule": STOP_RULE if budget is None else {"fixed_rounds": budget},
+                                                  "protocol": rank_protocol_id}),
                    rank_timing_contract=timing_contract, rank_runtime=runtime,
                    phase_timings=result.phase_timings, runtime_counters=result.runtime_counters,
                    query_cpu_materialization_ms=query_cpu_ms, query_device_materialization_ms=query_device_ms,
@@ -358,6 +375,10 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
             directory.mkdir(exist_ok=True)
             np.save(directory / f"{row['case_id']}_{repeat}.npy", scores, allow_pickle=False)
         row["offline_verify_ms"] = (time.perf_counter() - verify_start)*1000
+        if base_record.get("product_calls_per_sample"):
+            with torch.no_grad():
+                row["product_ms"] = _product_sample(modes[precision], initial, sc.scale,
+                                                    base_record["product_calls_per_sample"])
         append_jsonl(out_dir / "application.jsonl", row)
         rows.append(row)
         del scores, result, rank, request, initial, v64, checker, monitor

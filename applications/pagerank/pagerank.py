@@ -64,7 +64,7 @@ def _validate_mode(mode, name, initial, torch):
 
 
 def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink=None,
-          ranking_monitor=None, runtime=None, update=None):
+          ranking_monitor=None, runtime=None, update=None, fixed_rounds=None):
     """Solve PR (N,) or PPR (N,B), checking the original problem periodically.
 
     ``initial_state`` is the unscaled probability input. Each Mode owns a
@@ -77,6 +77,7 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
     With ranking_monitor, residuals remain diagnostics; only the online ranking
     rule or the iteration budget stops the solve. PASS then means an online
     rule fired, not that independent offline ranking quality has been verified.
+    With fixed_rounds, PASS means the requested steps and final extraction completed.
     """
     import torch
 
@@ -84,6 +85,10 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
     runtime = dict(LEGACY) if runtime is None else runtime
     _validate_config(config)
     is_adaptive = isinstance(policy, AdaptivePolicy)
+    if fixed_rounds is not None and (
+            type(fixed_rounds) is not int or fixed_rounds != config.max_iter or
+            ranking_monitor is None or is_adaptive or len(modes) != 1 or runtime["profile_phases"]):
+        raise ValueError("fixed rounds require a fixed ranking policy and an uninterrupted matching budget")
     if update is not None and (is_adaptive or len(modes) != 1):
         raise ValueError("pre-encoded RHS requires a fixed precision")
     rank_policy = is_adaptive and policy.kind == "adaptive_rank_cost"
@@ -159,6 +164,8 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
                 if not ranking_output.get("valid", False):
                     status, reason = "INVALID_STATE", "ranking output has invalid scores or candidates"
             termination = ("RANK_RULE" if ranking_monitor is not None else "NUMERICAL_TARGET") if status == "PASS" else status
+            if status == "PASS" and fixed_rounds is not None:
+                termination = "FIXED_ROUNDS"
             scores, score_ms = adaptive.measure_ms(lambda: state.double() / config.scale, state.device) if runtime['profile_phases'] else (state.double() / config.scale, None)
             phase['final_score_materialization_ms'] = score_ms
             phase['fp64_checker_ms'] = timed_checker.ms if timed_checker else None
@@ -291,7 +298,7 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
         if not bool(torch.isfinite(state).all().item()):
             observe(0)
             return finish("NONFINITE", 0, "initial scaled state is nonfinite")
-        if config.initial_check:
+        if config.initial_check and fixed_rounds is None:
             status = observe(0)
             if status:
                 return finish(status, 0, "nonfinite residual" if status == "NONFINITE" else "")
@@ -304,6 +311,17 @@ def solve(*, initial_state, dangling, modes, checker, policy, config, event_sink
             else:
                 adaptive.iteration_step(state, next_state, mode, dangling,
                                         alpha=config.alpha, scale=config.scale)
+
+        if fixed_rounds is not None:
+            # Delimit the whole propagation block. No checkpoint or timer between steps.
+            adaptive.synchronize(state.device)
+            start = time.perf_counter()
+            for iterations in range(1, fixed_rounds + 1):
+                advance()
+                state, next_state = next_state, state
+            adaptive.synchronize(state.device)
+            phase["formal_iteration_ms"] = (time.perf_counter() - start) * 1000
+            return finish("PASS", fixed_rounds)
 
         for iterations in range(1, config.max_iter + 1):
             if runtime['profile_phases']:

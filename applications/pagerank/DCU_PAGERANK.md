@@ -1,5 +1,62 @@
 # 海光 DCU 上验证 PageRank
 
+## 12 月 16 日补测上周 CUDA 的两个 SpMV 算法
+
+在含有 `applications/` 的项目目录中，用已分配海光卡的 Bash 环境运行。项目目录名可任意。脚本会在存在时加载 `~/.hcu-flagtree.env`，沿用当前 Python 和可见卡设置，优先使用项目的 `src/flagsparse`。采集前检查 HCU 和 FlagTree 的 Triton 3.6 环境。PyTorch HIP 使用 `cuda:0` 设备名。
+
+~~~bash
+# 可选，只检查本地文件并生成命令，不做编译或实测
+bash applications/pagerank/retest_dcu_spmv.sh --dry-run
+
+# 正式执行，自动先在 cage12 上检查两个算法
+bash applications/pagerank/retest_dcu_spmv.sh
+~~~
+
+默认在 `tests/data` 读取与上周相同的四个文件。若它们放在相邻的 matrix 目录，可以用 `PR_DATA=../matrix bash applications/pagerank/retest_dcu_spmv.sh`。只读取所列文件，目录下其他矩阵不参与。指定 `PR_OUTPUT` 可以改用一个尚不存在的输出目录。
+
+选择 `csr_row_scalar_bound` 和 `csr_static_layout_reduce`。12 月 16 日首批 DCU 的 SpMV 用了另两种算法，不能直接归因于平台。SpMM 的 `csr_row_panel` 已测，本次连预检都只运行 PR / SpMV。若 `csr_static_layout_reduce` 在当前 FlagTree 缺少 TLE 的 `gpu.set_layout` 或编译失败，保留报错目录。可以用以下命令单独采完另一个算法，单算法结果只代表这一种实现。
+
+~~~bash
+PR_MV=csr_row_scalar_bound bash applications/pagerank/retest_dcu_spmv.sh
+~~~
+
+正式阶段等价于以下命令。已执行上面的脚本就无需重复跑。直接调用时没有脚本末尾与历史输入哈希的自动核对。
+
+~~~bash
+if [[ -f "$HOME/.hcu-flagtree.env" ]]; then source "$HOME/.hcu-flagtree.env"; fi
+PR_PY="$(python -c 'import sys; print(sys.executable)')"
+export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+ROOT="$PWD/results/pagerank/dcu_spmv_$(date +%Y%m%d_%H%M%S)_$$"
+"$PR_PY" -m applications.pagerank.collect_dcu \
+  --stage pr --data-dir tests/data \
+  --matrix amazon0601.mtx --matrix auto.mtx --matrix cage12.mtx --matrix roadNet-TX.mtx \
+  --spmv-alg csr_row_scalar_bound,csr_static_layout_reduce \
+  --rank-updates original --repeat 5 --fixed-rounds 10,20,30,45,60 \
+  --output "$ROOT/formal"
+~~~
+
+### 控制变量与计时
+
+沿用 12 月 9 日 CUDA 的无权图、行到列方向、均匀初值和均匀跳转、阻尼系数 0.85、种子 42、预热参数 2、重复 5 次。保留原版更新，关闭融合、跳过悬挂节点、跨轮换精度与自适应。每图每算法有七组，FP64 只测原尺度，FP32、FP16 输入且 FP16 输出、FP16 输入且 FP32 输出各测 1 和 256 倍。两种 FP16 输入方案都保留 FP32 迭代状态。缩放只改变计算中数值的量级，评分前恢复原尺度。脚本末尾将图和查询哈希与历史 CUDA 记录逐项核对，四图一致应显示 `CUDA input identities verified: 4/4`。这只能证明输入一致，硬件、编译器和算子版本仍可能不同。
+
+| 观察对象 | 测量方法 | 回答的问题 |
+|---|---|---|
+| 单次 SpMV | 在每次在线查询和离线验收结束后，准备好初始输入，重复调用同一绑定的 API 20 次，用整段同步墙钟时间除以 20，取 5 组的中位数 | 在这张图上混合精度乘法本身快不快？包含 API 调用和发射开销，不能当作纯内核计时 |
+| 固定轮次传播 | 每个 N 独立重启，连续跑 N 轮，只在整段首尾同步计时，包含输入转换、SpMV、悬挂质量和分数更新 | 单次优势还剩多少？每轮均值为整段时间除以 N |
+| 固定轮次查询 | 计入查询准备、初始化、上述传播、最终一次 Top-100 提取和返回。中间没有排名检查、FP64 确认和提前停止 | 相同轮数下谁更快，排名是否足够好？ |
+| 在线查询 | 维持 controlled 规则，每 5 轮检查，稳定检查参数 3，按需使用 FP64 的 legacy_segbin 确认，上限 500 轮 | 计入实际停止代价后，最终交付合格排名能否加速？ |
+
+离线 FP64 参考解、最终质量评估、绑定和编译不计入查询。所有查询都用同一严格验收，Top-100 的并列感知召回率和 NDCG 均须达到 0.99。五次都达标才进入正式加速比比较。固定轮次标记为 `FIXED_ROUNDS`，不能当作提前收敛。单次、固定传播与在线计时来自不同测量，不能直接相减来精确分摊开销。
+
+### 如何读取结果
+
+脚本默认生成 `results/pagerank/dcu_spmv_时间_进程号/`。只使用 `formal/` 做正式统计，`check/` 单独保留。默认正式阶段每种停止方式为 4 图 × 2 算法 × 7 组，共 56 项。在线加五档固定轮数共 336 项、1680 次查询。仅保存紧凑证据，不保存完整向量、逐轮排名数组或压缩包。
+
+- `formal/status.json` 为最终状态。底层命令遇到不合格排名可显示 FAILED 和退出码 2。外层会核对实际算法、重复数、计时和检查次数，只有确认完整时才分为 PASS 或 QUALITY_MISS。脚本接受这两种状态。ERROR 要查看 `formal/pr/logs/` 和对应的 `failures.jsonl`，小试出错则先看 `check/pr/`。
+- `formal/pr/timings.csv` 含 336 条配置记录，通过 `mode` 和 `fixed_rounds` 区分在线与各轮次。`observed_*` 为执行成功的实测中位数，涵盖排名未达标的情况。`raw_product_ratio_fp32` 和 `raw_step_ratio_fp32` 分别表示同尺度 FP32 与候选的单次乘法、每轮传播时间之比，仅供定位性能。前者记录在在线行，后者记录在固定轮次行。
+- 先看 `passed`、`eligible` 和两项最差排名指标，再看完整查询比值。`vs_same_scale_fp32` 控制相同缩放，`vs_original_fp32` 对照未缩放 FP32，`vs_fp64` 对照未缩放 FP64，`vs_unscaled` 对照同精度未缩放版本。都限定同图、同算法、同停止方式和轮数。大于 1 才更快。缺值不能记为 0 或 1，缩放挽救的失败案例应报告通过率变化。
+- `formal/pr/best.csv` 有 96 条，逐图逐轮次列出各精度合格的最快配置。正式判断先看逐对比较，再看最快实现，避免把换算法的收益记到精度上。保留整个输出目录方便核查实际路由、重复记录和失败日志。
+
 ## 12 月 15 日后的正式实验
 
 **要回答的问题是，在同一张海光卡上，达到同样的 Top-100 质量时，低精度输入配合缩放和更新优化，能否缩短一次完整查询？**
