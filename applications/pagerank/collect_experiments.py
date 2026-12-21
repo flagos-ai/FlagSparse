@@ -62,6 +62,8 @@ def parser():
     p.add_argument("--rank-ablation", action="store_true",
                    help="fixed precision/output, scale and update controls with compact evidence")
     p.add_argument("--rank-updates", help="comma-separated ablation updates including original (default all)")
+    p.add_argument("--scaled-study", action="store_true", help="keep only original FP32/64 at scale 1")
+    p.add_argument("--switch-pilot", metavar="A,B|fixed", help="scaled five strategies at A,B or just three fixed precisions")
     p.add_argument("--fixed-rounds", help="also measure independent fixed-length queries and product latency")
     p.add_argument("--start-precision", choices=LOW_PRECISIONS, default="fp16_fp32")
     p.add_argument("--switches", default="10:fp32,40:fp64", help="completed iterations; every boundary must be a multiple of K")
@@ -84,7 +86,7 @@ def parser():
     quality.add_argument("--epsilon", type=float, default=1e-6, help="single quality target (backward-compatible default)")
     quality.add_argument("--epsilons", nargs="?", const=DEFAULT_EPSILONS,
                          help=f"quality sweep, including strict 1e-6; without a value uses {DEFAULT_EPSILONS}")
-    p.add_argument("--rank-runtime", choices=["legacy","optimized","controlled"], default=None,
+    p.add_argument("--rank-runtime", choices=["legacy","optimized","controlled","topk"], default=None,
                    help="ranking runtime; legacy preserves the original implementation as a control")
     p.add_argument("--profile-phases", action="store_true", help="diagnostic synchronized phase timings; separate from primary timings")
     p.add_argument("--rank-k", type=int, default=100)
@@ -134,6 +136,15 @@ def _quality_levels(args):
 
 def _validate(args):
     ranking = args.suite == "ranking"
+    if args.switch_pilot is not None:
+        if (not args.rank_ablation or args.stage not in ("pr", "ppr") or args.scaled_study
+                or args.rank_updates not in (None, "original") or float(args.scale or 256) != 256):
+            raise ValueError("--switch-pilot requires original update, scale 256, --rank-ablation and stage pr or ppr")
+        from .switch_pilot import pilot_arms
+        args.rank_updates = "original"
+        if args.switch_pilot != "fixed":
+            args.fixed_rounds = args.fixed_rounds or "45"
+        pilot_arms(args.switch_pilot, args.check_every, args.max_iter if args.max_iter is not None else 500, args.fixed_rounds)
     if args.stage != "cpu" and args.device.split(":")[0] in ("hip", "rocm", "hcu", "dcu"):
         raise ValueError("PyTorch HIP/DCU uses --device cuda:0. Select Hygon with --gpu-platform dcu.")
     if args.fixed_rounds is not None:
@@ -141,7 +152,7 @@ def _validate(args):
         parse_rounds(args.fixed_rounds)
         if not args.rank_ablation or args.profile_phases:
             raise ValueError("--fixed-rounds requires --rank-ablation without --profile-phases")
-    if args.rank_updates is not None and not args.rank_ablation:
+    if (args.rank_updates is not None or args.scaled_study) and not args.rank_ablation:
         raise ValueError("--rank-updates requires --rank-ablation")
     if args.rank_ablation:
         from .update_variants import parse_updates, UPDATES
@@ -518,7 +529,7 @@ def _build_ranking_plan(args):
                                                or importlib.util.find_spec("flagsparse") is not None):
                 # Do not let pytest.ini prepend the bundled src over an explicitly selected library.
                 argv += ["-o", "pythonpath=../.."]
-            if args.rank_ablation and not {"combined", "fused"}.intersection(args.rank_updates.split(",")):
+            if args.rank_ablation and not {"combined", "fused", "stream", "stream_late"}.intersection(args.rank_updates.split(",")):
                 argv += ["--ignore=applications/pagerank/tests/gpu/test_fused_update.py"]
             if args.expected_triton_version:
                 argv += ["--expected-triton-version", args.expected_triton_version]
@@ -556,6 +567,10 @@ def _build_ranking_plan(args):
                 updates = [u for u in updates if u in ("original", "skip")]
             opts = ["--rank-ablation", "--rank-updates", ",".join(updates),
                     "--precisions", "fp32,fp64" if cpu else "fp32,fp64,fp16_fp16,fp16_fp32"]
+            if args.switch_pilot:
+                opts = ["--rank-ablation", "--switch-pilot", args.switch_pilot]
+            if args.scaled_study:
+                opts += ["--scaled-study"]
             if args.fixed_rounds is not None:
                 opts += ["--fixed-rounds", args.fixed_rounds]
             run(stage, f"{name}_ablation", "run", [*flags, *opts], root / "ablation", gpu=not cpu)
@@ -637,8 +652,9 @@ def _build_ranking_plan(args):
             summaries(stage, source["id"], mode, baselines[mode], root / mode)
     return dict(schema_version=1, suite="ranking", rank_runtime=args.rank_runtime, profile_phases=args.profile_phases, stage=args.stage, dry_run=args.dry_run, output=str(out),
                 gpu_platform=args.gpu_platform, rank_ablation=args.rank_ablation, rank_updates=args.rank_updates,
-                fixed_rounds=args.fixed_rounds,
-                scales=[1, float(args.scale)] if args.rank_ablation else [1],
+                fixed_rounds=args.fixed_rounds, scaled_study=args.scaled_study,
+                switch_pilot=args.switch_pilot,
+                scales=[256] if args.switch_pilot else [1, float(args.scale)] if args.rank_ablation else [1],
                 sources=sources, baselines=baselines, adaptive_policies=list(policies),
                 adaptive_variants=["cached"] if policies else [], quality_levels=[], quality_sweep=False,
                 numerical_diagnostic_epsilon=args.epsilon, fp32_switch_after=boundary,
@@ -646,11 +662,15 @@ def _build_ranking_plan(args):
                                       stable_checks=args.rank_stable_checks, exclude_seeds=not args.rank_include_seed),
                 save_reference_scores=args.save_reference_scores, commands=commands,
                 notes=["Ranking comparisons use one application protocol; epsilon is retained only as a numerical diagnostic.",
-                       ("Fixed ablation: one reference per graph/batch, FP64 at scale 1, CPU without fusion, skip aliases collapsed when sinks exist."
+                       ("Fixed FP32, mixed and FP16 output only, all at scale 256." if args.switch_pilot == "fixed" else
+                        "Switch pilot: fixed FP32, mixed, FP16 output and two schedules at scale 256."
+                        if args.switch_pilot else "Fixed ablation: one reference per graph/batch, FP64 at scale 1, CPU without fusion, skip aliases collapsed when sinks exist."
                         if args.rank_ablation else "Ranking stages use seven GPU strategy groups and only SpMM for PPR; explicit algorithms/batches may expand individual groups."),
                        "CPU ranktoy uses FP32/FP64 controls only and is CPU_DIAGNOSTIC, never GPU performance evidence.",
                        "Ranking quality is checked per query; failed, non-applicable or incomplete results receive no speedup.",
-                       "Online ranking checks, confirmation, precision probes, switches and output transfer stay in application timing.",
+                       ("Local ranking stability only, no online FP64 checker. Checks and output transfer stay in query timing."
+                        if args.rank_runtime == "topk" else
+                        "Online ranking checks, confirmation, precision probes, switches and output transfer stay in application timing."),
                        "Offline FP64 reference generation and final quality evaluation are reported separately, never a free online oracle.",
                        "Candidate filters, protocol and reference identities are required for ranking comparisons.",
                        "Collection never creates bundle.zip and never copies source matrices.",
@@ -783,7 +803,8 @@ def collect(args):
     manifest = dict(schema_version=1, created_utc=datetime.now(timezone.utc).isoformat(), stage=args.stage,
                     gpu_platform=plan.get("gpu_platform", "auto"),
                     rank_ablation=plan.get("rank_ablation",False), rank_updates=plan.get("rank_updates"), scales=plan.get("scales"),
-                    fixed_rounds=plan.get("fixed_rounds"),
+                    fixed_rounds=plan.get("fixed_rounds"), scaled_study=plan.get("scaled_study", False),
+                    switch_pilot=plan.get("switch_pilot"),
                     suite=plan.get("suite", "numerical"), ranking_protocol=plan.get("ranking_protocol"),
                     dry_run=args.dry_run, status="PLANNED" if args.dry_run else "FAILED" if failures else "PASS",
                     failed_commands=failures, command_count=len(results), commands=results, sources=plan["sources"],

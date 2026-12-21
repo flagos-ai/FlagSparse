@@ -324,12 +324,13 @@ def test_hipprof_missing_vendor_baseline_still_replays_and_preserves_formal_row(
     assert saved["dispatch"] == "hipsparse_dispatch"
 
 
-@pytest.mark.parametrize("graph_mode", ["valid", "unavailable", "stale"])
+@pytest.mark.parametrize("graph_mode", ["valid", "unavailable", "stale", "unsafe"])
 def test_dispatch_worker_never_substitutes_eager_for_graph(graph_mode, monkeypatch):
     import copy
     from contextlib import nullcontext
     from types import SimpleNamespace
     from tests import hcu_dispatch
+    from tests.ci.test_hip_spmv_policy import policy
 
     class Tensor:
         device, dtype = 0, "float32"
@@ -365,6 +366,7 @@ def test_dispatch_worker_never_substitutes_eager_for_graph(graph_mode, monkeypat
         return (out, 0, {"alg_resolved": "rowboundary"}) if return_meta else out
 
     def graph():
+        assert graph_mode != "unsafe", "unsafe routes must never start capture"
         if graph_mode == "unavailable":
             raise RuntimeError("capture unavailable")
         return SimpleNamespace(replay=lambda: out.fill_(14 if graph_mode == "stale" else 2 * x.value))
@@ -373,19 +375,68 @@ def test_dispatch_worker_never_substitutes_eager_for_graph(graph_mode, monkeypat
                            CUDAGraph=graph, current_stream=lambda: 1, graph=lambda g, stream: nullcontext())
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, testing=SimpleNamespace(assert_close=assert_close)))
     monkeypatch.setitem(sys.modules, "tests.pytest.accuracy_utils", SimpleNamespace(close_tolerances=lambda d: (0, 0)))
-    module = SimpleNamespace(flagsparse_spmv_csr_run=public,
+    module = SimpleNamespace(flagsparse_spmv_csr_run=public, _csr_config=policy,
                              _execute_spmv_route_with_fallback=lambda p, rhs, y: (public(p, rhs, out=y),))
+    prepared = SimpleNamespace(alg="csr_rowboundary_stream_reduce", transpose=graph_mode == "unsafe")
     monkeypatch.setattr(hcu_dispatch, "_sample", lambda cuda, fn, batch=16: dict(batch=batch, event_us=fn().value))
     reports = []
     with pytest.raises(AssertionError) if graph_mode == "stale" else nullcontext():
-        hcu_dispatch.study(module, None, x, {"out": out}, {"alg_resolved": "rowboundary"},
+        hcu_dispatch.study(module, prepared, x, {"out": out}, {"alg_resolved": "rowboundary"},
                            lambda state: reports.append(copy.deepcopy(state)))
     result = reports[-1]
     assert result["public"] == result["route"] and result["host_profile"]["functions"]
     assert result["graph_status"] == {"valid": "verified", "unavailable": "capture_failed",
-                                      "stale": "replay_failed"}[graph_mode]
+                                      "stale": "replay_failed", "unsafe": "skipped"}[graph_mode]
+    if graph_mode == "unsafe":
+        assert "transpose" in result["graph_reason"]
     assert ("graph" in result) == (graph_mode == "valid")
     assert (result["status"] == "PROFILE_ERROR") == (graph_mode == "stale")
+
+
+@pytest.mark.parametrize("version,hcu,storage,blocked", [
+    (300001, True, "bfloat16", True),
+    (300001, True, "float16", False),
+    (300001, False, "bfloat16", False),
+    (301000, True, "bfloat16", False),
+])
+def test_hipsparse_csr_bf16_guard_precedes_native_descriptor(monkeypatch, version, hcu, storage, blocked):
+    import ctypes
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    torch = pytest.importorskip("torch")
+    from tests import cusparse_generic_baseline as baseline
+
+    monkeypatch.setitem(sys.modules, "flagsparse.sparse_operations._hcu",
+                        SimpleNamespace(is_hcu_runtime=lambda: hcu))
+    def set_version(handle, ptr):
+        ctypes.cast(ptr, ctypes.POINTER(ctypes.c_int))[0] = version
+        return 0
+
+    lib = Mock()
+    lib.hipsparseGetVersion.side_effect = set_version
+    lib.hipsparseCreate.return_value = lib.hipsparseSetStream.return_value = 0
+    lib.hipsparseCreateCsr.return_value = 3
+    monkeypatch.setattr(baseline.ctypes, "CDLL", lambda name: lib)
+    monkeypatch.setattr(baseline.ctypes.util, "find_library", lambda name: name)
+    monkeypatch.setattr(torch.version, "hip", "6.1.25065")
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+
+    def tensor(dtype):
+        return SimpleNamespace(dtype=dtype, device=torch.device("cuda:0"), ndim=1,
+                               is_contiguous=lambda: True, numel=lambda: 1, data_ptr=lambda: 19)
+
+    a, index = tensor(getattr(torch, storage)), tensor(torch.int32)
+    with pytest.raises(NotImplementedError if blocked else RuntimeError, match="CreateCsr") as exc:
+        baseline.prepare_spmv("csr", (a, index, index), (1, 1), a, tensor(torch.float32),
+                              "non", torch.float32, backend="rocm")
+    assert lib.hipsparseCreateCsr.call_count == int(not blocked)
+    lib.hipsparseDestroy.assert_called_once()
+    if blocked:
+        assert exc.value.vendor_metadata["vendor_probe_stage"] == "before_CreateCsr"
+        assert exc.value.vendor_metadata["vendor_status_code"] is None
 
 
 def test_dispatch_sample_reports_separate_per_call_intervals(monkeypatch):
@@ -397,6 +448,18 @@ def test_dispatch_sample_reports_separate_per_call_intervals(monkeypatch):
     event = SimpleNamespace(record=lambda: None, synchronize=lambda: None, elapsed_time=lambda end: 0.006)
     result = hcu_dispatch._sample(SimpleNamespace(Event=lambda **kw: event), lambda: None, repeats=2, batch=2)
     assert [result[k] for k in ("submit_us", "event_us", "wall_us")] == [3, 3, 6]
+
+
+def test_hip_worker_disables_only_soft_core_limit(monkeypatch):
+    from types import SimpleNamespace
+    from tests import hipprof_utils
+
+    limits = {}
+    monkeypatch.setattr(hipprof_utils, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setitem(sys.modules, "resource", SimpleNamespace(
+        RLIMIT_CORE=4, getrlimit=lambda key: (65536, 131072), setrlimit=limits.__setitem__))
+    hipprof_utils.disable_worker_core_dumps()
+    assert limits == {4: (0, 131072)}
 
 
 @pytest.mark.parametrize("storage", ["float16", "bfloat16"])

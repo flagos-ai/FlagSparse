@@ -248,11 +248,13 @@ def _ranking_aggregate(run_id, case_id, members):
         row[f'median_{field}'] = _median(good,field)
     row['median_phase_timings'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('phase_timings',{})})
         if (v := [r['phase_timings'][k] for r in good if type(r.get('phase_timings',{}).get(k)) in (float,int) and math.isfinite(r['phase_timings'][k])])}
-    if "rank_update" in first:
+    if "rank_update" in first or "pilot_arm" in first:
         if "fixed_rounds" in first:
             # Diagnostic times include quality misses. Qualified ratios still use the
             # all-repeats gate and the budget-specific comparison key below.
             observed = [r for r in members if r.get("execution_status") == "OK"]
+            for counter in ("skipped_state_writes", "rank_observations", "fp64_checker_calls", "topk_extractions"):
+                row["observed_" + counter] = _median([r.get("runtime_counters") or {} for r in observed], counter)
             n = first["fixed_rounds"]
             propagation = _median([r["phase_timings"] for r in observed], "formal_iteration_ms")
             row.update(fixed_rounds=n, observed_query_ms=_median(observed, "rank_query_wall_ms"),
@@ -264,9 +266,13 @@ def _ranking_aggregate(run_id, case_id, members):
                        observed_product_ms=_median(observed, "product_ms"),
                        observed_propagation_ms=propagation,
                        observed_step_ms=propagation / n if n and propagation else None)
-        for key in ("rank_update", "dangling_count", "skip_dangling", "fused_update"):
-            row[key] = first.get(key)
-        row["policy_variant"] = "fixed/" + first["rank_update"]
+        if "pilot_arm" in first:
+            row["pilot_arm"] = first["pilot_arm"]
+            row["policy_variant"] = "pilot/" + first["pilot_arm"]
+        else:
+            for key in ("rank_update", "dangling_count", "skip_dangling", "fused_update"):
+                row[key] = first.get(key)
+            row["policy_variant"] = "fixed/" + first["rank_update"]
         if "fixed_rounds" in first:
             row["policy_variant"] += f"/{first['fixed_rounds'] or 'online'}"
     row['median_runtime_counters'] = {k: statistics.median(v) for k in sorted({key for r in good for key in r.get('runtime_counters',{})})

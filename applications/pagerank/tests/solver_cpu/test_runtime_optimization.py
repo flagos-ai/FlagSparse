@@ -76,6 +76,31 @@ def test_optimized_strict_preserves_fixed_solution_and_reuses_output():
     assert new.phase_timings['fp64_checker_ms']>0
     assert new.phase_timings['formal_iteration_ms'] is None
 
+def test_topk_timer_stops_before_offline_full_vector_conversion(monkeypatch):
+    _, _, _, v, d, modes, checker = fixture(batch=2, names=('fp32',))
+    events = []
+    monitor = OptimizedRankingMonitor(RankingProtocol(k=2))
+    original = torch.Tensor.double
+
+    def after_output(timestamp):
+        assert timestamp > 0
+        assert monitor.extractions == 1
+        events.append("ready")
+
+    def record_double(tensor, *args, **kwargs):
+        if events and tensor.shape == v.shape:
+            events.append("scores")
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "double", record_double)
+    result = solve(initial_state=v, dangling=d, modes=modes, checker=checker, policy=FixedPolicy("fp32"),
+                   config=SolveConfig(max_iter=5, check_every=5), fixed_rounds=5, ranking_monitor=monitor,
+                   runtime=preset("topk"), on_ranking_ready=after_output)
+    assert events == ["ready", "scores"]
+    assert result.scores.dtype == torch.float64 and result.ranking_output["valid"]
+    assert result.runtime_counters["fp64_checker_calls"] == 0
+
+
 def test_on_demand_checks_and_profile_counts_are_real():
     _,_,_,v,d,modes,checker=fixture(batch=2,names=('fp64',))
     runtime=preset('controlled');runtime['profile_phases']=True
@@ -177,7 +202,9 @@ def test_real_optimized_cli_and_compact_storage(tmp_path,variant):
         '--output',str(out)])==0
     r=json.loads((out/'application.jsonl').read_text())
     assert r['ranking_quality']=='PASS' and r['rank_runtime']['engine']=='optimized'
-    assert r['rank_timing_contract']=='registered_query_device_materialization_v2'
+    assert r['rank_timing_contract']=='registered_query_to_host_topk_v3'
+    assert r['post_query_diagnostics_ms'] > 0
+    assert r['rank_query_wall_ms'] == pytest.approx(r['query_prepare_ms'] + r['rank_solve_wall_ms'])
     assert r['runtime_counters']['topk_cache_hits']>0
     assert r['query_cpu_materialization_ms']==0
     assert not list(out.rglob('*.npy')) and not (out/'bundle.zip').exists()

@@ -534,6 +534,16 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
             check(function("GetVersion", [_P, ctypes.POINTER(_I)])(handle, ctypes.byref(version)), "GetVersion")
             capability["vendor_version"] = version.value
             values, first, second = arrays
+            # DTK 25.04: hipsparseCreateCsr throws a C++ exception across
+            # ctypes on BF16. There is no status for check() to intercept.
+            if (hip and fmt == "csr" and not matrix and version.value == 300001
+                    and values.dtype == torch.bfloat16):
+                from flagsparse.sparse_operations._hcu import is_hcu_runtime
+                if is_hcu_runtime():
+                    capability.update(vendor_probe_stage="before_CreateCsr", vendor_status_code=None,
+                                      vendor_capability_source="hcu_known_descriptor_abort")
+                    raise NotImplementedError(
+                        "HCU hipSPARSE 300001: BF16 CSR SpMV disabled before hipsparseCreateCsr (SIGABRT)")
             if first.dtype not in index_types or second.dtype not in index_types:
                 raise ValueError("native sparse baseline requires int32/int64 indices")
             if fmt == "coo":
@@ -777,6 +787,11 @@ def _isolated_benchmark_worker(request, response):
 
     # Only load the private request written by the parent invocation.
     payload = torch.load(request, map_location="cpu", weights_only=False)
+    if payload.get("backend") == "rocm":
+        from flagsparse.sparse_operations._hcu import is_hcu_runtime
+        if is_hcu_runtime():
+            from tests.hipprof_utils import disable_worker_core_dumps
+            disable_worker_core_dumps()
     plan = None
     # Low-precision combinations accumulate in FP32. A regular HCU CSR
     # SpMV fallback can also request native FP64 scalars and descriptors.

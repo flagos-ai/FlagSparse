@@ -22,6 +22,58 @@ def caps(width=64, arch="gfx90a"):
     return policy.BackendCaps("rocm", arch, "hip", width, 1024, True, True, True)
 
 
+def test_hcu_graph_excludes_rebuilds_and_unsafe_eager_plans():
+    for alg in policy.list_algorithms("trans", backend="rocm"):
+        reason = policy.hcu_graph_skip_reason(alg, True)
+        assert bool(reason) == (alg not in ("csr_transpose_sharded_atomic", "csr_alpha_transpose_raw"))
+    for alg in ("row_split_reduce", "row_adaptive_split", "legacy_bucket_vector",
+                "csr_nnz_tile_reduce", "csr_alpha_merge_boundary_raw", "csr_alpha_bucket_raw",
+                "csr_alpha_adaptive_raw"):
+        assert policy.hcu_graph_skip_reason(alg, False)
+    for alg in (*policy.NONRAW_ALGORITHMS, policy.ALPHA_TLE_ALGORITHM, "csr_alpha_scalar_raw"):
+        assert policy.hcu_graph_skip_reason(alg, False) is None
+
+
+@pytest.mark.parametrize("alg,transpose", [
+    ("csr_alpha_scalar_raw", True), ("csr_alpha_merge_boundary_raw", False),
+])
+def test_external_hcu_capture_stops_before_unsafe_kernel(alg, transpose):
+    from tests.ci.test_spmv_csr_policy import runtime_namespace, runtime_tensor
+
+    env, p, kernels = runtime_namespace()
+    p.backend_caps = replace(caps(), compiler_backend="hcu")
+    p.alg = p.alg_requested = alg
+    p.transpose = transpose
+    env["torch"].cuda = SimpleNamespace(is_current_stream_capturing=lambda: True)
+    with pytest.raises(RuntimeError, match="HCU"):
+        env["flagsparse_spmv_csr_run"](p, runtime_tensor())
+    kernels.compute.assert_not_called()
+
+
+@pytest.mark.parametrize("hcu", [False, True])
+def test_csr_transpose_repeat_length_and_empty_rows(monkeypatch, hcu):
+    from tests.ci.test_hip_benchmark_metrics import load_functions
+    torch = pytest.importorskip("torch")
+    repeat = torch.repeat_interleave
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(kwargs)
+        return repeat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "repeat_interleave", observed)
+    name = "_transpose_csr_for_spmv"
+    fn = load_functions("src/flagsparse/sparse_operations/spmv_csr.py", [name], torch=torch,
+                        _gather_values=lambda a, order: a[order], _INDEX_LIMIT_INT32=2**31-1)[name]
+    data = torch.arange(5, dtype=torch.float32)
+    col = torch.tensor([1, 1, 3, 0, 3], dtype=torch.int32)
+    ptr = torch.tensor([0, 0, 3, 5], dtype=torch.int32)
+    v, c, p, shape = fn(data, col, ptr, (3, 4), hcu=hcu)
+    assert calls == ([{"output_size": 5}] if hcu else [{}])
+    assert shape == (4, 3) and v.tolist() == [3, 0, 1, 2, 4]
+    assert c.tolist() == [2, 1, 1, 1, 2] and p.tolist() == [0, 1, 3, 3, 5]
+
+
 def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch):
     from contextlib import nullcontext
     from tests.ci.test_hip_benchmark_metrics import load_functions

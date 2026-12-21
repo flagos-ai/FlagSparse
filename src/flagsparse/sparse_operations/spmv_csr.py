@@ -909,7 +909,7 @@ def _spmv_dtype_error_message():
     )
 
 
-def _transpose_csr_for_spmv(data, indices, indptr, shape, conjugate=False):
+def _transpose_csr_for_spmv(data, indices, indptr, shape, conjugate=False, *, hcu=False):
     n_rows, n_cols = int(shape[0]), int(shape[1])
     nnz = data.numel()
     device = data.device
@@ -924,9 +924,12 @@ def _transpose_csr_for_spmv(data, indices, indptr, shape, conjugate=False):
         )
 
     row_counts = indptr[1:] - indptr[:-1]
+    # A valid CSR has exactly nnz row IDs. Avoid a device scalar read to
+    # infer this length on HCU, where capture observed stale cumsum values.
     row_ids = torch.repeat_interleave(
         torch.arange(n_rows, dtype=torch.int64, device=device),
         row_counts.to(torch.int64),
+        **({"output_size": nnz} if hcu else {}),
     )
     col_ids = indices.to(torch.int64)
     order = torch.argsort(col_ids, stable=True)
@@ -1807,6 +1810,7 @@ def _spmv_execution_matrix(prepared):
         prepared.kernel_indptr,
         prepared.shape,
         conjugate=prepared.op == SPMV_OP_CONJ_TRANS,
+        hcu=_csr_config.is_hcu_caps(prepared.backend_caps),
     )
     execution = copy(prepared)
     execution.data = data
@@ -2110,6 +2114,10 @@ def flagsparse_spmv_csr_run(
     with _spmv_device_context(prepared.data.device):
         if prepared.alg is None:
             prepared = _configure_spmv_route(copy(prepared), "auto")
+        if prepared.backend_caps is not None and _csr_config.is_hcu_caps(prepared.backend_caps):
+            reason = _csr_config.hcu_graph_skip_reason(prepared.alg, prepared.transpose)
+            if reason and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(reason)
         if op is not None and _normalize_spmv_op(op) != prepared.op:
             raise ValueError("op does not match prepared.op")
         _csr_config.assert_route_match(

@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from . import collect_experiments as collector
 from .screen_matrices import DEFAULT_DATA_DIR
 from .source_snapshot import flagsparse_package
-from .update_variants import UPDATES, PRODUCT_CALLS, ablation_cases, parse_rounds, parse_updates
+from .update_variants import UPDATES, PRODUCT_CALLS, DELAYED, ablation_cases, parse_rounds, parse_updates
 
 
 GRAPHS = {
@@ -41,12 +41,22 @@ def parser():
     updates.add_argument("--plain", action="store_true", help="only original and skip, without Triton update")
     updates.add_argument("--rank-updates", help="explicit update list including original")
     p.add_argument("--fixed-rounds", help="extra independent query lengths and product benchmark")
+    p.add_argument("--scaled-study", action="store_true", help="keep only original FP32/64 at scale 1")
+    p.add_argument("--switch-pilot", metavar="A,B|fixed", help="scale 256, five strategies at A,B or just three fixed precisions")
     p.add_argument("--repeat", type=int, help="repetitions per case (default 5, smoke/pilot 1)")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--rank-runtime", choices=("controlled", "topk"), default="controlled")
     return p
 
 
 def stages(args):
+    if args.switch_pilot is not None:
+        from .switch_pilot import pilot_arms
+        if args.stage not in ("pilot", "pr", "ppr") or args.plain or args.scaled_study or args.rank_updates:
+            raise ValueError("--switch-pilot requires --stage pilot, pr or ppr without update overrides")
+        if args.switch_pilot != "fixed":
+            args.fixed_rounds = args.fixed_rounds or "45"
+        pilot_arms(args.switch_pilot, 5, 500, args.fixed_rounds)
     parse_rounds(args.fixed_rounds)
     updates = parse_updates(args.rank_updates if args.rank_updates is not None else
                             ("original,skip" if args.plain else ",".join(UPDATES)))
@@ -56,7 +66,7 @@ def stages(args):
     for stage in selected:
         smoke = stage == "smoke"
         pilot = args.stage == "pilot"
-        flags = ["--suite", "ranking", "--rank-ablation", "--rank-runtime", "controlled",
+        flags = ["--suite", "ranking", "--rank-ablation", "--rank-runtime", args.rank_runtime,
                  "--gpu-platform", "dcu", "--device", "cuda:0", "--expected-triton-version", "3.6",
                  "--stage", "gpu-smoke" if smoke else stage, "--output", str(args.output / stage),
                  "--spmv-alg", args.spmv_alg, "--spmm-alg", args.spmm_alg,
@@ -64,9 +74,13 @@ def stages(args):
                  "--scale", "256", "--max-iter", "500", "--check-every", "5", "--warmup", "2",
                  "--repeat", str(args.repeat or (1 if smoke or pilot else 5)), "--rank-k", "100",
                  "--rank-min-recall", "0.99", "--rank-min-ndcg", "0.99", "--rank-stable-checks", "3",
-                 "--rank-updates", ",".join(updates)]
+                 "--rank-updates", "original" if args.switch_pilot else ",".join(updates)]
+        if args.switch_pilot:
+            flags += ["--switch-pilot", args.switch_pilot]
         if args.fixed_rounds is not None:
             flags += ["--fixed-rounds", args.fixed_rounds]
+        if args.scaled_study:
+            flags.append("--scaled-study")
         if not smoke and args.manifest:
             flags += ["--manifest", str(args.manifest.expanduser().resolve())]
         elif not smoke:
@@ -101,9 +115,9 @@ def verify_run(cmd):
     width = 1 if operator == "spmv" else int(option("--batch-sizes"))
     graph, = json.loads((root / "graphs.json").read_text(encoding="utf-8"))
     expected = ablation_cases(PRECISIONS, option("--alg").split(","), option("--rank-updates").split(","),
-                              float(option("--scale")), graph["dangling_count"])
+                              float(option("--scale")), graph["dangling_count"], study="--scaled-study" in argv)
     budgets = parse_rounds(option("--fixed-rounds") if "--fixed-rounds" in argv else None)
-    expected = [(*case, n) for n in (None, *budgets) for case in expected]
+    expected = [(*case, n) for n in (None, *budgets) for case in expected if not n or case[2] not in DELAYED]
     bindings = list(read_lines(root / "backend.jsonl"))
     routes = {r["case_id"]: r for r in bindings}
     if len(routes) != len(expected) or len(bindings) != len(expected):
@@ -160,6 +174,7 @@ def overview(cases):
     for precision, winner in best.items():
         group = [c for c in cases if c["precision"] == precision]
         row = dict(graph=cases[0]["graph_id"], operator=cases[0]["operator"], precision=precision,
+                   delay_checks=cases[0].get("rank_update") in DELAYED,
                    fixed_rounds=cases[0].get("fixed_rounds"),
                    eligible=sum(c["eligible"] for c in group), total=len(group))
         for key in ("algorithm", "rank_update", "scale", "case_id", "median_rank_query_ms",
@@ -180,6 +195,8 @@ def timing_rows(cases):
             "graph_id", "operator", "algorithm", "rank_update", "precision", "scale", "fixed_rounds",
             "eligible", "passed", "expected", "worst_recall_tie_at_k", "worst_ndcg_ref_at_k",
             "observed_iterations", "observed_product_ms", "observed_propagation_ms", "observed_step_ms",
+            "observed_skipped_state_writes", "observed_rank_observations", "observed_fp64_checker_calls",
+            "observed_topk_extractions", "dangling_count", "false_stop_query_count",
             "observed_prepare_ms", "observed_check_ms", "observed_confirm_ms", "observed_output_ms", "observed_query_ms",
             "vs_same_scale_fp32", "vs_original_fp32", "vs_fp64", "vs_unscaled", "case_id")}
         row["mode"] = "fixed" if c.get("fixed_rounds") else "online"
@@ -211,7 +228,7 @@ def audit(stage):
                 print(f"{cmd['id']}: {len(pending)} configurations, {missed} solves below ranking criteria")
             elif cmd["effective_exit_code"] != 0:
                 raise ValueError(f"exit={cmd['effective_exit_code']}")
-            elif cmd["kind"] == "gpu_pytest" and "fused" in stage.rank_updates.split(","):
+            elif cmd["kind"] == "gpu_pytest" and {"fused", "combined", "stream", "stream_late"}.intersection(stage.rank_updates.split(",")):
                 tests = ET.parse(cmd["junit"]).findall(".//testcase")
                 fused = [t for t in tests if "test_fused_update" in t.get("classname", "")]
                 if not fused or any(t.find("skipped") is not None for t in fused):
@@ -226,7 +243,10 @@ def audit(stage):
                     raise ValueError("ranking passed but timing or repeat evidence is invalid")
                 for n in (None, *parse_rounds(stage.fixed_rounds)):
                     group = [c for c in cases if c.get("fixed_rounds") == n]
-                    rows.extend(overview(group))
+                    for delayed in (False, True):
+                        cohort = [c for c in group if (c["rank_update"] in DELAYED) == delayed]
+                        if cohort:
+                            rows.extend(overview(cohort))
                     if stage.fixed_rounds:
                         timings.extend(timing_rows(group))
                 pending = None
@@ -300,7 +320,13 @@ def main(argv=None):
         code = collector.collect(job)
         if code == 130:
             return code
-        state = "PLANNED" if args.dry_run else audit(job)
+        if args.dry_run:
+            state = "PLANNED"
+        elif args.switch_pilot:
+            from .switch_pilot import audit_pilot
+            state = audit_pilot(job)
+        else:
+            state = audit(job)
         status[job.stage] = state
         (args.output / "status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
         print(f"{job.stage}: {state}", flush=True)

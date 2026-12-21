@@ -2191,6 +2191,8 @@ def _profile_worker(payload_path):
     hipprof = payload.get("hipprof", False)
     if hipprof:
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
+        from tests.hipprof_utils import disable_worker_core_dumps
+        disable_worker_core_dumps()
         if not getattr(torch.version, "hip", None) or not is_hcu_runtime() or not torch.cuda.is_available():
             raise RuntimeError("hipprof worker requires HCU HIP")
     elif getattr(torch.version, "hip", None) or not torch.cuda.is_available():
@@ -2203,7 +2205,8 @@ def _profile_worker(payload_path):
     if hipprof and payload.get("dispatch") == "hipsparse_dispatch":
         from tests.hcu_dispatch import vendor_study
         vendor_study(arrays, payload["shape"], payload["op"], rhs, out,
-                     lambda report: _write_benchmark_state(payload["diagnostics_path"], report))
+                     lambda report: _write_benchmark_state(payload["diagnostics_path"], report),
+                     alg=payload["alg"])
         return
     module = importlib.import_module("flagsparse.sparse_operations." + payload["operator"])
     prepare = getattr(module, "prepare_" + payload["operator"] + ("_route" if payload["operator"].startswith("spmm") else ""))

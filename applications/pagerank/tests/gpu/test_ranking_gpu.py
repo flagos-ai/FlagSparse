@@ -30,7 +30,8 @@ def test_real_gpu_runtime_variants(tmp_path, runtime, operator, adaptive):
     assert main(arguments(out, operator) + ["--rank-runtime", runtime, *flags]) == 0
     row, = rows(out / "application.jsonl")
     assert row["ranking_quality"] == "PASS" and row["execution_status"] == "OK"
-    assert row["rank_timing_contract"] == "registered_query_device_materialization_v2"
+    assert row["rank_timing_contract"] == "registered_query_to_host_topk_v3"
+    assert row["post_query_diagnostics_ms"] > 0
     assert row["runtime_counters"]["topk_cache_hits"] > 0
     assert row["phase_timings"]["fp64_checker_ms"] > 0
     assert row["rank_query_wall_ms"] >= row["rank_solve_wall_ms"] > 0
@@ -81,7 +82,7 @@ def check_application(out, row, operator):
     assert all(quality == "PASS" for quality in row["ranking_quality_by_column"])
     assert all(value >= .99 for value in row["recall_tie_at_k_by_column"])
     assert all(value >= .99 for value in row["ndcg_ref_at_k_by_column"])
-    assert row["rank_timing_contract"] == "query_materialization_to_host_topk_v1"
+    assert row["rank_timing_contract"] == "query_materialization_to_host_topk_v3"
     assert row["rank_query_wall_ms"] >= row["rank_solve_wall_ms"] > 0
     assert row["rank_output_ms"] > 0 and row["rank_check_ms"] > 0
     assert all(name and name != "unknown" for name in row["resolved_algorithms"].values())

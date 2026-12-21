@@ -41,3 +41,35 @@ def test_fused_step(precision, shape, sinks):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             torch.testing.assert_close(fused.rhs, expected.to(fused.rhs.dtype), rtol=0, atol=0)
             state = actual
+
+
+@pytest.mark.parametrize("precision", ["fp16_fp16", "fp16_fp32", "fp32", "fp64"])
+@pytest.mark.parametrize("sinks", [False, True])
+def test_stream_restarts_with_poisoned_buffers(precision, sinks):
+    spec = PRECISIONS[precision]
+    v = torch.arange(1, 274, device="cuda", dtype=getattr(torch, spec.state_dtype))
+    v = v / v.sum()
+    def mode():
+        return Mode(spec, IdentityProduct(), v.to(getattr(torch, spec.storage_dtype)).clone(),
+                    v.to(getattr(torch, spec.output_dtype)).clone(), v)
+    plain, fast = mode(), mode()
+    d = torch.zeros_like(v, dtype=torch.bool)
+    d[::17] = sinks
+    cfg = SolveConfig(scale=256)
+    update = Update("stream", fast, d, cfg, dangling_count=int(d.sum().item()))
+    for initial in (v, v.flip(0)):
+        fast.rhs.fill_(float("nan"))
+        actual = expected = initial * cfg.scale
+        for i in range(1, 12):
+            expected = iteration_step(expected, torch.empty_like(v), plain, d, alpha=cfg.alpha, scale=cfg.scale)
+            target = torch.full_like(v, float("nan"))
+            observe = i in (5, 10, 11)
+            update.step(actual, target, i == 1, need_state=observe)
+            actual = target
+            if observe or sinks or update.direct:
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            else:
+                assert actual.isnan().all()
+            if not update.direct:
+                torch.testing.assert_close(fast.rhs, expected.to(fast.rhs.dtype), rtol=0, atol=0)
+        assert update.skipped_state_writes == (0 if sinks or update.direct else 8)

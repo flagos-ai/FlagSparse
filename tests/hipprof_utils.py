@@ -10,6 +10,14 @@ import re
 import shutil
 
 
+def disable_worker_core_dumps():
+    """Bound disk use in this isolated Linux worker only. Preserve the exit signal and logs."""
+    if os.name == "posix":
+        import resource
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+
+
 def find_hipprof():
     if os.environ.get("HIPPROF_BIN"):
         return shutil.which(os.environ["HIPPROF_BIN"])

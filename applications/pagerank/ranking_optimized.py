@@ -8,7 +8,7 @@ import math
 import time
 
 from .ranking import candidate_mask_identity, normalize_excluded
-from .ranking_runtime import RankingMonitor, _sync
+from .ranking_runtime import RankingMonitor
 
 
 class OptimizedRankingMonitor(RankingMonitor):
@@ -38,7 +38,7 @@ class OptimizedRankingMonitor(RankingMonitor):
         if key in self._cache:
             self.cache_hits += 1
             return dict(self._cache[key][1], transfer_ms=0.0, selection_ms=0.0, cache_reused=True)
-        _sync(state)
+        self._phase_sync(state)
         start = time.perf_counter()
         n, b = values.shape
         excluded = normalize_excluded(self.excluded_nodes, n, b, enabled=self.protocol.exclude_seeds)
@@ -74,13 +74,13 @@ class OptimizedRankingMonitor(RankingMonitor):
             order = torch.argsort(vals, dim=0, descending=True, stable=True)
             ids = ids.gather(0,order)
             vals = values.gather(0,ids.clamp(max=n-1)).double()/scale
-            _sync(state)
+            self._phase_sync(state)
             selection_ms = (time.perf_counter()-start)*1000
             transfer = time.perf_counter()
             raw_ids = ids.T.cpu().tolist()
             raw_scores = vals.T.cpu().tolist()
             flags = torch.stack((valid,finite)).cpu().tolist()
-            _sync(state)
+            self._phase_sync(state)
             k = min(self.protocol.k,counts[0])
             result = dict(ids=[v[:k] if ok else [] for v,ok in zip(raw_ids,flags[0])],
                 scores=[v[:k] if ok else [] for v,ok in zip(raw_scores,flags[0])],
@@ -88,7 +88,7 @@ class OptimizedRankingMonitor(RankingMonitor):
                 boundary_scores=[v[k-1] if ok else None for v,ok in zip(raw_scores,flags[0])],
                 valid=all(flags[0]),finite=all(flags[1]),valid_by_column=flags[0],finite_by_column=flags[1],
                 candidate_counts=counts,k_effective_by_column=[k]*b,
-                candidate_mask_hash=candidate_mask_identity(n,excluded),selection_ms=selection_ms,
+                candidate_mask_hash=self.registered_mask_hash or candidate_mask_identity(n,excluded),selection_ms=selection_ms,
                 transfer_ms=(time.perf_counter()-transfer)*1000,
                 algorithm="batched_topk_stable_boundary_ties",full_state_transferred=False)
         self.extractions += 1
@@ -133,7 +133,7 @@ class OptimizedRankingMonitor(RankingMonitor):
     def observe(self,state,*,iteration,scale=1.0,checker=None,reference=None):
         # The base observer retains strict behavior and uses cached extraction.
         # Quality stability uses only previous/current local rankings, never an oracle.
-        _sync(state)
+        self._phase_sync(state)
         observe_start = time.perf_counter()
         self._cache_targets.add(id(state))
         output = self.extract(state,scale=scale)

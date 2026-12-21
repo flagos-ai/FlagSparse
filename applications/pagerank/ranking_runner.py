@@ -16,13 +16,16 @@ from pathlib import Path
 from .results import append_jsonl, identity, write_json
 
 
-RANK_TIMING_CONTRACT = "query_materialization_to_host_topk_v1"
+RANK_TIMING_CONTRACT = "query_materialization_to_host_topk_v3"
+PRIMARY_TIMING_CONTRACT = "registered_query_to_host_topk_v4"
 STOP_RULE = "three_or_configured_noninitial_exact_lists_then_fp64_step_v1"
 
 
 def protocol_identity(cfg):
+    topk = (cfg.get("rank_runtime") or {}).get("check_policy") == "topk"
     return identity({"ranking": cfg["ranking"], "check_every": cfg["check_every"],
-                     "stop_rule": STOP_RULE, "confirmation": "same_state_fp64_step_probe_only",
+                     "stop_rule": "local_topk_v1" if topk else STOP_RULE,
+                     "confirmation": "none" if topk else "same_state_fp64_step_probe_only",
                      "metric": "tie_recall_linear_gain_ndcg_v1",
                      "runtime": cfg.get("rank_runtime")})
 
@@ -107,7 +110,7 @@ def _product_sample(mode, initial, scale, calls):
 
 
 def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_record,
-                     out_dir, save_scores, *, artifact_root=None):
+                     out_dir, save_scores, *, artifact_root=None, backend_override=None):
     import numpy as np
     import torch
     from .benchmark import (_backend, _bind_mode, _checker, _environment, _policy, queries_for)
@@ -122,9 +125,15 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
     from .reference import check_original_residual, compare_solution
 
     runtime = cfg['rank_runtime']
-    compact = "rank_update" in base_record
+    compact = "rank_update" in base_record or "pilot_arm" in base_record
     variant = base_record.get("rank_update", "original")
-    timing_contract = RANK_TIMING_CONTRACT if runtime['preparation']=='legacy' else 'registered_query_device_materialization_v2'
+    from .update_variants import DELAYED
+    delayed = variant in DELAYED
+    timing_contract = RANK_TIMING_CONTRACT if runtime['preparation']=='legacy' else 'registered_query_to_host_topk_v3'
+    primary = (compact and runtime['engine'] == 'optimized' and runtime['preparation'] == 'compact'
+               and runtime['check_policy'] in ('topk', 'on_demand') and not runtime['profile_phases'])
+    if primary:
+        timing_contract = PRIMARY_TIMING_CONTRACT
     budget = base_record.get("fixed_rounds")
     if budget is not None:
         timing_contract += "_fixed_rounds_v1"
@@ -136,11 +145,16 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
             stop_rule=runtime['stop_rule'],confirm_backoff=runtime['confirm_backoff'])
     else:
         make_monitor = lambda: RankingMonitor(protocol,excluded_nodes=excluded)
-    backend, policy = _backend(cfg), _policy(cfg, precision)
+    backend = _backend(cfg) if backend_override is None else backend_override
+    policy = _policy(cfg, precision)
     adaptive = isinstance(policy, AdaptivePolicy)
     protocol = RankingProtocol(**cfg["ranking"])
     sc = solve_config(cfg, graph.n)
     excluded = excluded_indices(graph, queries, protocol)
+    if primary:
+        from .ranking import normalize_excluded, candidate_mask_identity
+        registered_mask = candidate_mask_identity(graph.n, normalize_excluded(
+            excluded, graph.n, base_record['batch_size'], enabled=protocol.exclude_seeds))
     candidate_hash = identity({"n": graph.n, "excluded": excluded})
     reference_id = identity({"graph": graph.graph_hash, "query": queries.input_hash,
                              "alpha": sc.alpha, "reference": cfg["reference"]})
@@ -181,11 +195,18 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         from .adaptive import iteration_step
         # Give every arm one complete warmup, including the actual update specialization.
         warm = initial.to(modes[precision].personalization.dtype) * sc.scale
-        if variant == "original":
-            iteration_step(warm, torch.empty_like(warm), modes[precision], dangling, alpha=sc.alpha, scale=sc.scale)
+        if primary and not make_monitor().extract(warm, scale=sc.scale)["valid"]:
+            raise ValueError("invalid registered scaled initial ranking state")
+        if variant in ("original", "late"):
+            for prepared in modes.values():
+                probe = warm.to(prepared.personalization.dtype)
+                iteration_step(probe, torch.empty_like(probe), prepared, dangling, alpha=sc.alpha, scale=sc.scale)
+            del probe
         else:
             update = Update(variant, modes[precision], dangling, sc, dangling_count=base_record["dangling_count"])
             update.step(warm, torch.empty_like(warm), True)
+            if update.stream and update.skip and not update.direct:
+                update.step(warm, torch.empty_like(warm), True, need_state=False)
         del warm
     checker, check_product = _checker(backend, graph, queries, cfg)
     checker.evaluate(initial)
@@ -198,10 +219,19 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
     if runtime['preparation']=='compact':
         from .query_runtime import QueryRuntime
         query_runtime = QueryRuntime(graph,queries,cfg,backend.device)
+        if primary:
+            # Preflight the actual registered descriptor once. Materialization
+            # of a fresh request still runs inside every query.
+            x0, v0, _ = query_runtime.materialize(measure=False)
+            v_ref = torch.as_tensor(np.array(queries.V64, copy=True), device=backend.device)
+            if not torch.equal(initial, x0) or not torch.equal(v_ref, v0):
+                raise RuntimeError("registered request differs from the verified input")
+            del x0, v0, v_ref
     backend.synchronize()
     setup_ms = (time.perf_counter() - setup_start) * 1000
     environment = _environment(backend)
     comparison_key = identity({
+        "delay_checks": delayed,
         "goal": "ranking", "protocol": rank_protocol_id, "candidates": candidate_hash,
         "graph": graph.graph_hash, "queries": queries.input_hash, "alpha": sc.alpha,
         "reference_id": reference_id, "max_iter": sc.max_iter, "check_every": sc.check_every,
@@ -239,6 +269,11 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         if torch.device(backend.device).type == "cuda":
             torch.cuda.reset_peak_memory_stats(backend.device)
         backend.synchronize()
+        events, ready_at = [], []
+        if primary:
+            monitor = make_monitor()
+            monitor.primary_query = True
+            monitor.registered_mask_hash = registered_mask
         query_start = time.perf_counter()
         materialize_start = time.perf_counter()
         if query_runtime is None:
@@ -253,7 +288,7 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
             query_device_ms = (time.perf_counter()-upload_start)*1000
         else:
             request = queries
-            initial,v64,query_device_ms = query_runtime.materialize()
+            initial,v64,query_device_ms = query_runtime.materialize(measure=not primary)
             query_cpu_ms = 0.0  # registered descriptor; no dense hashing online
         bind_start = time.perf_counter()
         for mode in modes.values():
@@ -261,19 +296,24 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
         checker = prepared_checker if query_runtime is not None else (
             CPUResidualChecker(graph,request,sc.alpha) if check_product is None else
             TorchResidualChecker(check_product,v64,dangling,sc.alpha))
-        monitor = make_monitor()
-        backend.synchronize()
-        query_bind_ms = (time.perf_counter()-bind_start)*1000
+        if not primary:
+            monitor = make_monitor()
+            backend.synchronize()
+        query_bind_ms = None if primary else (time.perf_counter()-bind_start)*1000
         solve_start = time.perf_counter()
         prepare_ms = (solve_start - query_start) * 1000
-        events = []
         try:
             result = solve(initial_state=initial, dangling=dangling, modes=modes, checker=checker,
-                           fixed_rounds=budget,
+                           fixed_rounds=budget, delay_checks=delayed,
+                           on_ranking_ready=ready_at.append,
                            policy=policy, config=sc, ranking_monitor=monitor, runtime=runtime, update=update,
                            event_sink=None if compact else lambda kind, point: events.append((kind, point)))
             backend.synchronize()
-            solve_end = time.perf_counter()
+            audit_ready = time.perf_counter()
+            if len(ready_at) != int(result.ranking_output is not None):
+                raise RuntimeError("missing or duplicate Top-K completion timestamp")
+            # Failed runs without a ranking output retain the diagnostic duration.
+            solve_end = ready_at[0] if ready_at else audit_ready
             wall_ms, query_ms = (solve_end - solve_start) * 1000, (solve_end - query_start) * 1000
         finally:
             for kind, point in events:
@@ -305,7 +345,10 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
                    ranking_quality=rank["ranking_quality"], ranking_protocol_id=rank_protocol_id,
                    ranking_protocol=asdict(protocol), candidate_mask_hash=candidate_hash,
                    reference_id=reference_id, reference_artifact=os.path.relpath(reference_path, out_dir),
-                   ranking_stop_rule_id=identity({"rule": STOP_RULE if budget is None else {"fixed_rounds": budget},
+                   delay_checks=delayed,
+                   ranking_stop_rule_id=identity({"rule": ({"fixed_rounds": budget} if budget else
+                                                 "local_topk_v1" if runtime["check_policy"] == "topk" else STOP_RULE),
+                                                  "delay_checks": delayed,
                                                   "protocol": rank_protocol_id}),
                    rank_timing_contract=timing_contract, rank_runtime=runtime,
                    phase_timings=result.phase_timings, runtime_counters=result.runtime_counters,
@@ -323,6 +366,22 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
                    switches=result.switches, **quality)
         for name in ("recall_tie_at_k_by_column", "ndcg_ref_at_k_by_column", "ranking_quality_by_column"):
             row[name] = rank.get(name, [])
+        if primary:
+            row["initial_check_in_setup"] = True
+            # Without internal device fences a host stopwatch can attribute pending
+            # work to the next phase. Only the complete query and the independently
+            # bounded fixed iteration block are valid device-complete durations.
+            row["host_prepare_submit_ms"] = prepare_ms
+            row["query_prepare_ms"] = row["rank_check_ms"] = None
+            if budget:
+                row["rank_check_ms"] = 0.0
+            row["output_transfer_ms"] = None
+            for key in ("fp64_checker_ms", "checker_inside_confirmation_ms",
+                        "ranking_confirm_exclusive_ms", "ranking_observe_ms"):
+                row["phase_timings"][key] = None
+        row["first_stable_iteration"] = next((point["iteration"] for point in result.ranking_trace
+                                              if point["valid"] and all(point["stable_by_column"])), None)
+        row["ranking_checkpoints"] = len(result.ranking_trace)
         if not compact:
             row["ranking_by_column"] = rank.get("by_column", [])
         else:
@@ -374,6 +433,7 @@ def run_ranking_case(graph, queries, cfg, precision, algorithm, reference, base_
             directory = out_dir / "solutions"
             directory.mkdir(exist_ok=True)
             np.save(directory / f"{row['case_id']}_{repeat}.npy", scores, allow_pickle=False)
+        row["post_query_diagnostics_ms"] = (audit_ready - solve_end) * 1000
         row["offline_verify_ms"] = (time.perf_counter() - verify_start)*1000
         if base_record.get("product_calls_per_sample"):
             with torch.no_grad():

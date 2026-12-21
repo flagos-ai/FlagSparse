@@ -22,11 +22,12 @@ class QueryRuntime:
                                  for s in queries.seed_nodes]
         self.n = graph.n
 
-    def materialize(self):
+    def materialize(self, *, measure=True):
         import torch
         from .adaptive import synchronize
-        synchronize(self.device)
-        start=time.perf_counter()
+        if measure:
+            synchronize(self.device)
+            start=time.perf_counter()
         kind=self.cfg['personalization']['kind']
         if self.seed_indices is not None:
             self.v.zero_()
@@ -52,5 +53,7 @@ class QueryRuntime:
             self.initial.fill_(1./self.n)
         else:
             self.initial.copy_(torch.tensor(self.queries.initial64,device=self.device,dtype=torch.float64))
+        if not measure:
+            return self.initial, self.v, None
         synchronize(self.device)
         return self.initial,self.v,(time.perf_counter()-start)*1000

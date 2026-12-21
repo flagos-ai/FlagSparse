@@ -10,6 +10,7 @@ PRESETS = {
     "controlled": dict(LEGACY,engine="optimized",preparation="compact",stop_rule="quality",
                        check_policy="on_demand",confirm_backoff=4,search_budget=True),
 }
+PRESETS["topk"] = dict(PRESETS["controlled"], check_policy="topk")
 
 def preset(name):
     return deepcopy(PRESETS[name])
@@ -18,7 +19,7 @@ def validate(options):
     if not isinstance(options,dict) or set(options)!=set(LEGACY):
         raise ValueError("invalid rank_runtime fields")
     for key,allowed in dict(engine={'legacy','optimized'},preparation={'legacy','compact'},
-                            stop_rule={'strict','quality'},check_policy={'periodic','on_demand'}).items():
+                            stop_rule={'strict','quality'},check_policy={'periodic','on_demand','topk'}).items():
         if options[key] not in allowed:
             raise ValueError(f"invalid rank_runtime.{key}")
     for key in ('confirm_backoff','search_horizon'):

@@ -18,6 +18,15 @@ def _sync(tensor):
 
 
 class RankingMonitor:
+    # Registered performance runs use the enclosing query clock. The ordinary
+    # diagnostic path still fences individual phases for attribution.
+    primary_query = False
+    registered_mask_hash = None
+
+    def _phase_sync(self, tensor):
+        if not self.primary_query:
+            _sync(tensor)
+
     def __init__(self, protocol=None, excluded_nodes=None):
         self.protocol = RankingProtocol() if protocol is None else RankingProtocol(**protocol) if isinstance(protocol, dict) else protocol
         if not isinstance(self.protocol, RankingProtocol):
@@ -54,7 +63,7 @@ class RankingMonitor:
         values = self._validate(state, scale)
         n, columns = values.shape
         excluded = normalize_excluded(self.excluded_nodes, n, columns, enabled=self.protocol.exclude_seeds)
-        _sync(state)
+        self._phase_sync(state)
         start = time.perf_counter()
         with torch.no_grad():
             mass = values.sum(dim=0, dtype=torch.float64) / scale
@@ -85,12 +94,12 @@ class RankingMonitor:
                 indices = indices[order]
                 picked_ids.append(indices)
                 picked_scores.append(values[indices, col].double() / scale)
-            _sync(state)
+            self._phase_sync(state)
             selection_ms = (time.perf_counter() - start) * 1000
             transfer_start = time.perf_counter()
             raw_ids = [ids.cpu().tolist() for ids in picked_ids]
             raw_scores = [scores.cpu().tolist() for scores in picked_scores]
-            _sync(state)
+            self._phase_sync(state)
             transfer_ms = (time.perf_counter() - transfer_start) * 1000
         ids, scores, gaps, boundary = [], [], [], []
         for col in range(columns):
@@ -104,7 +113,7 @@ class RankingMonitor:
                     valid_by_column=[bool(v) for v in valid_columns],
                     finite_by_column=[bool(v) for v in finite_columns], candidate_counts=counts,
                     k_effective_by_column=[min(self.protocol.k, c) for c in counts],
-                    candidate_mask_hash=candidate_mask_identity(n, excluded),
+                    candidate_mask_hash=self.registered_mask_hash or candidate_mask_identity(n, excluded),
                     selection_ms=selection_ms, transfer_ms=transfer_ms,
                     algorithm="device_topk_threshold_stable_ties", full_state_transferred=False)
 
@@ -119,7 +128,7 @@ class RankingMonitor:
         reference_values = self._validate(reference, 1.0)
         if candidate_values.shape != reference_values.shape or candidate.device != reference.device:
             raise ValueError("candidate and reference must have matching shape/device")
-        _sync(candidate)
+        self._phase_sync(candidate)
         start = time.perf_counter()
         output = self.extract(candidate, scale=scale)
         ref = self.extract(reference, scale=1.0)
@@ -149,7 +158,7 @@ class RankingMonitor:
             recalls.append(recall)
             ndcgs.append(ndcg)
             feasible.append(ndcg is not None and recall >= self.protocol.min_recall and ndcg >= self.protocol.min_ndcg)
-        _sync(candidate)
+        self._phase_sync(candidate)
         return dict(feasible=all(feasible), feasible_by_column=feasible,
                     recall_tie_at_k_by_column=recalls, ndcg_ref_at_k_by_column=ndcgs,
                     recall_by_column=recalls, ndcg_by_column=ndcgs,
@@ -168,7 +177,7 @@ class RankingMonitor:
             raise ValueError("ranking checkpoint iteration must be a nonnegative integer")
         if self._last_iteration is not None and iteration <= self._last_iteration:
             raise ValueError("ranking checkpoint iterations must increase; reset between solves")
-        _sync(state)
+        self._phase_sync(state)
         start = time.perf_counter()
         output = self.extract(state, scale=scale)
         columns = len(output["ids"])
@@ -191,8 +200,9 @@ class RankingMonitor:
         check_ms = (time.perf_counter() - start) * 1000
         confirm_ms, confirmed, comparison = 0.0, [None] * columns, None
         reference_reused = False
-        if output["valid"] and iteration > 0 and all(stable):
-            _sync(state)
+        require_confirmation = getattr(self, "require_confirmation", True)
+        if require_confirmation and output["valid"] and iteration > 0 and all(stable):
+            self._phase_sync(state)
             confirm_start = time.perf_counter()
             reference_reused = reference is not None
             if reference is None:
@@ -201,9 +211,9 @@ class RankingMonitor:
                 reference = checker.reference_step(state, scale=scale)
             comparison = self.compare_step(state, reference, scale=scale)
             confirmed = comparison["feasible_by_column"]
-            _sync(state)
+            self._phase_sync(state)
             confirm_ms = (time.perf_counter() - confirm_start) * 1000
-        ready = output["valid"] and all(stable) and all(v is True for v in confirmed)
+        ready = output["valid"] and all(stable) and (not require_confirmation or all(v is True for v in confirmed))
         self.total_check_ms += check_ms
         self.total_confirm_ms += confirm_ms
         checkpoint = dict(iteration=iteration, valid=output["valid"], finite=output["finite"],

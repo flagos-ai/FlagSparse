@@ -49,15 +49,17 @@ def _host_profile(fn, count=40):
     return dict(calls=count, functions=sorted(records, key=lambda r: -r["self_us"]))
 
 
-def vendor_study(arrays, shape, op, rhs, out, save):
+def vendor_study(arrays, shape, op, rhs, out, save, *, alg):
     """Native hipSPARSE on an identical private snapshot, outside hipprof."""
     from flagsparse.sparse_operations._spmv_csr_benchmark import golden_csr
+    from flagsparse.sparse_operations._spmv_csr_config import hcu_graph_skip_reason
     from tests.cusparse_generic_baseline import prepare_spmv
 
     reference = golden_csr(*arrays, rhs, shape, op).to(rhs.device)
     plan = prepare_spmv("csr", arrays, shape, rhs, out, op, rhs.dtype, backend="rocm")
     try:
-        _measure(plan.run, rhs, out, reference, save, {}, True, "hipsparse")
+        _measure(plan.run, rhs, out, reference, save, {}, True, "hipsparse",
+                 hcu_graph_skip_reason(alg, op != "non"))
     finally:
         plan.close()
 
@@ -91,10 +93,11 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
         controls["generic"] = lambda: run.__wrapped__(prepared, rhs, **fixed)
     if "out" not in kwargs:
         controls["public_allocating"] = lambda: run(prepared, rhs, **kwargs)
-    _measure(public, rhs, out, reference, save, controls, "out" in kwargs, "flagsparse")
+    reason = module._csr_config.hcu_graph_skip_reason(prepared.alg, prepared.transpose)
+    _measure(public, rhs, out, reference, save, controls, "out" in kwargs, "flagsparse", reason)
 
 
-def _measure(public, rhs, out, reference, save, controls, reused, provider):
+def _measure(public, rhs, out, reference, save, controls, reused, provider, graph_skip_reason):
     """Both providers use one stream, fixed output, the same samples and one op per graph."""
     import torch
     from tests.pytest.accuracy_utils import close_tolerances
@@ -127,6 +130,10 @@ def _measure(public, rhs, out, reference, save, controls, reused, provider):
             report[name] = _sample(cuda, fn)
         report["host_profile"] = _host_profile(public)
         cuda.synchronize(rhs.device)
+        if graph_skip_reason:
+            report.update(status="PROFILE_OK", graph_status="skipped", graph_reason=graph_skip_reason)
+            save(report)
+            return
         report.update(status="PROFILE_OK", graph_status="capture_pending")
         save(report)  # retain ordinary measurements even if the HIP graph process aborts
         try:

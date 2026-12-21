@@ -304,6 +304,20 @@ def is_hcu_caps(caps):
             and getattr(caps, "compiler_backend", "unknown") == "hcu")
 
 
+def hcu_graph_skip_reason(alg, transpose):
+    """Capture eligibility only. Eager execution and hipprof remain available."""
+    if transpose:
+        if alg in ("csr_transpose_sharded_atomic", "csr_alpha_transpose_raw"):
+            return None
+        return "HCU CSR transpose rebuild requires device-dependent metadata during capture"
+    if alg == "csr_alpha_merge_boundary_raw":
+        return "HCU merge boundary scratch initialization is unsafe on HIP graph replay"
+    if alg in ("legacy_bucket_vector", "row_split_reduce", "row_adaptive_split",
+               "csr_nnz_tile_reduce", "csr_alpha_adaptive_raw", "csr_alpha_bucket_raw"):
+        return "HCU row or segment plan has data-dependent sizes during capture"
+    return None
+
+
 def _hcu_default_warps(caps, tile_elements, preferred, legal):
     if not is_hcu_caps(caps):
         return max((w for w in legal if w <= preferred), default=min(legal))

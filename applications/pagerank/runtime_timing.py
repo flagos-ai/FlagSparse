@@ -3,12 +3,16 @@ from .adaptive import measure_ms
 
 
 class TimedChecker:
-    def __init__(self, checker, device):
+    def __init__(self, checker, device, *, measure=True):
+        self.measure = measure
         self.checker,self.device=checker,device
         self.ms=0.0
         self.calls=0
 
     def _call(self,name,*args,**kwargs):
+        if not self.measure:
+            self.calls += 1
+            return getattr(self.checker, name)(*args, **kwargs)
         result,ms=measure_ms(lambda:getattr(self.checker,name)(*args,**kwargs),self.device)
         self.ms+=ms
         self.calls+=1

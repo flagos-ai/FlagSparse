@@ -52,7 +52,7 @@ def parser():
         p.add_argument("--alpha", type=float)
         p.add_argument("--epsilon", type=float)
         p.add_argument("--goal", choices=["numerical", "ranking"])
-        p.add_argument("--rank-runtime", choices=["legacy", "optimized", "controlled"])
+        p.add_argument("--rank-runtime", choices=["legacy", "optimized", "controlled", "topk"])
         p.add_argument("--profile-phases", action="store_true")
         p.add_argument("--rank-k", type=int)
         p.add_argument("--rank-min-recall", type=float)
@@ -69,6 +69,8 @@ def parser():
         p.add_argument("--rank-ablation", action="store_true",
                        help="compact fixed ranking sweep: compare scale 1 and --scale (default 256)")
         p.add_argument("--rank-updates", help="ablation variants, including original")
+        p.add_argument("--scaled-study", action="store_true", help="only original FP32 and FP64 at scale 1")
+        p.add_argument("--switch-pilot", metavar="A,B|fixed", help="scaled five strategies at A,B or just three fixed precisions")
         p.add_argument("--fixed-rounds", help="also benchmark independent fixed-length queries, e.g. 10,20,30,45,60")
         p.add_argument("--start-precision", choices=list(PRECISIONS))
         p.add_argument("--switches", help="e.g. 10:fp32,40:fp64; completed iterations before switch")
@@ -112,9 +114,17 @@ def parser():
 
 def configuration(args):
     overrides = {}
+    if args.switch_pilot is not None:
+        if (not args.rank_ablation or args.scaled_study or args.rank_updates not in (None, "original")
+                or args.switches or args.start_precision or args.policy or args.precisions):
+            raise ValueError("--switch-pilot requires --rank-ablation and provides its own policies and precisions")
+        args.rank_updates = "original"
+        args.precisions = "fp32,fp16_fp32,fp16_fp16"
+        if args.switch_pilot != "fixed":
+            args.fixed_rounds = args.fixed_rounds or "45"
     if args.fixed_rounds is not None and not args.rank_ablation:
         raise ValueError("--fixed-rounds requires --rank-ablation")
-    if args.rank_updates is not None and not args.rank_ablation:
+    if (args.rank_updates is not None or args.scaled_study) and not args.rank_ablation:
         raise ValueError("--rank-updates requires --rank-ablation")
     if args.rank_ablation:
         from .update_variants import parse_updates
@@ -226,6 +236,11 @@ def configuration(args):
     if args.graph_ids:
         overrides["graph_ids"] = args.graph_ids.split(",")
     cfg = load_config(args.config, overrides)
+    if args.switch_pilot is not None:
+        from .switch_pilot import pilot_arms
+        pilot_arms(args.switch_pilot, cfg["check_every"], cfg["max_iter"], args.fixed_rounds)
+        if float(args.scale) != 256 or cfg["rank_runtime"]["profile_phases"]:
+            raise ValueError("switch pilot requires scale 256 and uninstrumented queries")
     if args.fixed_rounds is not None:
         from .update_variants import parse_rounds
         parse_rounds(args.fixed_rounds)
@@ -236,7 +251,7 @@ def configuration(args):
             raise ValueError("--rank-ablation requires --goal ranking and a fixed policy")
         if args.scale == "n" or float(args.scale) <= 1:
             raise ValueError("ablation scale must be a fixed number greater than one")
-        if cfg["execution"]["provider"] == "torch" and set(parse_updates(args.rank_updates)) - {"original", "skip"}:
+        if cfg["execution"]["provider"] == "torch" and set(parse_updates(args.rank_updates)) - {"original", "skip", "late"}:
             raise ValueError("CPU diagnostics cannot run Triton updates")
     if cfg["goal"] != "ranking" and "ranking" in overrides:
         raise ValueError("ranking options require --goal ranking (or goal=ranking in config)")
@@ -598,13 +613,19 @@ def run_experiments(cfg, args):
     out = create_output(args.output)
     snapshot, patch = code_snapshot(cfg["execution"]["provider"])
     ablate = getattr(args, "rank_ablation", False)
+    pilot = None
+    if getattr(args, "switch_pilot", None) is not None:
+        from .switch_pilot import pilot_arms
+        pilot = pilot_arms(args.switch_pilot, cfg["check_every"], cfg["max_iter"], args.fixed_rounds)
     budgets = ()
     if ablate:
-        from .update_variants import ablation_cases, parse_updates, parse_rounds, PRODUCT_CALLS
+        from .update_variants import ablation_cases, parse_updates, parse_rounds, PRODUCT_CALLS, DELAYED, STREAM
         budgets = parse_rounds(args.fixed_rounds)
         updates = parse_updates(args.rank_updates)
         saved_snapshot = {"identity": snapshot_identity(snapshot), "ablation_updates": updates}
-        if budgets:
+        if pilot:
+            saved_snapshot.update(fixed_rounds=budgets, pilot_arms=pilot)
+        elif budgets:
             saved_snapshot.update(fixed_rounds=budgets, product_calls_per_sample=PRODUCT_CALLS)
     elif cfg.get("goal") == "ranking" and not smoke:
         from .ranking_runner import save_shared_source
@@ -666,29 +687,40 @@ def run_experiments(cfg, args):
                            "scores_bytes": int(reference.scores.nbytes)})
             precisions = (cfg["precisions"] if cfg["policy"]["kind"] == "fixed" or smoke else
                           ["fp64"] if cfg["policy"]["kind"].startswith("adaptive_") else [cfg["policy"]["start_precision"]])
-            if ablate:
+            if pilot:
+                cases = [(start, alg, arm, 256.0) for arm, (start, _) in pilot.items() for alg in algorithms]
+            elif ablate:
                 dangling_count = int(graph.dangling.sum())
-                cases = ablation_cases(precisions, algorithms, updates, float(args.scale), dangling_count)
+                cases = ablation_cases(precisions, algorithms, updates, float(args.scale), dangling_count,
+                                       study=args.scaled_study)
             else:
                 cases = [(p, a, "original", solve_config(cfg, graph.n).scale)
                          for p in precisions for a in algorithms]
             random.Random(cfg["run_order_seed"]).shuffle(cases)
             # Preserve the online order. Each budget starts from the same registered input.
             for budget, (precision, algorithm, update, scale) in itertools.product((None, *budgets), cases):
+                if budget is not None and update in DELAYED:
+                    continue  # no online checks in a fixed-length query
                 case_cfg = dict(cfg, scale={"kind": "fixed", "value": scale}) if ablate else cfg
+                if pilot:
+                    case_cfg["policy"] = pilot[update][1]
                 record = {"kind": "operator_smoke" if smoke else "solve", "run_id": run_id,
                           "graph_id": graph_spec.get("id", Path(graph_spec.get("path", "synthetic")).stem),
                           "graph_hash": graph.graph_hash, "n": graph.n, "nnz": graph.P64.nnz,
                           "code_stable": False,
                           "query_hash": queries.input_hash, "batch_size": batch,
                           "operator": cfg["execution"]["product_mode"], "algorithm": algorithm,
-                          "precision": precision, "policy_kind": cfg["policy"]["kind"],
-                          "policy": cfg["policy"], "scale": scale,
+                          "precision": precision, "policy_kind": case_cfg["policy"]["kind"],
+                          "policy": case_cfg["policy"], "scale": scale,
                           "backend": cfg["execution"]["provider"], "device": cfg["execution"]["device"],
                           "code_identity": identity(snapshot_identity(snapshot)),
                           "evidence": "REAL_GPU" if cfg["execution"]["provider"] == "flagsparse" else "CPU_SOLVER",
                           "reference_wall_ms": reference_ms, "epsilon_l1": cfg["epsilon_l1"], "alpha": cfg["alpha"]}
-                if ablate:
+                if pilot:
+                    record.update(pilot_arm=update, fixed_rounds=budget)
+                    if budget is not None:
+                        case_cfg["max_iter"] = budget
+                elif ablate:
                     if budgets:
                         record["fixed_rounds"] = budget
                         if budget is not None:
@@ -696,8 +728,9 @@ def run_experiments(cfg, args):
                         elif update == "original":
                             record["product_calls_per_sample"] = PRODUCT_CALLS
                     record.update(rank_update=update, dangling_count=dangling_count,
-                                  skip_dangling=update in ("skip", "combined"),
-                                  fused_update=update in ("fused", "combined"))
+                                  skip_dangling=update in ("skip", "combined") or
+                                                (update in STREAM and not dangling_count),
+                                  fused_update=update in ("fused", "combined", *STREAM))
                 if cfg.get("goal") == "ranking":
                     from .ranking_runner import protocol_identity
                     record.update(goal="ranking", ranking_protocol=cfg["ranking"],
@@ -733,7 +766,7 @@ def run_experiments(cfg, args):
                 label = f" {update} scale={scale:g}" if ablate else ""
                 if budget is not None:
                     label += f" rounds={budget}"
-                print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {cfg["policy"]["kind"]}/{precision}{label}: ' + ",".join(r["status"] for r in current), flush=True)
+                print(f'{record["graph_id"]} B={batch} {record["operator"]} {algorithm} {case_cfg["policy"]["kind"]}/{precision}{label}: ' + ",".join(r["status"] for r in current), flush=True)
                 if args.fail_fast and any(r["status"] != "PASS" for r in current):
                     return 2
     for stem in ("ppr_columns", "adaptive_decisions", "adaptive_capabilities"):

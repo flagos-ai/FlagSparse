@@ -170,6 +170,19 @@ class FlagSparseBackend:
                  else self._fs.list_spmm_csr_algorithms)
         return [name for name in query() if name != "auto"]
 
+    def supported_algorithms(self, form, precision):
+        """Use the exact same CSR request for collection planning and binding."""
+        self._ensure_runtime()
+        if form not in ("vector", "batch"):
+            raise ValueError("invalid product form")
+        query = self._fs.list_spmv_csr_algorithms if form == "vector" else self._fs.list_spmm_csr_algorithms
+        storage = getattr(self._torch, precision.storage_dtype)
+        request = dict(op="non", dtype=storage, rhs_dtype=storage,
+                       out_dtype=getattr(self._torch, precision.output_dtype), backend=self._backend)
+        if form == "batch":
+            request["layout"] = "row"
+        return query(**request)
+
     def bind_product(self, matrix64, precision, *, form, batch_size=None, algorithm="auto"):
         self._ensure_runtime()
         torch, fs = self._torch, self._fs
@@ -183,12 +196,7 @@ class FlagSparseBackend:
             raise UnsupportedError("only real floating-point precision modes are supported")
         storage_dtype = getattr(torch, precision.storage_dtype)
         output_dtype = getattr(torch, precision.output_dtype)
-        query = fs.list_spmv_csr_algorithms if form == "vector" else fs.list_spmm_csr_algorithms
-        request = dict(op="non", dtype=storage_dtype, rhs_dtype=storage_dtype,
-                       out_dtype=output_dtype, backend=self._backend)
-        if form == "batch":
-            request["layout"] = "row"
-        supported = query(**request)
+        supported = self.supported_algorithms(form, precision)
         if algorithm != "auto" and algorithm not in supported:
             raise UnsupportedError(f"{algorithm} is not declared for {precision.name}/{form}/{self._backend}")
         if not supported:
