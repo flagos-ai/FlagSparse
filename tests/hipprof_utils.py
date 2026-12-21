@@ -3,6 +3,8 @@
 """DTK hipprof capture checks. No torch dependency or device initialization."""
 
 import csv
+from contextlib import contextmanager
+from functools import wraps
 import json
 import math
 import os
@@ -22,6 +24,28 @@ def find_hipprof():
     if os.environ.get("HIPPROF_BIN"):
         return shutil.which(os.environ["HIPPROF_BIN"])
     return shutil.which("hipprof") or shutil.which("/opt/dtk/bin/hipprof")
+
+
+@contextmanager
+def track_spmv_launches(jit_type, names):
+    """In the isolated HIP replay only, include routes without portfolio hooks."""
+    original = jit_type.run
+
+    @wraps(original)
+    def run(jit, *args, **kwargs):
+        kernel = original(jit, *args, **kwargs)
+        module = getattr(getattr(jit, "fn", None), "__module__", "") or ""
+        if not kwargs.get("warmup") and module.startswith("flagsparse.sparse_operations."):
+            name = getattr(kernel, "name", None) or getattr(getattr(kernel, "metadata", None), "name", None)
+            if name:
+                names.add(str(name))
+        return kernel
+
+    jit_type.run = run
+    try:
+        yield
+    finally:
+        jit_type.run = original
 
 
 def _target_events(path, names):

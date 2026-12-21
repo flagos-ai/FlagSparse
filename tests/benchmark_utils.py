@@ -2251,7 +2251,13 @@ def _profile_worker(payload_path):
             if payload.get("profile_artifacts"):
                 compiled_hook(kernel, label)
 
-        with _portfolio_diagnostics(compiled_hook=hcu_hook):
+        from contextlib import nullcontext
+        launches = nullcontext()
+        if payload["operator"] == "spmv_csr":
+            from triton.runtime.jit import JITFunction
+            from tests.hipprof_utils import track_spmv_launches
+            launches = track_spmv_launches(JITFunction, names)
+        with launches, _portfolio_diagnostics(compiled_hook=hcu_hook):
             for iteration in range(payload["iters"]):
                 if iteration == 0:
                     result, _, metadata = run(prepared, rhs, **checked)

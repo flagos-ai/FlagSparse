@@ -450,6 +450,41 @@ def test_dispatch_sample_reports_separate_per_call_intervals(monkeypatch):
     assert [result[k] for k in ("submit_us", "event_us", "wall_us")] == [3, 3, 6]
 
 
+def test_hipprof_tracks_actual_spmv_launches_and_restores_jit(tmp_path):
+    from types import SimpleNamespace
+    from tests.hipprof_utils import inspect_capture, track_spmv_launches
+    import json
+
+    class Jit:
+        def run(self, kernel, *, warmup=False):
+            return kernel
+
+    original = Jit.run
+    names = {"existing_raw_kernel"}
+    jit = Jit()
+    with pytest.raises(RuntimeError, match="sentinel"):
+        with track_spmv_launches(Jit, names):
+            jit.fn = SimpleNamespace(__module__="other.module")
+            jit.run(SimpleNamespace(name="unrelated"))
+            jit.fn.__module__ = "flagsparse.sparse_operations._spmv_csr_kernels"
+            jit.run(SimpleNamespace(name="compile_only"), warmup=True)
+            kernel = SimpleNamespace(name="segment_kernel")
+            assert jit.run(kernel, warmup=False) is kernel
+            jit.run(SimpleNamespace(metadata=SimpleNamespace(name="finish_kernel")))
+            raise RuntimeError("sentinel")
+    assert Jit.run is original
+    assert names == {"existing_raw_kernel", "segment_kernel", "finish_kernel"}
+    state = tmp_path / "worker.json"
+    state.write_text(json.dumps(dict(kernel_names=sorted(names))))
+    (tmp_path / "trace.kernel.csv").write_text(
+        "Name,Calls,TotalDurationNs\nunrelated,1,500\nsegment_kernel,1,123\nfinish_kernel,1,234\n")
+    result = inspect_capture("hipprof_trace", tmp_path, state, 0, False)
+    assert result["status"] == "PROFILE_OK" and result["matched_records"] == 2
+    (tmp_path / "pmc.csv").write_text("kernel-name,Wavefronts\nunrelated,12\nsegment_kernel,42\n")
+    pmc = inspect_capture("hipprof_pmc", tmp_path, state, 0, False)
+    assert pmc["status"] == "PROFILE_OK" and pmc["matched_records"] == 1
+
+
 def test_hip_worker_disables_only_soft_core_limit(monkeypatch):
     from types import SimpleNamespace
     from tests import hipprof_utils
