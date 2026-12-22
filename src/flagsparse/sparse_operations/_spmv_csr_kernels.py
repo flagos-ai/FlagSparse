@@ -3602,6 +3602,8 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
             # real component view there while preserving actual plan buffers.
             target_arg = view(target)
             cache = prepared._hcu_launch if hcu_output_only and which in (16, 17, 18, 22) else None
+            if hcu_output_only and which == 21:
+                cache = getattr(prepared._hcu_launch, "merge_main", None)
             invoke = cache.bind(portfolio_raw_kernel, (grid,)) if cache else portfolio_raw_kernel[(grid,)]
             compiled = invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), target_arg,
@@ -3665,7 +3667,12 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                             and prepared.compiler_environment.get("hcu_non_mode") == 21
                             and slots < m):
                         run_batches += 1
-                        hcu_boundary_run_fixup[(slots,)](
+                        # The workspace remains local to this invocation. Recheck
+                        # both offset views and the batch size on every launch.
+                        fixup = getattr(prepared._hcu_launch, "merge_fixup", None) if hcu_output_only else None
+                        invoke_fixup = (fixup.bind(hcu_boundary_run_fixup, (slots,)) if fixup
+                                        else hcu_boundary_run_fixup[(slots,)])
+                        invoke_fixup(
                             owner, partial, view(target), m, slots, target.stride(0),
                             COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
                             B=128, num_warps=2, num_stages=1, enable_fp_fusion=False)

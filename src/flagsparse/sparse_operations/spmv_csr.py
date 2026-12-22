@@ -2474,6 +2474,17 @@ def _bind_hcu_csr_run(generic):
     variants = _csr_config.HCU_NON_VARIANTS
     algorithms = algorithms.union(name for name, base in variants.items() if base in algorithms)
     half = (torch.float16, torch.bfloat16)
+    single = frozenset(("row_tile", "row_vector", "row_subgroup_stream",
+                        "csr_alpha_scalar_raw", "csr_alpha_vector_raw",
+                        "csr_alpha_partition_raw", "csr_alpha_line_raw"))
+
+    def cold(prepared, x, out):
+        family = variants.get(prepared.alg, prepared.alg)
+        if family in plain:
+            return kernels.compute(prepared, x, out, family, prepared.config,
+                                   hcu_launch=prepared._hcu_launch)
+        launch = kernels.run_abc if family in windows else kernels.run_alpha_spmv
+        return launch(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
 
     @wraps(generic)
     def run(prepared, x, *, alg=None, config=None, op=None, out=None, out_dtype=None,
@@ -2520,6 +2531,13 @@ def _bind_hcu_csr_run(generic):
                 for src in (data, prepared.kernel_indices, prepared.kernel_indptr, x):
                     if src.numel() and address == src.untyped_storage().data_ptr():
                         raise ValueError("out must not overlap input storage")
+            # Only the validated, single-launch path may bypass redispatch.
+            # Keep the ordinary context manager for cross-device calls.
+            cache = prepared._hcu_launch
+            if (hasattr(cache, "run") and (family in single or
+                    (family in windows and prepared.compiler_environment.get("hcu_single_window")))
+                    and torch.cuda.current_device() == device.index):
+                return cache.run(prepared, x, out, kernels, cold)
         with _spmv_device_context(device):
             if out is None and (target_dtype != dtype or family in plain):
                 out = torch.empty(prepared.n_rows, dtype=target_dtype, device=device)

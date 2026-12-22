@@ -895,6 +895,8 @@ def _isolated_benchmark_worker(request, response):
             samples = []
             actual, elapsed = event_benchmark(plan.run, payload["warmup"], payload["iters"], samples_out=samples)
             result.update({"vendor_" + key: value for key, value in benchmark_sample_summary(samples).items()})
+            if payload.get("hcu_csr_event") and payload.get("hcu_record_samples"):
+                result["vendor_hcu_samples_ms"] = json.dumps(samples, separators=(",", ":"))
         else:
             stage = "vendor_first_run"
             plan.run()

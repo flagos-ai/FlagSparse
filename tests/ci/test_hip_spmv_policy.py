@@ -949,6 +949,97 @@ def test_hcu_bounded_row_geometry_and_kernel(route, maximum):
     np.testing.assert_equal(out, [products[i:j].sum() for i, j in zip(rp, rp[1:])])
 
 
+@pytest.mark.parametrize("name,extra", [
+    ("portfolio_raw_kernel", "output"), ("row_tile_real_kernel", "indptr"),
+    ("hcu_rows_kernel", None), ("abc_hcu_rowwindow_single_kernel", None),
+])
+def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra):
+    spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    events = []
+
+    class Tensor:
+        dtype, device, extent = "float32", 0, 64
+
+        def data_ptr(self):
+            return id(self)
+
+        def untyped_storage(self):
+            return self
+
+        def nbytes(self):
+            return self.extent
+
+        def numel(self):
+            return 16
+
+        def stride(self, dim):
+            return 1
+
+        def is_neg(self):
+            return False
+
+        is_complex = is_neg
+
+    class Kernel:
+        arg_names = list("ABCDE") + (["Aux"] if extra else []) + ["M", "WIDTH"]
+
+        def __getitem__(self, grid):
+            def jit(*args, **kw):
+                events.append(("jit", args + (kw["WIDTH"],)))
+                return Compiled()
+            return jit
+
+    class Compiled:
+        src = SimpleNamespace(signature=dict.fromkeys(Kernel.arg_names))
+
+        def __getitem__(self, grid):
+            def runner(*args):
+                events.append(("hit", args))
+                if args[3].extent == 100:
+                    raise RuntimeError("submitted")
+            return runner
+
+    kernels = SimpleNamespace(**{k: object() for k in (
+        "portfolio_raw_kernel", "row_tile_real_kernel", "row_vector_kernel", "hcu_rows_kernel",
+        "row_subgroup_stream_kernel", "abc_hcu_rowwindow_single_kernel")})
+    kernel = Kernel()
+    setattr(kernels, name, kernel)
+    cache = module.PreboundLaunch()
+    p = SimpleNamespace(alg=name, n_rows=16, n_cols=16, max_row_nnz=1, backend_caps=caps(),
+                        data=Tensor(), kernel_indices=Tensor(), kernel_indptr=Tensor(),
+                        raw_function=object(), _hcu_launch=cache, config={"tile": {"width": 8}},
+                        compiler_environment={"mode": 17})
+
+    def cold(plan, x, out):
+        args = (plan.data, plan.kernel_indices, plan.kernel_indptr, x, out)
+        if extra:
+            args += (out if extra == "output" else plan.kernel_indptr,)
+        plan._hcu_launch.bind(kernel, (1,))(*args, 16, WIDTH=plan.config["tile"]["width"],
+                                            MODE=17, INDEXED=False, FUNCTION=plan.raw_function)
+        return out
+
+    x, y = Tensor(), Tensor()
+    for a, b in ((x, y), (y, x), (x, y), (y, x)):
+        assert cache.run(p, a, b, kernels, cold) is b
+    assert [e[0] for e in events] == ["jit", "jit", "hit", "hit"]
+    assert events[0][1] == events[2][1] and events[1][1] == events[3][1]
+    p.config["tile"]["width"] = 4
+    cache.run(p, x, y, kernels, cold)
+    p.compiler_environment["mode"] = 18
+    cache.run(p, x, y, kernels, cold)
+    x.extent = 100
+    cache.run(p, x, y, kernels, cold)
+    assert cache.misses == 5 and cache.prebound_hits == 2
+    with pytest.raises(RuntimeError, match="submitted"):
+        cache.run(p, x, y, kernels, cold)
+    assert len(events) == 8  # A failing launch must never be retried.
+    kernel.pre_run_hooks = [object()]
+    cache.run(p, x, y, kernels, cold)
+    assert events[-1][0] == "jit"
+
+
 def test_hcu_reuse_binds_current_arguments_and_invalidates_on_storage_or_config_change():
     spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
     module = importlib.util.module_from_spec(spec)

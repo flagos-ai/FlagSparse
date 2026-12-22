@@ -3977,6 +3977,22 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
                 assert run(plan, other, out=out) is out
                 assert cache.misses == misses + 1
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                if hasattr(cache, "prebound_hits"):
+                    # Both signatures must stay usable after changing RHS
+                    # address. Re-reading live data must work on either stream.
+                    before = cache.prebound_hits
+                    for rhs, sign in ((x, -1), (other, 1)):
+                        if sign < 0:
+                            rhs.neg_()
+                        out.fill_(float("nan"))
+                        assert run(plan, rhs, out=out) is out
+                        torch.testing.assert_close(out, expected * sign, rtol=0, atol=0)
+                        if sign < 0:
+                            rhs.neg_()
+                    assert cache.prebound_hits == before + 2, (plan.alg, cache.ineligible)
+                    if dtype == output_dtype:
+                        with pytest.raises(ValueError, match="overlap"):
+                            run(plan, x, out=a[:len(lengths)])
             check, meta = run(plan, -x, out_dtype=output_dtype, return_meta=True)
             assert meta["alg_resolved"] == meta["alg_requested"] == plan.alg
             assert meta.get("hcu_variant_base") == (base if plan is prepared else None)
@@ -3996,6 +4012,12 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
                 value, info = run(limited, x, out=out, return_meta=True)
                 assert info["boundary_batches"] > 1
                 torch.testing.assert_close(value, expected, rtol=0, atol=0)
+                if hasattr(limited._hcu_launch, "merge_main"):
+                    for _ in range(2):
+                        out.fill_(float("nan"))
+                        assert run(limited, x, out=out) is out
+                        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                    assert limited._hcu_launch.merge_main.misses > 0
         with pytest.raises(ValueError, match="does not match"):
             run(prepared, x, alg=base)
 

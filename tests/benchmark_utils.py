@@ -1059,14 +1059,24 @@ HCU_CSR_SAMPLE_FIELDS = ("sample_count", "sample_kept", "sample_min_ms", "sample
                          "sample_max_ms", "sample_cv")
 
 
-HCU_CSR_LAUNCH_FIELDS = ("hcu_compiled_enabled", "hcu_compiled_hits", "hcu_jit_misses")
+HCU_CSR_LAUNCH_FIELDS = ("hcu_compiled_enabled", "hcu_compiled_hits", "hcu_jit_misses",
+                         "hcu_prebound_enabled", "hcu_prebound_hits", "hcu_merge_main_hits",
+                         "hcu_merge_fixup_hits", "hcu_merge_main_misses", "hcu_merge_fixup_misses")
 
 
 def hcu_csr_launch_counts(prepared):
     """Snapshot after Event samples, before extra wall/diagnostic runs."""
     launch = getattr(prepared, "_hcu_launch", None)
+    main = getattr(launch, "merge_main", None)
+    fix = getattr(launch, "merge_fixup", None)
     return dict(hcu_compiled_enabled=launch is not None,
                 hcu_compiled_hits=launch.hits if launch else 0,
+                hcu_prebound_enabled=hasattr(launch, "prebound_hits"),
+                hcu_prebound_hits=getattr(launch, "prebound_hits", 0),
+                hcu_merge_main_hits=main.hits if main else 0,
+                hcu_merge_fixup_hits=fix.hits if fix else 0,
+                hcu_merge_main_misses=main.misses if main else 0,
+                hcu_merge_fixup_misses=fix.misses if fix else 0,
                 hcu_jit_misses=launch.misses if launch else 0)
 
 
@@ -1275,6 +1285,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
             fields += ["raw_speedup_vs_vendor", "comparison_reason"]
             fields.extend(module._csr_config.HCU_VARIANT_FIELDS)
             fields.extend(HCU_CSR_LAUNCH_FIELDS)
+            if metrics_enabled:
+                fields.extend(("hcu_samples_ms", "vendor_hcu_samples_ms"))
             fields += ["vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS]
     if args.locality_diagnostics:
         fields += CSR_LOCALITY_FIELDS
@@ -1510,6 +1522,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 progress("public_warmup_and_event_samples", row)
                                 result, meta, gpu = _hcu_csr_public_samples(
                                     run, prepared, rhs, public_out, args.warmup, args.iters)
+                                if metrics_enabled:
+                                    row["hcu_samples_ms"] = json.dumps(gpu, separators=(",", ":"))
                                 cpu = [0.0] * len(gpu)
                             else:
                                 run(prepared, rhs, **kwargs)
@@ -1658,6 +1672,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                             payload["cuda_csr_public"] = True
                                         elif hcu_csr:
                                             payload["hcu_csr_event"] = True
+                                            payload["hcu_record_samples"] = metrics_enabled
                                         progress("vendor_worker", row)
                                         vendor_result = vendor.benchmark_isolated(
                                             payload, log_prefix=vendor_log_dir / f"case_{vendor_case:06d}_variant_{len(vendor_results)}",
@@ -2357,6 +2372,7 @@ def _profile_worker(payload_path):
         torch.cuda.synchronize(device)
         _write_benchmark_state(payload["diagnostics_path"], dict(
             capture_iters=payload["iters"], kernel_names=sorted(names), compiled_artifacts=compiled,
+            **(hcu_csr_launch_counts(prepared) if payload["operator"] == "spmv_csr" else {}),
             scope="whole HIP worker including setup and first route check", profile_sync=payload["profile_sync"]))
         return
     with _portfolio_diagnostics(compiled_hook=compiled_hook if payload.get("profile_artifacts") else None):

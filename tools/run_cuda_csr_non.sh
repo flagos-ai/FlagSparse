@@ -2,8 +2,8 @@
 # Run one stage from the project root in an existing CUDA allocation.
 set -eo pipefail
 case "${1:-}" in
-    check|regular|mixed|profile) stage=$1 ;;
-    *) echo "Usage: bash tools/run_cuda_csr_non.sh {check|regular|mixed|profile}" >&2; exit 2 ;;
+    check|regular|mixed|profile|dispatch) stage=$1 ;;
+    *) echo "Usage: bash tools/run_cuda_csr_non.sh {check|regular|mixed|profile|dispatch}" >&2; exit 2 ;;
 esac
 export FLAGSPARSE_RUN_ROOT=${FLAGSPARSE_RUN_ROOT:-/data01/run01/scwb320/exp_tmp}
 export MATRIX_DIR=${MATRIX_DIR:-$FLAGSPARSE_RUN_ROOT/matrix}
@@ -25,6 +25,10 @@ case "$stage" in
     regular|mixed)
         entry=tools/run_cuda_spmv_csr_raw.py
         args=("$MATRIX_DIR" --ops non --suite "$stage" --all-algorithms --cuda-csr-public)
+        ;;
+    dispatch)
+        entry=tools/run_cuda_csr_dispatch.py
+        args=(--matrix-dir "$MATRIX_DIR" "${@:2}")
         ;;
     profile)
         entry=tools/run_cuda_spmv_csr_profile.py

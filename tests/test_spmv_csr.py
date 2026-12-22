@@ -214,6 +214,8 @@ def _csr_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, ato
                    output_dtype=data.dtype, compute_dtype=compute, op_a=op, op_b="non",
                    golden=reference, rtol=rtol, atol=atol, warmup=args.warmup, iters=args.iters,
                    device_index=x.device.index or 0)
+    if not cuda and getattr(args, "perf_metrics", False):
+        payload["hcu_record_samples"] = True
     result = benchmark_isolated(payload, log_prefix=logs / f"case_{case_id:06d}", timeout=args.vendor_timeout)
     vendor = {k: v for k, v in result.items() if k.startswith("vendor_")}
     vendor.update(vendor_backend="cusparse" if cuda else "hipsparse", vendor_binding="isolated_c_api")
@@ -382,6 +384,7 @@ def main(argv=None):
         if hcu_samples:
             from tests.utils import benchmark_sample_summary
             fields.extend(HCU_CSR_SAMPLE_FIELDS)
+            fields.extend(("hcu_samples_ms", "vendor_hcu_samples_ms"))
         hcu_c_api = not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
         if hcu_c_api:
             from benchmark_utils import hcu_csr_comparison
@@ -583,6 +586,7 @@ def main(argv=None):
                                         row.update(benchmark_sample_summary(timing_samples))
                                     if hcu_samples:
                                         row.update(hcu_csr_launch_counts(prepared))
+                                        row["hcu_samples_ms"] = json.dumps(timing_samples, separators=(",", ":"))
                                     if args.task_diagnostics:
                                         row["timing_samples"] = dict(gpu_ms=timing_samples)
                                     ok, error = check_result(value, ref, rtol, atol)
