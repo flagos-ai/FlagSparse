@@ -28,6 +28,10 @@ Wrapper options:
 All arguments after -- are passed verbatim to the Python entry, without eval.
 The runner gets a job-specific --results-dir unless one was supplied explicitly.
 Use --entry tests/test_spmv_csr.py (etc.) to run a benchmark directly.
+Optional FLAGSPARSE_RUN_ROOT: absolute host directory containing images/flagtree.sif,
+gcx/vpy, matrix and soft/llvm/env.sh. It replaces the legacy defaults (including
+the active host venv). Explicit options and FLAGSPARSE_* paths still win.
+The container sees this directory at its physical path and both old run paths.
 LLVM environment is sourced inside the container when present:
   FLAGSPARSE_LLVM_ENV (default: /data/home/scwb320/run/soft/llvm/env.sh)
 An override must name a file visible inside the container.
@@ -48,11 +52,15 @@ elif [[ -f "$PWD/run_flagsparse_pytest.py" ]]; then
 else
     repo=${SLURM_SUBMIT_DIR:-$PWD}
 fi
-image=${FLAGSPARSE_IMAGE:-$HOME/run/images/flagtree.sif}
-# Keep the original cluster default when invoked from an unactivated host shell.
-venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-/data/home/scwb320/run/gcx/vpy}}
+run_root=${FLAGSPARSE_RUN_ROOT:-}
+if [[ -n "$run_root" ]]; then
+    image=${FLAGSPARSE_IMAGE:-$run_root/images/flagtree.sif}
+    venv=${FLAGSPARSE_VENV:-$run_root/gcx/vpy}
+else
+    image=${FLAGSPARSE_IMAGE:-$HOME/run/images/flagtree.sif}
+    venv=${FLAGSPARSE_VENV:-${VIRTUAL_ENV:-/data/home/scwb320/run/gcx/vpy}}
+fi
 libcuda=${FLAGSPARSE_LIBCUDA:-/usr/local/cuda/compat/lib.real}
-llvm_env=${FLAGSPARSE_LLVM_ENV:-/data/home/scwb320/run/soft/llvm/env.sh}
 entry=run_flagsparse_pytest.py
 while (($#)); do
     case "$1" in
@@ -72,6 +80,22 @@ while (($#)); do
     esac
 done
 
+if [[ -n "$run_root" ]]; then
+    [[ "$run_root" == /* && -d "$run_root" ]] || die "Invalid absolute FLAGSPARSE_RUN_ROOT: $run_root"
+    run_root=$(cd "$run_root" && pwd -P)
+    [[ "$run_root" != / ]] || die "FLAGSPARSE_RUN_ROOT cannot be /"
+    llvm_env=${FLAGSPARSE_LLVM_ENV:-$run_root/soft/llvm/env.sh}
+    matrix_dir=${MATRIX_DIR:-$run_root/matrix}
+    if [[ -d "$matrix_dir" ]]; then
+        matrix_dir=$(cd "$matrix_dir" && pwd -P)
+    elif [[ -n ${MATRIX_DIR:-} ]]; then
+        die "Matrix directory not found: $matrix_dir"
+    else
+        matrix_dir=  # Synthetic tests do not require a matrix collection.
+    fi
+else
+    llvm_env=${FLAGSPARSE_LLVM_ENV:-/data/home/scwb320/run/soft/llvm/env.sh}
+fi
 [[ -n "$venv" ]] || die "--venv must name a virtual environment"
 [[ -d "$repo" ]] || die "Repository does not exist: $repo"
 repo=$(cd "$repo" && pwd -P)
@@ -117,18 +141,49 @@ if [[ -n ${CLANG:-} ]]; then
     # This can name a container-only path; do not test it on the host.
     gpu_env+=(--env "CLANG=$CLANG")
 fi
-# Forward only the explicit external-matrix accuracy opt-in through --cleanenv.
+# The external-matrix accuracy opt-in is independent of the benchmark input.
 if [[ -n ${FLAGSPARSE_SPMV_CSR_MTX_DIR:-} ]]; then
     [[ -d "$FLAGSPARSE_SPMV_CSR_MTX_DIR" ]] || die "External CSR matrix directory does not exist"
+    if [[ -n "$run_root" ]]; then
+        FLAGSPARSE_SPMV_CSR_MTX_DIR=$(cd "$FLAGSPARSE_SPMV_CSR_MTX_DIR" && pwd -P)
+    fi
     gpu_env+=(--env "FLAGSPARSE_SPMV_CSR_MTX_DIR=$FLAGSPARSE_SPMV_CSR_MTX_DIR")
+fi
+if [[ -n "$run_root" ]]; then
+    # Copied activation scripts and LLVM settings can use either historical path.
+    # Never mount the empty /data parent over these destinations.
+    binds=(--pwd "$repo")
+    # Bind each host tree once, including overrides outside the run tree.
+    declare -A host_dirs=()
+    for dir in "$run_root" "$repo" "$venv" "$matrix_dir" "${FLAGSPARSE_SPMV_CSR_MTX_DIR:-}"; do
+        if [[ -n "$dir" ]]; then host_dirs["$dir"]=1; fi
+    done
+    for dir in "${!host_dirs[@]}"; do
+        for parent in "${!host_dirs[@]}"; do
+            [[ "$dir" == "$parent/"* ]] && continue 2
+        done
+        binds+=(--bind "$dir:$dir")
+    done
+    for alias_path in /data/home/scwb320/run /data/run01/scwb320; do
+        if [[ "$alias_path" != "$run_root" ]]; then
+            binds+=(--bind "$run_root:$alias_path")
+        fi
+    done
+    gpu_env+=(--env "FLAGSPARSE_RUN_ROOT=$run_root" --env "FLAGSPARSE_LLVM_ENV=$llvm_env")
+    if [[ -n "$matrix_dir" ]]; then
+        gpu_env+=(--env "MATRIX_DIR=$matrix_dir")
+    fi
+    # Avoid an implicit bind of the caller's cwd. --pwd selects the repo inside.
+    cd /tmp
+else
+    binds=(--bind /data:/data --bind "$repo:$repo" --bind "$venv:$venv")
 fi
 printf 'Job=%s Host=%s Repo=%s\nImage=%s Venv=%s Entry=%s\n' \
     "$job_tag" "$(hostname)" "$repo" "$image" "$venv" "$entry"
 
 # Noninteractive exec replaces the interactive `singularity shell` workflow.
-# Bind repo/venv explicitly as well as /data so paths outside /data also work.
 exec "$container" exec --nv --cleanenv \
-    --bind /data:/data --bind "$repo:$repo" --bind "$venv:$venv" \
+    "${binds[@]}" \
     "${gpu_env[@]}" "$image" /bin/bash -s -- \
     "$repo" "$venv" "$libcuda" "$entry" "$job_dir" "$llvm_env" "${CLANG:-}" "${args[@]}" <<'CONTAINER'
 set -eo pipefail

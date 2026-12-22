@@ -3,9 +3,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mode=${1:-all}
-matrix=${MATRIX_DIR:-/data/home/scwb320/run/matrix}
-image=${FLAGSPARSE_IMAGE:-/data/home/scwb320/run/images/flagtree.sif}
-venv=${FLAGSPARSE_VENV:-/data/home/scwb320/run/gcx/vpy}
+run_root=${FLAGSPARSE_RUN_ROOT:-/data/home/scwb320/run}
+matrix=${MATRIX_DIR:-$run_root/matrix}
+image=${FLAGSPARSE_IMAGE:-$run_root/images/flagtree.sif}
+venv=${FLAGSPARSE_VENV:-$run_root/gcx/vpy}
 read -ra widths <<< "${WIDTHS:-32}"
 extra=()
 case "$mode" in

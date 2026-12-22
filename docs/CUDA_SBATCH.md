@@ -1,15 +1,17 @@
 # CUDA 容器测试作业
 
+迁移后的 A800 环境请直接看[存储迁移后在 A800 上运行](#存储迁移后在-a800-上运行)，其中包含副本检查、环境配置、编译验证和提交命令。
+
 统一使用 `tools/run_cuda_tests.sbatch`，无需每个算子复制环境脚本。
 在 **库根目录** 提交，Slurm 分配计算节点后依次执行：
 
-1. 登录 Bash 初始化模块环境，`module load apptainer`。
-2. `apptainer exec --nv --cleanenv`（无该命令时使用 singularity），绑定 `/data`、库目录及 venv。
-3. 容器内激活 `/data/home/scwb320/run/gcx/vpy/bin/activate`。
+1. 登录 Bash 初始化模块环境，`module load apptainer/1.2.4`。
+2. `apptainer exec --nv --cleanenv`（无该命令时使用 singularity）。默认绑定 `/data`、库目录及 venv。设置 `FLAGSPARSE_RUN_ROOT` 时，将新目录挂到原位和容器内的 `/data/home/scwb320/run`、`/data/run01/scwb320`，省去 `/data` 父挂载及重复子目录挂载。
+3. 在容器中加载可见的 LLVM 环境脚本，恢复显式 `CLANG`，再激活指定 venv。
 4. 设置 `TRITON_LIBCUDA_PATH=/usr/local/cuda/compat/lib.real`；设置 PYTHONPATH 优先导入本库源码。
 5. 使用激活环境的 Python 运行原测试入口，不安装依赖、不改变测试计时或默认算法。
 
-默认镜像是 `$HOME/run/images/flagtree.sif`。无需先执行交互式 `env1.sh`，也无需在登录节点激活 venv。
+未设置 `FLAGSPARSE_RUN_ROOT` 时，默认镜像是 `$HOME/run/images/flagtree.sif`。无需先执行交互式 `env1.sh`，也无需在登录节点激活 venv。
 venv 选择顺序为 `--venv`、`FLAGSPARSE_VENV`、已激活的 `VIRTUAL_ENV`，最后使用原默认路径 `/data/home/scwb320/run/gcx/vpy`；未设置环境变量时仍可直接运行原命令。
 venv 应已基于镜像 Python 创建，且已具备测试依赖；脚本不创建或修复 venv。
 venv 校验比较目录身份，允许 `/data/home/...` 和 `/data/run01/...` 等软链接别名；
@@ -123,7 +125,7 @@ sbatch --time=08:00:00 tools/run_cuda_tests.sbatch -- \
   --op-benchmark-args "spmm_csc=--op-b non --layout row"
 ```
 
-矩阵路径相对库根目录，需在容器可见路径中，推荐 `/data/...`。
+矩阵路径相对库根目录，需在容器可见路径中。迁移后推荐使用 `"$FLAGSPARSE_RUN_ROOT/matrix"`。
 SpMM 不指定 dense-cols 时使用默认 N=32。CUDA 厂商 baseline 保持启用；如要单独检查
 FlagSparse，可在 `--benchmark-args` 中增加 `--no-vendor`。
 扩展操作时将 `--ops non` 改为 `--ops all`，各 SpMM 的 op-b 改为 `non,trans,conj`。
@@ -222,4 +224,226 @@ sbatch /data/path/FlagSparse-main/tools/run_cuda_tests.sbatch \
 - Python 的非零退出状态通过管道传给 Slurm；作业成功不代表所有精度结果 PASS，仍需看 JSON/CSV。
 - 不要在该目录测试时清理对应作业缓存；作业结束后按需要归档结果并清理缓存。
 
-本地仅进行脚本静态语法检查；容器、GPU、venv 和调度资源是否匹配需在集群验证。
+本地的语法检查与模拟启动测试无法验证实际挂载、GPU 和调度资源，以下步骤请在集群执行。
+
+## 存储迁移后在 A800 上运行
+
+### 1. 登录节点检查副本
+
+本节的命令在宿主 Bash 中执行。当前 `~/run` 指向 `exp_tmp` 的上级。新存储启用后，替换下文的根目录，再执行配置块并重新创建 `runner`。已展开的环境变量和数组不会自动更新。
+
+```bash
+export FLAGSPARSE_RUN_ROOT=/data01/run01/scwb320/exp_tmp
+R=$FLAGSPARSE_RUN_ROOT
+ls -ld "$R"/{images/flagtree.sif,gcx/vpy/bin/activate,matrix,zyq}
+for base in "$R" /data01/copy/run01/scwb320 /data/run01/scwb320; do
+    d="$base/soft/llvm"
+    printf '\n--- %s ---\n' "$d"
+    if [[ -d "$d" ]]; then
+        du -sh "$d/"
+        ls -ld "$d" "$d"/{bin,lib,env.sh}
+        ls -l "$d"/bin/clang* "$d"/bin/llvm-config* 2>/dev/null
+        if [[ -r "$d/env.sh" ]]; then
+            grep -nE '/data/|LLVM|CLANG|PATH=' "$d/env.sh" || true
+        fi
+    elif [[ -d "$base/soft" ]]; then
+        find "$base/soft" -maxdepth 5 \( -name env.sh -o -name 'clang*' \) -print
+    fi
+done
+grep -HnE '/data/|editable.*true' "$R"/gcx/vpy/lib/python*/site-packages/{*.pth,flagtree*.dist-info/direct_url.json} 2>/dev/null || true
+```
+
+如果新目录缺文件，确认源目录后再运行下面的补拷命令。登录节点可以使用原存储，也可使用可见的副本。整个 LLVM 树包含运行库、Clang 资源和链接。保留目标已有文件，最后用只读校验列出差异。若目录本身是软链接，先核对真实目标。若两个候选位置都缺 `env.sh`，根据上面的 `find` 结果定位原安装。不要用空脚本代替环境配置。
+
+```bash
+(
+    set -e
+    R=${FLAGSPARSE_RUN_ROOT:?}
+    test -d "$R"
+    src=
+    for d in /data01/copy/run01/scwb320/soft/llvm /data/run01/scwb320/soft/llvm; do
+        if [[ -s "$d/env.sh" && -d "$d/bin" && -d "$d/lib" ]] && compgen -G "$d/bin/clang*" >/dev/null; then
+            src=$d
+            break
+        fi
+    done
+    [[ -n "$src" ]] || { echo '未找到包含 env.sh、bin/clang* 和 lib 的 LLVM 安装' >&2; exit 1; }
+    dst="$R/soft/llvm"
+    [[ ! -L "$R/soft" && ! -L "$dst" ]] || { echo '请先核对目标软链接' >&2; exit 1; }
+    echo "LLVM $src -> $dst"
+    mkdir -p "$dst"
+    rsync -a --ignore-existing "$src/" "$dst/"
+    rsync -anic "$src/" "$dst/"
+    test -s "$dst/env.sh"
+)
+```
+
+如果有 editable 安装或 `env.sh` 引用其它历史目录，只补拷实际依赖，保持相对旧 run 的布局。例如旧 `/data/run01/scwb320/某目录` 在新宿主机对应 `$R/某目录`。原有 venv 和安装记录保留。核对项目压缩包层级，首次解压可用以下命令。
+
+```bash
+cd -P "$FLAGSPARSE_RUN_ROOT/zyq" &&
+unzip -l flagsparse-zsparse-41.zip | grep -E '(run_cuda_tests.sbatch|run_cuda_spmv_csr_raw.py|run_flagsparse_pytest.py)$'
+# 确认归档顶层为 flagsparse-zsparse-41/ 后执行
+unzip -n flagsparse-zsparse-41.zip
+```
+
+如果上传的压缩包早于此次修改，解压后单独同步更新后的 `tools/run_cuda_tests.sbatch` 和 `tools/submit_cuda_spmx.sh`，保留 LF 换行。
+
+### 2. 登录节点和计算节点共用配置
+
+在每个新 Bash 会话中执行。显式配置优先，只有设置新根目录后，默认 venv 才会优先选根目录下的副本。若之前设置过失效的 `CLANG`，先 `unset CLANG`。如需覆盖，请使用容器内可执行的编译器路径。
+
+```bash
+export FLAGSPARSE_RUN_ROOT=/data01/run01/scwb320/exp_tmp
+export MATRIX_DIR="$FLAGSPARSE_RUN_ROOT/matrix"
+export FLAGSPARSE_IMAGE="$FLAGSPARSE_RUN_ROOT/images/flagtree.sif"
+export FLAGSPARSE_VENV="$FLAGSPARSE_RUN_ROOT/gcx/vpy"
+export FLAGSPARSE_LLVM_ENV="$FLAGSPARSE_RUN_ROOT/soft/llvm/env.sh"
+cd -P "$FLAGSPARSE_RUN_ROOT/zyq/flagsparse-zsparse-41"
+runner=(tools/run_cuda_tests.sbatch --repo "$PWD" --image "$FLAGSPARSE_IMAGE" --venv "$FLAGSPARSE_VENV")
+grep -n FLAGSPARSE_RUN_ROOT tools/run_cuda_tests.sbatch
+bash -n tools/run_cuda_tests.sbatch
+test -f tools/run_cuda_spmv_csr_raw.py && test -w . && test -r "$FLAGSPARSE_IMAGE" && test -r "$FLAGSPARSE_VENV/bin/activate"
+find "$MATRIX_DIR" -type f -name '*.mtx' -print -quit
+```
+
+检查当前路径和上面各项输出后再提交。Slurm 在包装脚本启动前进入工作目录并打开日志，必须从可写的新库路径提交。默认镜像、venv、矩阵及 LLVM 环境都可以只由 `FLAGSPARSE_RUN_ROOT` 推导。统一 runner 仍需显式传入 `--benchmark-input "$MATRIX_DIR"`，专用 CSR 入口使用位置参数。其他使用者不设置新变量时沿用原流程。
+
+### 3. 已申请的 A800 计算节点，一次验证 JIT、普通 CSR、CUDA Raw 和 Nsight
+
+将 `tools/run_cuda_spmv_csr_profile.py` 与已有的 `tools/run_cuda_spmv_csr_raw.py` 放在同一目录。使用迁移版包装脚本。以下命令在项目根目录的宿主 Bash 中执行，不需要进入容器或提前激活 venv。
+
+```bash
+export FLAGSPARSE_RUN_ROOT=/data01/run01/scwb320/exp_tmp
+export FLAGSPARSE_LLVM_ENV="$FLAGSPARSE_RUN_ROOT/soft/llvm/env.sh"
+prof=(tools/run_cuda_tests.sbatch --repo "$PWD"
+      --image "$FLAGSPARSE_RUN_ROOT/images/flagtree.sif"
+      --venv "$FLAGSPARSE_RUN_ROOT/gcx/vpy"
+      --entry tools/run_cuda_spmv_csr_profile.py --)
+
+# 自动执行 CUDA、FlagTree 和 Triton JIT 预检，并对两个 FP32 算子分别执行 Nsight 重放。
+( unset MATRIX_DIR FLAGSPARSE_SPMV_CSR_MTX_DIR
+  bash "${prof[@]}" --profile both --profile-iters 3 )
+```
+
+冒烟测试使用 2×3 的内存矩阵，`csr_row_scalar_bound` 和 `csr_alpha_scalar_raw` 都应返回 `[7,6]`。Raw 还检查 LLVM 环境文件、实际 Clang 版本、IR 编译参数及执行路径。每条路线先校验并落盘，再由项目独立 worker 采集。默认会尝试两个工具，`nsys` 检查 CUDA kernel 活动和时间线，`ncu` 尝试采集设备计数器。工具必须在容器内可用。若出现 `ERR_NVGPUCTRPERM`，保留错误日志，后续使用 `--profile nsys`。是否提供计数器权限由集群管理方决定。
+
+- `PASS` 表示所请求的工具均有报告与有效导出行。另查 `diagnostics` 和 `warnings`，特别关注 CUPTI 的丢事件和兼容性警告。
+- `PARTIAL` 表示请求了两种工具，Nsight Systems 采集可用，至少一项 Nsight Compute 显示 `PROFILE_UNAVAILABLE`。返回码为 0。此时不能从时间线推断实际 DRAM 流量或缓存命中率。
+- `FAILED` 或进程异常返回非零。缺行、执行路径错误、单独要求的工具不可用、空采集、超时都会使检查失败。冒烟使用的两个算法还会核对目标 kernel 名称和 Nsight Systems 实例数。
+
+#### 代表矩阵的定向采集
+
+先用少量实际矩阵。沿用上面的 `prof` 数组，以下两条命令可以在同一交互作业中依次运行。若冒烟中两个工具都成功且需要硬件指标，可将 `nsys` 改为 `both`，耗时将增加。
+
+```bash
+export MATRIX_DIR="$FLAGSPARSE_RUN_ROOT/matrix"
+cases=(--matrix "$MATRIX_DIR/NACA0015.mtx" "$MATRIX_DIR/roadNet-TX.mtx"
+       --alg csr_row_scalar_bound csr_alpha_scalar_raw --profile nsys --profile-iters 3)
+bash "${prof[@]}" "${cases[@]}" --suite regular
+bash "${prof[@]}" "${cases[@]}" --suite mixed
+```
+
+这里只选非转置、int32、实数 CSR SpMV。regular 为 FP32/FP64，mixed 包含 FP32→FP64、FP16/BF16 同精度及 FP32 输出。每个算法独立调用原 benchmark，保留 10 次预热和 50 次正式计时，不采集 vendor。采集过程只重放预热后的算子调用，每个工具独立运行。原 regular 路径复用输出，CUDA mixed 路径在调用中分配输出，汇总时需要区分。正式性能与加速比使用原始计时 CSV，Nsight 重放用于诊断。
+
+每次运行在 `slurm_results/<jobid>/csr-profile-*/` 建立独立目录。保存整个采集目录以便离线分析。
+
+- `overview.csv` 汇总矩阵、精度、算法、输出复用、正式计时、工具状态和采集警告。
+- `kernels.csv` 汇总 Nsight Systems 导出的各个 kernel、实例数和时长，时间单位为 ns。
+- `*_profiles/<case>/` 存放原始报告、日志、`summary.json`、可用的编译信息和导出数据。Nsight Systems 的 SQLite 用于分析提交及执行间隙。Nsight Compute 可用时查看 `ncu_metrics.csv` 的实际指标。
+- 若同一分配内重复调用，外层的 `test.log` 和 `launch.txt` 仍由最新一次包装脚本覆盖。每次采集目录互相独立。
+
+#### 无需 profiler 时的自包含冒烟命令
+
+在项目根目录的宿主 Bash 中粘贴整段。命令只调用一次迁移版 `tools/run_cuda_tests.sbatch`，无需手动进入容器或加载 venv。它沿用已设置的 `FLAGSPARSE_RUN_ROOT` 和显式 `CLANG`，在子 shell 中按根目录选择镜像、venv 和 LLVM 环境。每次生成独立的 `slurm_results/csr-smoke.XXXXXXXX/`，包含检查入口、本轮 CSR 测试缓存和完整日志。
+
+```bash
+(
+    set -eo pipefail
+    export FLAGSPARSE_RUN_ROOT=${FLAGSPARSE_RUN_ROOT:-/data01/run01/scwb320/exp_tmp}
+    export FLAGSPARSE_IMAGE="$FLAGSPARSE_RUN_ROOT/images/flagtree.sif"
+    export FLAGSPARSE_VENV="$FLAGSPARSE_RUN_ROOT/gcx/vpy"
+    export FLAGSPARSE_LLVM_ENV="$FLAGSPARSE_RUN_ROOT/soft/llvm/env.sh"
+    unset MATRIX_DIR FLAGSPARSE_SPMV_CSR_MTX_DIR
+    grep -q FLAGSPARSE_RUN_ROOT tools/run_cuda_tests.sbatch || {
+        echo "Please update tools/run_cuda_tests.sbatch first" >&2
+        exit 2
+    }
+    mkdir -p slurm_results
+    d=$(mktemp -d slurm_results/csr-smoke.XXXXXXXX)
+    echo "Log: $PWD/$d/smoke.log"
+
+    cat > "$d/check.py" <<'PY'
+import os
+from pathlib import Path
+
+print("[PASS] CUDA / FlagTree / Triton JIT")
+os.environ["TRITON_CACHE_DIR"] = str(Path(__file__).resolve().parent / "csr_cache")
+
+import torch
+import flagsparse as fs
+
+print("GPU:", torch.cuda.get_device_name())
+a = torch.tensor([1., 2., 3.], device="cuda")
+col = torch.tensor([0, 2, 1], dtype=torch.int32, device="cuda")
+ptr = torch.tensor([0, 2, 3], dtype=torch.int32, device="cuda")
+x = torch.tensor([1., 2., 3.], device="cuda")
+expected = torch.tensor([7., 6.], device="cuda")
+
+for alg, raw in [("csr_row_scalar_bound", False), ("csr_alpha_scalar_raw", True)]:
+    print("[RUN]", alg)
+    if raw:
+        env = Path(os.environ["FLAGSPARSE_LLVM_ENV"])
+        if not env.is_file():
+            raise FileNotFoundError(env)
+    p = fs.prepare_spmv_csr(a, col, ptr, (2, 3), alg=alg, op="non")
+    if raw:
+        info = p.compiler_environment
+        print("Clang:", info["raw_compiler"])
+        print(info["raw_compiler_version"])
+        print("Flags:", info["raw_compiler_flags"])
+        if "-emit-llvm" not in info["raw_compiler_flags"]:
+            raise RuntimeError("Expected Clang LLVM IR compilation")
+    y, meta = fs.flagsparse_spmv_csr_run(p, x, return_meta=True)
+    torch.cuda.synchronize()
+    if meta["alg_resolved"] != alg or meta.get("uses_tle_raw", False) != raw:
+        raise RuntimeError(f"Unexpected execution path: {meta}")
+    torch.testing.assert_close(y, expected, rtol=0, atol=0)
+    print("[PASS]", alg, y.tolist())
+
+print("[ALL PASS] Triton JIT + CSR + LLVM/Clang + TLE Raw")
+PY
+
+    bash tools/run_cuda_tests.sbatch --repo "$PWD" --entry "$d/check.py" -- \
+        2>&1 | tee "$d/smoke.log"
+)
+```
+
+包装脚本会先加载 LLVM 配置和 venv，运行 `check_gpu_environment.py --require-cuda --require-flagtree`，编译、启动并核对普通 Triton 核函数的 257 个结果。此项沿用作业缓存，使用新作业可验证首次 JIT。随后两条 CSR 路径在 GPU 上使用相同的 2×3 FP32 矩阵和 3 个非零元，核对实际算法与结果。无需读取矩阵文件或安装 SciPy。
+
+普通 CSR 不依赖外部 LLVM。此组合检查要求 `soft/llvm/env.sh` 可用，并在 Raw 阶段打印 FlagTree 实际选定的 Clang 路径、版本和编译参数。CUDA Raw 通过 Clang 将设备源码编译为 LLVM IR，随后启动内核并校验输出。当前 CUDA 检查没有 HCU Raw 的 `llvm-extract` 要求。只有完整通过时才会打印 `[ALL PASS]`，异常会使命令返回非零退出码。
+
+### 4. 登录节点分开提交真实矩阵作业
+
+```bash
+sbatch -p gpu_a800 --chdir="$PWD" --time=12:00:00 --job-name=csr_reg \
+    "${runner[@]}" --entry tools/run_cuda_spmv_csr_raw.py -- "$MATRIX_DIR" --suite regular --ops non trans conj
+sbatch -p gpu_a800 --chdir="$PWD" --time=12:00:00 --job-name=csr_mix \
+    "${runner[@]}" --entry tools/run_cuda_spmv_csr_raw.py -- "$MATRIX_DIR" --suite mixed --ops non trans conj
+```
+
+该入口按操作选取可用的 CUDA Raw 算法，并保留一条 TLE 对照。常规组为 FP32、FP64，mixed 组包括 FP32→FP64 和 FP16/BF16 的同精度及 FP32 输出，共五种，均跳过复数。要求目录树中各个 `.mtx` 的文件名唯一。时限按分区和矩阵规模调整。至 `slurm_results/<jobid>/spmv_csr/` 查看 `manifest.json`、`summary.json` 和各组各操作的 `results.csv`。检查每组的 `all_pass`，厂商基线覆盖另看 regular/non 的 `cusparse_fp64_valid_matrices`。
+
+已申请节点可在上面的宿主配置后直接运行以下命令。同一分配共用作业 ID、日志和缓存，重复运行会覆盖同名日志。专用入口要求 `spmv_csr/` 尚不存在，因此在同一分配内两组可用一次 `both` 完成。重新跑整套请使用新作业。
+
+```bash
+bash "${runner[@]}" --entry tools/run_cuda_spmv_csr_raw.py -- "$MATRIX_DIR" --suite both --ops non trans conj
+```
+
+原统一入口仍可用，例如在已申请节点跑普通 FP32 的非转置 CSR 基准。真实矩阵由宿主 Bash 展开后传入。
+
+```bash
+bash "${runner[@]}" -- --ops spmv_csr --phase performance --mode quick \
+    --benchmark-input "$MATRIX_DIR" --benchmark-warmup 10 --benchmark-iters 50 \
+    --benchmark-args "--alg csr_row_scalar_bound --dtypes float32 --index-dtypes int32 --indptr-dtypes int32 --ops non --timing"
+```

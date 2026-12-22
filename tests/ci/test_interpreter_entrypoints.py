@@ -175,16 +175,36 @@ def test_shell_and_make_test_entries_keep_selected_interpreter():
     assert "python3 tools/" not in musa
 
 
-@pytest.mark.parametrize("selection", [
-    "default", "empty_env", "active", "override", "explicit",
-    "invalid_override", "invalid_explicit", "empty_explicit",
-])
-def test_cuda_wrapper_selects_default_current_or_explicit_venv(tmp_path, selection):
+@pytest.fixture
+def cuda_wrapper_shell(tmp_path):
     bash = os.environ.get("FLAGSPARSE_TEST_BASH")
     if not bash and os.name != "nt":
         bash = shutil.which("bash")
     if not bash:
         pytest.skip("Bash unavailable; Windows may set FLAGSPARSE_TEST_BASH to Git Bash")
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    # Log argv without flattening argument boundaries, then parse the container heredoc.
+    for name, body in (("module", '[[ "$*" == "load apptainer/1.2.4" ]]'),
+                       ("apptainer", 'printf "ARG=%s\\n" "$@"\nbash -n')):
+        path = helpers / name
+        path.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    env = os.environ.copy()
+    for name in ("FLAGSPARSE_VENV", "VIRTUAL_ENV", "FLAGSPARSE_REPO", "FLAGSPARSE_IMAGE",
+                 "FLAGSPARSE_RUN_ROOT", "MATRIX_DIR", "FLAGSPARSE_LLVM_ENV", "CLANG", "CUDA_VISIBLE_DEVICES",
+                 "SLURM_JOB_ID", "FLAGSPARSE_SPMV_CSR_MTX_DIR", "BASH_ENV", "BASH_FUNC_module%%"):
+        env.pop(name, None)
+    env["PATH"] = os.pathsep.join((str(helpers), str(Path(bash).parent), env["PATH"]))
+    return bash, env
+
+
+@pytest.mark.parametrize("selection", [
+    "default", "empty_env", "active", "override", "explicit",
+    "invalid_override", "invalid_explicit", "empty_explicit",
+])
+def test_cuda_wrapper_selects_default_current_or_explicit_venv(tmp_path, selection, cuda_wrapper_shell):
+    bash, env = cuda_wrapper_shell
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "run_flagsparse_pytest.py").write_text("", encoding="utf-8")
@@ -200,22 +220,12 @@ def test_cuda_wrapper_selects_default_current_or_explicit_venv(tmp_path, selecti
     source = (ROOT / "tools/run_cuda_tests.sbatch").read_text(encoding="utf-8")
     source = source.replace("/data/home/scwb320/run/gcx/vpy", environments["default"].as_posix())
     script.write_text(source, encoding="utf-8", newline="\n")
-    helpers = tmp_path / "helpers"
-    helpers.mkdir()
-    for name, body in (("module", "exit 0"), ("apptainer", "cat >/dev/null\nexit 0")):
-        path = helpers / name
-        path.write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8", newline="\n")
-        path.chmod(0o755)
-    env = os.environ.copy()
-    for name in ("FLAGSPARSE_VENV", "VIRTUAL_ENV", "FLAGSPARSE_REPO", "FLAGSPARSE_IMAGE",
-                 "SLURM_JOB_ID", "FLAGSPARSE_SPMV_CSR_MTX_DIR", "BASH_ENV", "BASH_FUNC_module%%"):
-        env.pop(name, None)
-    env["PATH"] = str(helpers) + os.pathsep + env["PATH"]
     args = []
     if selection not in ("default", "empty_env"):
         env["VIRTUAL_ENV"] = str(environments["active"])
     if selection == "empty_env":
         env["FLAGSPARSE_VENV"] = env["VIRTUAL_ENV"] = ""
+        env["FLAGSPARSE_RUN_ROOT"] = ""
     if selection in ("override", "explicit", "invalid_explicit", "empty_explicit"):
         env["FLAGSPARSE_VENV"] = str(environments["override"])
     if selection == "explicit":
@@ -242,3 +252,43 @@ def test_cuda_wrapper_selects_default_current_or_explicit_venv(tmp_path, selecti
             env=env, capture_output=True, text=True, check=True, timeout=30,
         ).stdout.strip()
         assert f"Venv={selected_dir}" in process.stdout
+        assert "ARG=/data:/data" in process.stdout.splitlines()
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_cuda_wrapper_maps_migrated_storage(tmp_path, cuda_wrapper_shell, external):
+    bash, env = cuda_wrapper_shell
+    base = subprocess.run([bash, "-c", "pwd -P"], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, check=True, timeout=30).stdout.strip()
+    root = f"{base}/run tree"
+    repo = f"{base}/repo" if external else f"{root}/repo"
+    matrix = f"{base}/other" if external else f"{root}/matrix"
+    for file in ("run tree/images/flagtree.sif", "run tree/gcx/vpy/bin/activate",
+                 "repo/run_flagsparse_pytest.py" if external else "run tree/repo/run_flagsparse_pytest.py"):
+        (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / file).touch()
+    (tmp_path / ("other" if external else "run tree/matrix")).mkdir()
+    env.update(FLAGSPARSE_RUN_ROOT=root, VIRTUAL_ENV="/stale/venv", SLURM_JOB_ID="123",
+               CUDA_VISIBLE_DEVICES="GPU-abc", CLANG="/container/clang")
+    if external:
+        env.update(MATRIX_DIR=matrix, FLAGSPARSE_SPMV_CSR_MTX_DIR=matrix)
+    proc = subprocess.run([bash, (ROOT / "tools/run_cuda_tests.sbatch").as_posix(), "--repo", repo,
+                           "--", "--benchmark-input", matrix, "--pytest-args", "-k 'a or b'"],
+                          env=env, capture_output=True, text=True, check=False, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    args = [line[4:] for line in proc.stdout.splitlines() if line.startswith("ARG=")]
+    assert args[:3] == ["exec", "--nv", "--cleanenv"]
+    assert args[args.index("--pwd") + 1] == repo
+    binds = [args[i + 1] for i, arg in enumerate(args) if arg == "--bind"]
+    expected = [f"{root}:{root}", f"{root}:/data/home/scwb320/run", f"{root}:/data/run01/scwb320"]
+    if external:
+        expected.extend([f"{repo}:{repo}", f"{matrix}:{matrix}"])
+    assert sorted(binds) == sorted(expected)
+    forwarded = [args[i + 1] for i, arg in enumerate(args) if arg == "--env"]
+    assert {f"MATRIX_DIR={matrix}", f"FLAGSPARSE_RUN_ROOT={root}", "CUDA_VISIBLE_DEVICES=GPU-abc",
+            "CLANG=/container/clang", f"FLAGSPARSE_LLVM_ENV={root}/soft/llvm/env.sh"} <= set(forwarded)
+    if external:
+        assert f"FLAGSPARSE_SPMV_CSR_MTX_DIR={matrix}" in forwarded
+    assert f"{root}/images/flagtree.sif" in args and f"{root}/gcx/vpy" in args
+    assert args[-6:] == ["--benchmark-input", matrix, "--pytest-args", "-k 'a or b'",
+                         "--results-dir", f"{repo}/slurm_results/123/results"]
