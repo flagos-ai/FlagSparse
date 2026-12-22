@@ -351,7 +351,7 @@ def _native_case(lengths, dtype, col_dtype, ptr_dtype, n=4099):
     return data, col, ptr, x, (len(lengths), n)
 
 
-def _new_prepared(data, col, ptr, shape, alg, **kwargs):
+def _new_prepared(data, col, ptr, shape, alg, request=None, **kwargs):
     if alg in spmv_mod._csr_config.HCU_NON_VARIANTS:
         spec = spmv_mod.get_spmv_csr_algorithm_spec(alg)
         if spmv_mod._csr_config.dtype_name(data.dtype) not in spec["value_dtypes"]:
@@ -361,6 +361,10 @@ def _new_prepared(data, col, ptr, shape, alg, **kwargs):
     except spmv_mod._csr_config.BackendCapabilityUnavailable as exc:
         # Missing hardware/compiler capabilities are distinct from compilation
         # and runtime faults, which must propagate as failures.
+        if (request is not None and spmv_mod._backend_name() == "cuda"
+                and request.config.getoption("require_flagtree", default=False)
+                and spmv_mod.get_spmv_csr_algorithm_spec(alg).get("uses_tle_raw")):
+            pytest.fail(f"Required CUDA TLE route {alg} is unavailable: {exc}")
         pytest.skip(str(exc))
 
 
@@ -832,6 +836,42 @@ def test_spmv_csr_complex_cancellation(alg, dtype, op):
 
 
 # Explicit migrated algorithms share this operator's marker, golden and tolerance.
+
+@pytest.mark.spmv_csr
+@pytest.mark.skipif(common._backend_name() != "cuda" or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("alg,config", [
+    ("csr_subgroup_pair_mixed", {"csr_subgroup_pair_mixed": {"prefetch_chunks": k}}) for k in (1, 2)
+] + [
+    ("csr_nnz_tile_reduce", dict(plan_mode=mode, block_nnz=8, reduce_block_size=4, workspace_bytes=256))
+    for mode in ("compact", "fixed")
+])
+@pytest.mark.parametrize("dtype,output", [
+    (torch.float16, torch.float16), (torch.float16, torch.float32),
+    (torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32),
+    (torch.float32, torch.float32), (torch.float32, torch.float64), (torch.float64, torch.float64),
+])
+def test_spmv_csr_non_real_reductions(alg, config, dtype, output):
+    # (1+d)(1-d)-1 must survive even when the final output is FP32.
+    d = 2.0 ** (-26 if dtype == torch.float64 else -13 if dtype == torch.float32 else -4)
+    a = torch.tensor([1 + d, -1] + [0.125] * 513, dtype=dtype, device="cuda")
+    col = torch.tensor([0] + [1] * 514, dtype=torch.int32, device=a.device)
+    ptr = torch.tensor([0, 2, 2, 515, 515], dtype=torch.int64, device=a.device)
+    x = torch.tensor([1 - d, 0., 1., 0.], dtype=dtype, device=a.device)[::2]
+    expected = torch.tensor([-d * d, 0, 513 / 8, 0], dtype=output)
+    route = spmv_mod.prepare_spmv_csr(a, col, ptr, (4, 2), alg=alg, config=config, op="non")
+    backing = torch.full((8,), float("nan"), dtype=output, device=a.device)
+    out = backing[::2]
+    for factor in (1, -1):
+        a.mul_(factor)
+        out.fill_(float("nan"))
+        actual, meta = spmv_mod.flagsparse_spmv_csr_run(route, x, out=out, return_meta=True)
+        assert actual is out and meta["alg_resolved"] == alg
+        assert meta["compute_dtype"] == ("float64" if dtype in (torch.float32, torch.float64) else "float32")
+        assert torch.isnan(backing[1::2]).all()
+        torch.testing.assert_close(actual.cpu(), expected * factor, rtol=0, atol=0)
+        if alg == "csr_nnz_tile_reduce":
+            assert meta["plan_builds"] == 1 and meta["workspace_peak_bytes"] <= 256
+
 
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -3310,6 +3350,23 @@ _ALPHA_CSR_ROUTES = _csr_mark_raw(tuple(
     for op in spmv_mod.get_spmv_csr_algorithm_spec(alg)["ops"]
 ))
 
+_CUDA_FP32_FP64 = pytest.param(
+    torch.float32, torch.float64, id="mixed-f32-f64",
+    marks=pytest.mark.skipif(spmv_mod._backend_name() != "cuda", reason="FP32 to FP64 requires CUDA"),
+)
+_CUDA_FP32_WIDE = pytest.param(
+    torch.float32, id="mixed-f32-f64",
+    marks=pytest.mark.skipif(spmv_mod._backend_name() != "cuda", reason="FP32 to FP64 requires CUDA"),
+)
+
+
+def _raw_fp64_sum_inputs(a, ptr, x):
+    """Exact dyadic sums retain low bits that a final FP32-to-FP64 cast loses."""
+    a.fill_(2.0 ** -30)
+    nonempty = ptr[1:] > ptr[:-1]
+    a[ptr[:-1][nonempty].long()] = 1
+    x.fill_(1)
+
 
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg", _csr_mark_raw((
@@ -3362,6 +3419,7 @@ def test_spmv_csr_alpha_hcu_wave64(alg, dtype, output_dtype, record_property):
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg,op", _ALPHA_CSR_ROUTES)
 @pytest.mark.parametrize("dtype,output_dtype", [
+    _CUDA_FP32_FP64,
     pytest.param(torch.float16, torch.float16, id="mixed-f16-f16"),
     pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
     pytest.param(torch.bfloat16, torch.bfloat16, id="mixed-bf16-bf16"),
@@ -3371,7 +3429,7 @@ def test_spmv_csr_alpha_hcu_wave64(alg, dtype, output_dtype, record_property):
     pytest.param(torch.complex64, torch.complex64, id="regular-c64"),
     pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
 ])
-def test_spmv_csr_alpha_csr_native(alg, op, dtype, output_dtype, monkeypatch, record_property):
+def test_spmv_csr_alpha_csr_native(alg, op, dtype, output_dtype, monkeypatch, record_property, request):
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     from tests.pytest.param_shapes import QUICK_MODE
 
@@ -3394,13 +3452,18 @@ def test_spmv_csr_alpha_csr_native(alg, op, dtype, output_dtype, monkeypatch, re
         x = backing[::3]
         v = (torch.arange(inner, device=a.device) % 5 - 2).float() / 8
         x.copy_((torch.complex(v, v.flip(0) + .25) if dtype.is_complex else v).to(dtype))
+        if dtype == torch.float32 and output_dtype == torch.float64:
+            _raw_fp64_sum_inputs(a, ptr, x)
         before = [t.clone() for t in (a, col, ptr, x)]
         storage = torch.full((outer * 3,), float("nan"), dtype=output_dtype, device=a.device)
         out = storage[::3]
-        route = _new_prepared(a, col, ptr, shape, alg, op=op)
+        route = _new_prepared(a, col, ptr, shape, alg, op=op, request=request)
         ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
         expected = golden_csr(a.to(ref_dtype), col, ptr, x.to(ref_dtype), shape, op).to(output_dtype)
         rtol, atol = close_tolerances(output_dtype)
+        if dtype == torch.float32 and output_dtype == torch.float64:
+            rtol = atol = 0
+            assert not torch.equal(expected, expected.float().double())
         for timing in (False, True):
             out.fill_(float("nan"))
             actual, meta = spmv_mod.flagsparse_spmv_csr_run(route, x, out=out, timing=timing, return_meta=True)
@@ -3410,6 +3473,7 @@ def test_spmv_csr_alpha_csr_native(alg, op, dtype, output_dtype, monkeypatch, re
             assert meta["process_cpu_ms"] == 0 and meta["y_stride"] == (3,)
             assert meta["uses_tle_raw"] == (alg in spmv_mod._csr_config.ALPHA_MODES)
             assert meta["compute_dtype"] == spmv_mod.get_spmv_csr_algorithm_spec(alg)["compute_dtype_by_input"][str(dtype).removeprefix("torch.")]
+            assert meta["output_dtype"] == str(output_dtype).removeprefix("torch.")
         high = spmv_mod.flagsparse_spmv_csr(a, col, ptr, x, shape, alg=alg, op=op, out_dtype=output_dtype)
         torch.testing.assert_close(high, out, rtol=rtol, atol=atol)
         for original, saved in zip((a, col, ptr, x), before):
@@ -3448,74 +3512,81 @@ _ALPHA_VARIANTS = [
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg,config", _csr_mark_raw(tuple(_ALPHA_VARIANTS)))
 @pytest.mark.parametrize("dtype,output_dtype", [
+    _CUDA_FP32_FP64,
     pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
     pytest.param(torch.bfloat16, torch.float32, id="mixed-bf16-f32"),
     pytest.param(torch.float64, torch.float64, id="regular-f64"),
     pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
 ])
-def test_spmv_csr_alpha_csr_variants(alg, config, dtype, output_dtype):
+def test_spmv_csr_alpha_csr_variants(alg, config, dtype, output_dtype, request):
     # A,B,B,B -> B,B,C,C, empty row gaps, tile/event exact boundaries,
     # single long row, row-window tails and forced boundary batches.
     lengths = [1, 5, 2, 0, 32, 0, 256, 33] + [0] * 35 + [4097, 1, 0]
     a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32, torch.int64, n=7)
     a.fill_(1 / 16)
     x.fill_(1 / 8)
+    if dtype == torch.float32 and output_dtype == torch.float64:
+        _raw_fp64_sum_inputs(a, ptr, x)
     cfg = dict(config)
     if alg == "csr_alpha_merge_boundary_raw":
         # One resident CTA plus output, with several batches for this input.
-        comp = 16 if dtype == torch.complex128 else 8 if dtype == torch.float64 else 4
+        comp = 16 if dtype == torch.complex128 else 8 if output_dtype == torch.float64 else 4
         cfg["workspace_limit_bytes"] = 2 * comp
-    route = _new_prepared(a, col, ptr, shape, alg, config=cfg)
+    route = _new_prepared(a, col, ptr, shape, alg, config=cfg, request=request)
     actual, meta = spmv_mod.flagsparse_spmv_csr_run(route, x, out_dtype=output_dtype, return_meta=True)
     ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
     expected = golden_csr(a.to(ref_dtype), col, ptr, x.to(ref_dtype), shape, "non").to(output_dtype)
     rtol, atol = close_tolerances(output_dtype)
+    if dtype == torch.float32 and output_dtype == torch.float64:
+        rtol = atol = 0
     torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+    if dtype == torch.float32 and output_dtype == torch.float64:
+        assert meta["compute_dtype"] == meta["output_dtype"] == "float64"
+        assert not torch.equal(expected, expected.float().double())
     if alg == "csr_alpha_merge_boundary_raw":
         assert meta["boundary_batches"] > 1
         assert meta["workspace_peak_bytes"] <= cfg["workspace_limit_bytes"]
 
 
 @pytest.mark.spmv_csr
-@pytest.mark.parametrize("alg", _csr_mark_raw(spmv_mod._csr_config.ALPHA_ALGORITHMS))
+@pytest.mark.parametrize("alg,op", _ALPHA_CSR_ROUTES)
 @pytest.mark.parametrize("dtype", [pytest.param(torch.float16, id="mixed-f16"),
-                                   pytest.param(torch.bfloat16, id="mixed-bf16")])
-def test_spmv_csr_alpha_csr_wide_and_empty(alg, dtype):
+                                   pytest.param(torch.bfloat16, id="mixed-bf16"), _CUDA_FP32_WIDE])
+def test_spmv_csr_alpha_csr_wide_and_empty(alg, op, dtype, request):
     device = accelerator_device()
-    delta = 2 ** (-11 if dtype == torch.float16 else -9)
+    wide_dtype = torch.float64 if dtype == torch.float32 else torch.float32
+    delta = 2 ** ({torch.float16: -11, torch.bfloat16: -9, torch.float32: -30}[dtype])
     data = torch.zeros(2049, dtype=dtype, device=device)
     data[0], data[-1] = 1, delta
-    native_transpose = alg == "csr_alpha_transpose_raw"
-    if native_transpose:
-        shape, op = (2049, 1), "trans"
+    if op != "non":
+        shape = (2049, 1)
         ptr = torch.arange(2050, dtype=torch.int64, device=device)
         col = torch.zeros(2049, dtype=torch.int32, device=device)
         x = torch.ones(2049, dtype=dtype, device=device)
     else:
-        shape, op = (1, 2), "non"
+        shape = (1, 2)
         ptr = torch.tensor([0, 2049], dtype=torch.int64, device=device)
         col = torch.zeros(2049, dtype=torch.int32, device=device)
         col[-1] = 1
         x = torch.ones(2, dtype=dtype, device=device)
-    route = _new_prepared(data, col, ptr, shape, alg, op=op)
-    actual = spmv_mod.flagsparse_spmv_csr_run(route, x, out_dtype=torch.float32)
-    expected = torch.tensor([1 + delta], dtype=torch.float32, device=device)
+    route = _new_prepared(data, col, ptr, shape, alg, op=op, request=request)
+    actual = spmv_mod.flagsparse_spmv_csr_run(route, x, out_dtype=wide_dtype)
+    expected = torch.tensor([1 + delta], dtype=wide_dtype, device=device)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert not torch.equal(actual, actual.to(dtype).float())
+    assert not torch.equal(actual, actual.to(dtype).to(wide_dtype))
     for shape in ((0, 7), (7, 0), (7, 5)):
-        for op in spmv_mod.get_spmv_csr_algorithm_spec(alg)["ops"]:
-            a = torch.empty(0, dtype=dtype, device=device)
-            col = torch.empty(0, dtype=torch.int32, device=device)
-            ptr = torch.zeros(shape[0] + 1, dtype=torch.int64, device=device)
-            inner, outer = shape[::-1] if op == "non" else shape
-            x = torch.ones(inner, dtype=dtype, device=device)
-            route = _new_prepared(a, col, ptr, shape, alg, op=op)
-            for output_dtype in (dtype, torch.float32):
-                storage = torch.full((outer * 3,), float("nan"), dtype=output_dtype, device=device)
-                out = storage[::3]
-                actual = spmv_mod.flagsparse_spmv_csr_run(route, x, out=out)
-                assert actual is out
-                torch.testing.assert_close(actual, torch.zeros_like(out), rtol=0, atol=0)
+        a = torch.empty(0, dtype=dtype, device=device)
+        col = torch.empty(0, dtype=torch.int32, device=device)
+        ptr = torch.zeros(shape[0] + 1, dtype=torch.int64, device=device)
+        inner, outer = shape[::-1] if op == "non" else shape
+        x = torch.ones(inner, dtype=dtype, device=device)
+        route = _new_prepared(a, col, ptr, shape, alg, op=op, request=request)
+        for output_dtype in (dtype, wide_dtype):
+            storage = torch.full((outer * 3,), float("nan"), dtype=output_dtype, device=device)
+            out = storage[::3]
+            actual = spmv_mod.flagsparse_spmv_csr_run(route, x, out=out)
+            assert actual is out
+            torch.testing.assert_close(actual, torch.zeros_like(out), rtol=0, atol=0)
 
 
 @pytest.mark.spmv_csr
@@ -3534,6 +3605,7 @@ def test_spmv_csr_alpha_csr_wide_and_empty(alg, dtype):
      [0, 1, 3, 4, 255, 256, 257, 1025, 0]),
 ), ids=("line-multiple-rounds", "flat-empty-row-span", "adaptive-arena-reuse", "bucket-whole-row"))
 @pytest.mark.parametrize("dtype,output_dtype", [
+    _CUDA_FP32_FP64,
     pytest.param(torch.float16, torch.float16, id="mixed-f16-f16"),
     pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
     pytest.param(torch.bfloat16, torch.bfloat16, id="mixed-bf16-bf16"),
@@ -3541,23 +3613,30 @@ def test_spmv_csr_alpha_csr_wide_and_empty(alg, dtype):
     pytest.param(torch.float64, torch.float64, id="regular-f64"),
     pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
 ])
-def test_spmv_csr_alpha_csr_shared_lifecycle(alg, config, lengths, dtype, output_dtype):
+def test_spmv_csr_alpha_csr_shared_lifecycle(alg, config, lengths, dtype, output_dtype, request):
     # Exercise repeated producer rounds, cross-warp output compaction, many
     # empty-row strips and reuse of the same arena by different row-blocks.
     a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int64, torch.int32, n=7)
     a.fill_(complex(1 / 16, 1 / 32) if dtype.is_complex else 1 / 16)
     x.fill_(complex(1 / 8, -1 / 16) if dtype.is_complex else 1 / 8)
-    route = _new_prepared(a, col, ptr, shape, alg, config=config)
+    if dtype == torch.float32 and output_dtype == torch.float64:
+        _raw_fp64_sum_inputs(a, ptr, x)
+    route = _new_prepared(a, col, ptr, shape, alg, config=config, request=request)
     ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
     expected = golden_csr(a.to(ref_dtype), col, ptr, x.to(ref_dtype), shape, "non").to(output_dtype)
     storage = torch.full((shape[0] * 3,), float("nan"), dtype=output_dtype, device=a.device)
     out = storage[::3]
     rtol, atol = close_tolerances(output_dtype)
+    if dtype == torch.float32 and output_dtype == torch.float64:
+        rtol = atol = 0
     for _ in range(3):
         out.fill_(float("nan"))
         result, meta = spmv_mod.flagsparse_spmv_csr_run(route, x, out=out, return_meta=True)
         assert result is out
         torch.testing.assert_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    if dtype == torch.float32 and output_dtype == torch.float64:
+        assert meta["compute_dtype"] == meta["output_dtype"] == "float64"
+        assert not torch.equal(expected, expected.float().double())
     if alg in ("csr_alpha_line_raw", "csr_alpha_bucket_raw"):
         assert not meta["floating_point_atomic"]
         assert meta["initialization"] == "kernel_writes_all_rows"
@@ -3573,21 +3652,22 @@ def test_spmv_csr_alpha_csr_shared_lifecycle(alg, config, lengths, dtype, output
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg", _csr_mark_raw(spmv_mod._csr_config.ALPHA_ALGORITHMS))
 @pytest.mark.parametrize("dtype", [pytest.param(torch.float16, id="mixed-f16"),
-                                   pytest.param(torch.bfloat16, id="mixed-bf16")])
-def test_spmv_csr_alpha_csr_wide_fallback(alg, dtype, monkeypatch):
+                                   pytest.param(torch.bfloat16, id="mixed-bf16"), _CUDA_FP32_WIDE])
+def test_spmv_csr_alpha_csr_wide_fallback(alg, dtype, monkeypatch, request):
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
 
     class InjectedIndexCompatibilityError(RuntimeError):
         pass
 
     a, col, ptr, x, shape = _native_case([2], dtype, torch.int64, torch.int64, n=1)
-    delta = 2 ** (-11 if dtype == torch.float16 else -9)
+    wide_dtype = torch.float64 if dtype == torch.float32 else torch.float32
+    delta = 2 ** ({torch.float16: -11, torch.bfloat16: -9, torch.float32: -30}[dtype])
     a.copy_(torch.tensor([1, delta], dtype=dtype, device=a.device))
     col.zero_()
     x.fill_(1)
     op = "conj" if alg == "csr_alpha_transpose_raw" else "non"
-    prepared = _new_prepared(a, col, ptr, shape, alg, op=op)
-    out = torch.full((3,), float("nan"), dtype=torch.float32, device=a.device)[::3]
+    prepared = _new_prepared(a, col, ptr, shape, alg, op=op, request=request)
+    out = torch.full((3,), float("nan"), dtype=wide_dtype, device=a.device)[::3]
     original = kernels.run_alpha_spmv
 
     def require_i32(route, vector, output, timing, phase):
@@ -3603,8 +3683,9 @@ def test_spmv_csr_alpha_csr_wide_fallback(alg, dtype, monkeypatch):
     monkeypatch.setattr(kernels, "run_alpha_spmv", require_i32)
     actual, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, return_meta=True)
     assert actual is out and meta["index_fallback_applied"]
-    torch.testing.assert_close(actual, a.float().sum().reshape(1), rtol=0, atol=0)
-    assert not torch.equal(actual, actual.to(dtype).float())
+    torch.testing.assert_close(actual, a.to(wide_dtype).sum().reshape(1), rtol=0, atol=0)
+    assert not torch.equal(actual, actual.to(dtype).to(wide_dtype))
+    assert meta["compute_dtype"] == meta["output_dtype"] == str(wide_dtype).removeprefix("torch.")
     prepared.index_fallback_policy = "strict"
     with pytest.raises(InjectedIndexCompatibilityError, match="unsupported int64"):
         spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
@@ -3625,21 +3706,25 @@ _PORTFOLIO_CSR_TYPES = [
 ]
 
 
-def _portfolio_csr_prepare(a, col, ptr, shape, alg, **kwargs):
+def _portfolio_csr_prepare(a, col, ptr, shape, alg, request=None, **kwargs):
     policy = spmv_mod._csr_config
     reason = policy.portfolio_tle_reason(alg, backend=spmv_mod._backend_name())
     if reason:
+        if (request is not None and spmv_mod._backend_name() == "cuda"
+                and request.config.getoption("require_flagtree", default=False)
+                and policy.algorithm_spec(alg).get("uses_tle_raw")):
+            pytest.fail(f"Required CUDA TLE route {alg} is unavailable: {reason}")
         pytest.skip(reason)
     if spmv_mod._backend_name() not in policy.algorithm_spec(alg)["backends"]:
         pytest.skip("native CUDA portfolio profile unavailable")
-    return _new_prepared(a, col, ptr, shape, alg, **kwargs)
+    return _new_prepared(a, col, ptr, shape, alg, request=request, **kwargs)
 
 
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg", _PORTFOLIO_CSR_ALGORITHMS)
-@pytest.mark.parametrize("dtype,output_dtype", _PORTFOLIO_CSR_TYPES)
+@pytest.mark.parametrize("dtype,output_dtype", _PORTFOLIO_CSR_TYPES + [_CUDA_FP32_FP64])
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
-def test_spmv_csr_portfolio_native(alg, dtype, output_dtype, op, monkeypatch, record_property):
+def test_spmv_csr_portfolio_native(alg, dtype, output_dtype, op, monkeypatch, record_property, request):
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     from tests.pytest.param_shapes import QUICK_MODE
 
@@ -3663,13 +3748,18 @@ def test_spmv_csr_portfolio_native(alg, dtype, output_dtype, op, monkeypatch, re
         x = storage[::3]
         xr = (torch.arange(inner, device=a.device) % 5 - 2).float() / 8
         x.copy_((torch.complex(xr, xr.flip(0) / 2 + .25) if dtype.is_complex else xr).to(dtype))
+        if dtype == torch.float32 and output_dtype == torch.float64:
+            _raw_fp64_sum_inputs(a, ptr, x)
         originals = [t.clone() for t in (a, col, ptr, x)]
         backing = torch.full((outer * 3,), float("nan"), dtype=output_dtype, device=a.device)
         out = backing[::3]
-        prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, op=op)
+        prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, op=op, request=request)
         rtol, atol = close_tolerances(output_dtype)
         reference_dtype = torch.complex128 if dtype.is_complex else torch.float64
         expected = golden_csr(a.to(reference_dtype), col, ptr, x.to(reference_dtype), shape, op).to(output_dtype)
+        if dtype == torch.float32 and output_dtype == torch.float64:
+            rtol = atol = 0
+            assert not torch.equal(expected, expected.float().double())
         for timing in (False, True):
             out.fill_(float("nan"))
             actual, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, timing=timing, return_meta=True)
@@ -3678,6 +3768,7 @@ def test_spmv_csr_portfolio_native(alg, dtype, output_dtype, op, monkeypatch, re
             assert meta["ms"] == meta["gpu_ms"] + meta["process_cpu_ms"]
             assert meta["process_cpu_ms"] == 0 and meta["descriptor_peak_bytes"] == 0
             assert meta["y_stride"] == (3,)
+            assert meta["output_dtype"] == str(output_dtype).removeprefix("torch.")
             assert meta["plan_strategy"] == "no_runtime_plan"
             assert meta["transpose_strategy"] == ("none" if op == "non" else "per_run_csr_rebuild")
         high = spmv_mod.flagsparse_spmv_csr(a, col, ptr, x, shape, alg=alg, op=op, out_dtype=output_dtype)
@@ -3699,18 +3790,21 @@ def test_spmv_csr_portfolio_native(alg, dtype, output_dtype, op, monkeypatch, re
 
 @pytest.mark.spmv_csr
 @pytest.mark.parametrize("alg", _PORTFOLIO_CSR_ALGORITHMS)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["mixed-f16", "mixed-bf16"])
+@pytest.mark.parametrize("dtype", [pytest.param(torch.float16, id="mixed-f16"),
+                                   pytest.param(torch.bfloat16, id="mixed-bf16"), _CUDA_FP32_WIDE])
 @pytest.mark.parametrize("op", ["non", "trans", "conj"])
-def test_spmv_csr_portfolio_wide_fallback(alg, dtype, op, monkeypatch, record_property):
+def test_spmv_csr_portfolio_wide_fallback(alg, dtype, op, monkeypatch, record_property, request):
     from copy import copy
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
 
     a, col, ptr, _, shape = _native_case([2], dtype, torch.int64, torch.int64, n=1)
     col.zero_()
-    a.copy_(torch.tensor([1, 2 ** (-12 if dtype == torch.float16 else -8)], dtype=dtype, device=a.device))
+    wide_dtype = torch.float64 if dtype == torch.float32 else torch.float32
+    delta = 2 ** ({torch.float16: -12, torch.bfloat16: -8, torch.float32: -30}[dtype])
+    a.copy_(torch.tensor([1, delta], dtype=dtype, device=a.device))
     x = torch.ones(1, dtype=dtype, device=a.device)
-    out = torch.full((3,), float("nan"), dtype=torch.float32, device=a.device)[::3]
-    prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, op=op)
+    out = torch.full((3,), float("nan"), dtype=wide_dtype, device=a.device)[::3]
+    prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, op=op, request=request)
     original = kernels.run_portfolio
 
     def require_i32(route, vector, output, timing, phase):
@@ -3725,18 +3819,19 @@ def test_spmv_csr_portfolio_wide_fallback(alg, dtype, op, monkeypatch, record_pr
 
     monkeypatch.setattr(kernels, "run_portfolio", require_i32)
     result, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out, return_meta=True)
-    expected = a.float().sum().reshape(1)
+    expected = a.to(wide_dtype).sum().reshape(1)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     assert result is out and meta["index_fallback_applied"]
-    assert not torch.equal(result, expected.to(dtype).float())
+    assert not torch.equal(result, expected.to(dtype).to(wide_dtype))
+    assert meta["compute_dtype"] == meta["output_dtype"] == str(wide_dtype).removeprefix("torch.")
     prepared.index_fallback_policy = "strict"
     with pytest.raises(RuntimeError, match="unsupported int64"):
         spmv_mod.flagsparse_spmv_csr_run(prepared, x, out=out)
     old = spmv_mod._configure_spmv_route(copy(prepared), "row_vector")
     assert old.raw_function is None and old.thread_layout is None and old.compiler_environment == {}
     assert prepared.alg == alg
-    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype), compute_dtype="float32",
-                           output_dtype="torch.float32", opA=op, opB="non").items():
+    for key, value in dict(algorithm=alg, a_dtype=str(dtype), rhs_dtype=str(dtype),
+                           compute_dtype=meta["compute_dtype"], output_dtype=str(wide_dtype), opA=op, opB="non").items():
         record_property(key, value)
 
 
@@ -3752,14 +3847,15 @@ def test_spmv_csr_portfolio_wide_fallback(alg, dtype, op, monkeypatch, record_pr
 @pytest.mark.parametrize("dtype,output_dtype", [
     pytest.param(torch.float16, torch.float32, id="mixed-f16-f32"),
     pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
+    _CUDA_FP32_FP64,
 ])
-def test_spmv_csr_portfolio_config_and_empty(alg, config, dtype, output_dtype, record_property):
+def test_spmv_csr_portfolio_config_and_empty(alg, config, dtype, output_dtype, record_property, request):
     for lengths, n in (([], 7), ([0] * 9, 0), ([0] * 9, 7), ([0, 1, 33, 512, 0, 513], 7)):
         a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32, torch.int64, n=n)
         # Integer-valued products are exact even when half-output cancellation occurs.
         a.fill_(1)
         x.fill_(1)
-        prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, config=config)
+        prepared = _portfolio_csr_prepare(a, col, ptr, shape, alg, config=config, request=request)
         result, meta = spmv_mod.flagsparse_spmv_csr_run(prepared, x, out_dtype=output_dtype, return_meta=True)
         expected = torch.tensor(lengths, dtype=output_dtype, device=result.device)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
@@ -3773,16 +3869,17 @@ def test_spmv_csr_portfolio_config_and_empty(alg, config, dtype, output_dtype, r
 @pytest.mark.parametrize("dtype,output_dtype", [
     pytest.param(torch.bfloat16, torch.float32, id="mixed-bf16-f32"),
     pytest.param(torch.complex128, torch.complex128, id="regular-c128"),
+    _CUDA_FP32_FP64,
 ])
 @pytest.mark.parametrize("flush_mode,expected_flushes", [("change", 1), ("chunk", 8)])
 @pytest.mark.tle_raw
-def test_spmv_csr_portfolio_diagnostic_counter_isolation(dtype, output_dtype, flush_mode, expected_flushes):
+def test_spmv_csr_portfolio_diagnostic_counter_isolation(dtype, output_dtype, flush_mode, expected_flushes, request):
     from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
     a, col, ptr, x, shape = _native_case([256], dtype, torch.int32, torch.int32, n=1)
     a.fill_(1)
     x.fill_(1)
     plan = _portfolio_csr_prepare(a, col, ptr, shape, "csr_cursor_stream_atomic",
-                                  config={"nnz_per_warp": 256, "flush_mode": flush_mode})
+                                  config={"nnz_per_warp": 256, "flush_mode": flush_mode}, request=request)
     collected = []
     with kernels._portfolio_diagnostics(counter_hook=lambda tensor, label: collected.append((tensor, label))):
         diagnostic = spmv_mod.flagsparse_spmv_csr_run(plan, x, out_dtype=output_dtype)
@@ -3824,9 +3921,15 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
     cases = [[0] * 16 + [5] * 1023 + [1, 0]]
     if not QUICK_MODE:
         cases.append([0, 1, 8, 9, 15, 16, 31, 32, 63, 64, 65, 257] * 32 + [0, 65537, 0] + [0] * 512)
+        if alg == "csr_alpha_vector_wave_raw":
+            # One elected owner, two owners (subgroup fallback) and a partial
+            # final wave. Plenty of short rows keep the vector width below 64.
+            cases.append([3, 513] + [1] * 254 + [512, 514] + [2] * 255 + [1025])
+        if alg in ("csr_row_tile_dual", "csr_row_subgroup_dual", "csr_row_vector_packed"):
+            cases.append([0, 1, 4, 5, 7, 9, 12, 13] * 7 + [3])
     for index, lengths in enumerate(cases):
         a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32,
-                                             torch.int64 if index else torch.int32, n=127)
+                                             torch.int64 if index == 1 else torch.int32, n=127)
         # Exact binary fractions distinguish missed lanes from tolerance effects.
         a.fill_(1 / 16)
         x.copy_(((torch.arange(127, device=x.device) % 7) - 3).to(dtype) / 8)
@@ -3851,13 +3954,48 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
             out.fill_(float("nan"))
             assert run(plan, x, out=out) is out
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            cache = getattr(plan, "_hcu_launch", None)
+            if (cache is not None and index == 0 and
+                    (base in ("row_tile", "row_vector", "row_subgroup_stream", "csr_alpha_vector_raw")
+                     or plan.compiler_environment.get("hcu_single_window"))):
+                # A real hit must see updated values, current stream and the
+                # same output allocation. An offset view requires a new bind.
+                stream = torch.cuda.Stream(device=x.device)
+                stream.wait_stream(torch.cuda.current_stream(x.device))
+                before = cache.hits
+                with torch.cuda.stream(stream):
+                    x.neg_()
+                    out.fill_(float("nan"))
+                    assert run(plan, x, out=out) is out
+                torch.cuda.current_stream(x.device).wait_stream(stream)
+                assert cache.hits == before + 1, (plan.alg, cache.misses, cache.ineligible)
+                torch.testing.assert_close(out, -expected, rtol=0, atol=0)
+                x.neg_()
+                other = torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)[1:]
+                other.copy_(x)
+                misses = cache.misses
+                assert run(plan, other, out=out) is out
+                assert cache.misses == misses + 1
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
             check, meta = run(plan, -x, out_dtype=output_dtype, return_meta=True)
             assert meta["alg_resolved"] == meta["alg_requested"] == plan.alg
             assert meta.get("hcu_variant_base") == (base if plan is prepared else None)
             torch.testing.assert_close(check, -expected, rtol=0, atol=0)
         assert meta["hcu_variant_path"]
         if base == "csr_alpha_merge_boundary_raw":
-            assert meta["hcu_variant_path"] == "boundary_runs"
+            assert meta["hcu_variant_path"] == ("grid_boundary_runs" if alg == "csr_alpha_merge_grid_raw"
+                                                 else "boundary_runs")
+            if alg == "csr_alpha_merge_grid_raw" and not QUICK_MODE and index == 0:
+                # Exercise the implicit first header AND explicit later offsets.
+                component = torch.float64 if dtype in (torch.float32, torch.float64) else torch.float32
+                width = 8 if component == torch.float64 else 4
+                extra = len(lengths) * width if output_dtype != component else 0
+                limited = _new_prepared(a, col, ptr, shape, alg,
+                                        config={"workspace_limit_bytes": extra + 4 * width})
+                out.fill_(float("nan"))
+                value, info = run(limited, x, out=out, return_meta=True)
+                assert info["boundary_batches"] > 1
+                torch.testing.assert_close(value, expected, rtol=0, atol=0)
         with pytest.raises(ValueError, match="does not match"):
             run(prepared, x, alg=base)
 

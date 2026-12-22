@@ -538,7 +538,7 @@ class ConfigPolicy(unittest.TestCase):
     def test_mixed_nnz_type_and_workspace_contract(self):
         caps = policy.BackendCaps("rocm", "gfx936", "hip", 64, 1024, True, True, True)
         spec = policy.algorithm_spec("csr_nnz_tile_reduce")
-        self.assertEqual(spec["value_dtypes"], ("float16", "bfloat16"))
+        self.assertEqual(spec["value_dtypes"], ("float16", "bfloat16", "float32", "float64"))
         cfg, _ = policy.resolve_config("csr_nnz_tile_reduce", caps)
         self.assertEqual(cfg["block_nnz"], 128)
         self.assertEqual(cfg["plan_mode"], "compact")
@@ -551,7 +551,7 @@ class ConfigPolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 policy.resolve_config("csr_nnz_tile_reduce", caps, override)
         with self.assertRaises(NotImplementedError):
-            policy.validate_support("csr_nnz_tile_reduce", "non", "float32", "int32", "int32", caps)
+            policy.validate_support("csr_nnz_tile_reduce", "non", "complex64", "int32", "int32", caps)
 
     def setUp(self):
         self.cuda = policy.BackendCaps("cuda", "80", "cuda", 32, 1024, True, True, True, scan=True, fp32_atomic=True, fp64_atomic=True, int32_atomic=True)
@@ -562,15 +562,13 @@ class ConfigPolicy(unittest.TestCase):
     def test_registry_support(self):
         self.assertEqual(set(policy.list_algorithms()), set(policy.ALGORITHMS))
         for alg in policy.NEW_ALGORITHMS:
-            if alg in ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed"):
-                self.assertNotIn(alg, policy.list_algorithms(dtype="float32"))
-                self.assertIn(alg, policy.list_algorithms(dtype="bfloat16", backend="rocm"))
-                continue
             self.assertEqual(alg in policy.list_algorithms("non", "torch.float32", "rocm"),
                              "non" in policy.algorithm_spec(alg)["ops"] and "rocm" in policy.algorithm_spec(alg)["backends"])
             self.assertEqual(alg in policy.list_algorithms("trans", "float32", "cuda"),
                              "trans" in policy.algorithm_spec(alg)["ops"])
-            self.assertEqual(alg in policy.list_algorithms("non", "complex64", "cuda"), "non" in policy.algorithm_spec(alg)["ops"])
+            spec = policy.algorithm_spec(alg)
+            self.assertEqual(alg in policy.list_algorithms("non", "complex64", "cuda"),
+                             "non" in spec["ops"] and "complex64" in spec["value_dtypes"])
             for backend in ("metax", "mthreads", "ascend"):
                 self.assertNotIn(alg, policy.list_algorithms(backend=backend))
         with self.assertRaises(ValueError):
@@ -588,13 +586,14 @@ class ConfigPolicy(unittest.TestCase):
             self.assertEqual(spec["compute_dtype_by_input"]["complex64"], "complex64")
             self.assertEqual(spec["compute_dtype_by_input"]["float16"], "float32")
         for alg in policy.NEW_ALGORITHMS:
-            if alg in ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed"):
-                continue
             policy.resolve_config(alg, no_fp64)
             op = policy.algorithm_spec(alg)["ops"][0]
             for dtype in ("float16", "bfloat16", "complex64"):
-                policy.validate_support(alg, op, dtype, "int64", "int32", no_fp64)
+                if dtype in policy.algorithm_spec(alg)["value_dtypes"]:
+                    policy.validate_support(alg, op, dtype, "int64", "int32", no_fp64)
             for dtype in ("float32", "float64", "complex128"):
+                if dtype not in policy.algorithm_spec(alg)["value_dtypes"]:
+                    continue
                 with self.assertRaisesRegex(NotImplementedError, "FP64"):
                     policy.validate_support(
                         alg, op, dtype, "int64", "int32", no_fp64
@@ -930,9 +929,10 @@ class RocmFp32AccumulationPolicy(unittest.TestCase):
         compute = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute")
         predicate = next(n.value for n in compute.body if isinstance(n, ast.Assign)
                          and any(isinstance(t, ast.Name) and t.id == "native_rocm_fp32" for t in n.targets))
-        # row_subgroup_stream intentionally keeps its documented FP64 policy.
+        # Both subgroup reductions keep their documented FP64 policy.
         self.assertEqual(ast.unparse(predicate),
-                         "alg != 'row_subgroup_stream' and uses_native_rocm_fp32_accumulation(prepared)")
+                         "alg not in ('row_subgroup_stream', 'csr_subgroup_pair_mixed') and "
+                         "uses_native_rocm_fp32_accumulation(prepared)")
         self.assertIn("kernels.uses_native_rocm_fp32_accumulation(prepared)", bench)
         self.assertNotIn("max_row_nnz <= 8192", kernels)
         self.assertNotIn("tl.float32 if prepared.data.dtype == torch.float32", bench)
@@ -1151,7 +1151,7 @@ def test_independent_mixed_configuration_contracts():
         assert cfg["csr_subgroup_pair_mixed"]["prefetch_chunks"] == chunks
     with check.assertRaises(ValueError):
         policy.resolve_config("row_subgroup_stream", pcaps, {"csr_subgroup_pair_mixed": {"prefetch_chunks": 2}})
-    assert policy.algorithm_spec("csr_subgroup_pair_mixed")["value_dtypes"] == ("float16", "bfloat16")
+    assert policy.algorithm_spec("csr_subgroup_pair_mixed")["value_dtypes"] == ("float16", "bfloat16", "float32", "float64")
 
 
 def test_independent_mixed_kernels_are_distinct_and_native():
@@ -2098,10 +2098,14 @@ def test_abc_launch_arguments_match_jit_signatures():
     options = {"num_warps", "num_stages", "enable_fp_fusion"}
     visited = set()
     for node in ast.walk(runtime):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
-                and isinstance(node.func.value, ast.Name)):
+        if not isinstance(node, ast.Call):
             continue
-        name = node.func.value.id
+        launch = node.func.orelse if isinstance(node.func, ast.IfExp) else node.func
+        if not (isinstance(launch, ast.Subscript) and isinstance(launch.value, ast.Name)):
+            continue
+        name = launch.value.id
+        if isinstance(node.func, ast.IfExp):
+            assert ast.unparse(node.func.body) == f"cache.bind({name}, grid)"
         if name == "kernel":
             selection = assignments[name]
             assert isinstance(selection, ast.IfExp)

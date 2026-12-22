@@ -57,6 +57,12 @@ HCU_NON_VARIANTS = {
     "csr_alpha_partition_prefetch_raw": "csr_alpha_partition_raw",
     "csr_alpha_line_compact_raw": "csr_alpha_line_raw",
     "csr_alpha_merge_run_boundary_raw": "csr_alpha_merge_boundary_raw",
+    "csr_row_vector_packed": "row_vector",
+    "csr_row_subgroup_dual": "row_subgroup_stream",
+    "csr_row_tile_dual": "row_tile",
+    "csr_rowwindow_wave_smem_reduce": "csr_rowwindow_smem_reduce",
+    "csr_alpha_vector_wave_raw": "csr_alpha_vector_raw",
+    "csr_alpha_merge_grid_raw": "csr_alpha_merge_boundary_raw",
 }
 HCU_VARIANT_FIELDS = ("hcu_variant_base", "hcu_variant_path")
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -83,6 +89,10 @@ class _AlphaRawSource:
         if self.hcu_resources is not None:
             prefix += f"#define FLAGSPARSE_HCU_ALPHA_TILE {self.hcu_resources['tile_capacity']}\n"
             prefix += f"#define FLAGSPARSE_HCU_ALPHA_SCRATCH_BYTES {self.hcu_resources['scratch_bytes']}\n"
+            if self.hcu_resources.get("vector_wave"):
+                prefix += "#define FLAGSPARSE_HCU_VECTOR_WAVE 1\n"
+            if self.hcu_resources.get("merge_grid"):
+                prefix += "#define FLAGSPARSE_HCU_MERGE_GRID 1\n"
             if "non_mode" in self.hcu_resources:
                 for key in ("non_mode", "non_q"):
                     prefix += f"#define FLAGSPARSE_HCU_{key.upper()} {int(self.hcu_resources[key])}\n"
@@ -443,7 +453,7 @@ def algorithm_spec(alg):
         spec.update(name=name, ops=("non",), backends=("rocm",), compiler_backend="hcu",
                     hcu_variant_base=base, transpose_strategy="unsupported",
                     runtime_process=False, runtime_process_ops=(), validation="hardware_unverified")
-        if base in ("legacy_rowpar", "row_tile"):
+        if base in ("legacy_rowpar", "row_tile", "row_vector", "row_subgroup_stream") or name == "csr_alpha_vector_wave_raw":
             spec["value_dtypes"] = ("float16", "bfloat16", "float32", "float64")
             spec["compute_dtype_by_input"] = {dt: compute_dtype(base, dt) for dt in spec["value_dtypes"]}
         return spec
@@ -534,7 +544,8 @@ def algorithm_spec(alg):
         "uses_tle_raw": False,
         "implementation_version": 2 if name == "csr_nnz_local_reduce_atomic" else 1 if name in NON_ONLY_ALGORITHMS + EXPERIMENT_ALGORITHMS else IMPLEMENTATION_VERSION,
         "ops": ("non",) if name in NON_ONLY_ALGORITHMS else ("trans", "conj") if name == "csr_transpose_sharded_atomic" else ("non", "trans", "conj"),
-        "value_dtypes": ("float16", "bfloat16") if name in ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed") else VALUE_DTYPES,
+        "value_dtypes": (("float16", "bfloat16", "float32", "float64")
+                         if name in ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed") else VALUE_DTYPES),
         "index_dtypes": (
             ("int32",) if name == "legacy_bucket_vector" else ("int32", "int64")
         ),
@@ -980,6 +991,29 @@ def hcu_alpha_vector_width(nnz, rows):
     mean = nnz // max(rows, 1)
     return next((v for bound, v in ((4, 2), (8, 4), (16, 8), (32, 16), (64, 32))
                  if mean < bound), 64)
+
+
+def hcu_row_geometry(route, config, maximum):
+    """Return an explicit wave64 tile or decline an unbounded specialization."""
+    if route == "csr_row_vector_packed":
+        # Instead of one 128-thread program per short row, pack whole rows
+        # into a wave. A longer row must never be truncated.
+        if maximum > 64:
+            return None
+        v = max(2, 1 << (max(1, maximum) - 1).bit_length())
+        return (128 // v, v, 1, 2)
+    if route in ("csr_row_subgroup_dual", "csr_row_tile_dual"):
+        section = config[HCU_NON_VARIANTS[route]]
+        v = section["lanes_per_row"]
+        steps = max(1, (maximum + v - 1) // v)
+        if steps > 4:
+            return None
+        # Tile keeps the tuned parent geometry. Subgroup removes the serial
+        # loop over row groups and spreads the work across independent CTAs.
+        if route == "csr_row_tile_dual":
+            return (section["rows_per_program"], v, steps, section["num_warps"])
+        return (128 // v, v, steps, 2)
+    return None
 
 
 def hcu_non_raw_constants(alg, config, nnz, rows):

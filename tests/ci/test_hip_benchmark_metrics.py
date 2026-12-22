@@ -43,7 +43,7 @@ def test_hcu_spmv_native_vendor_preserves_precision_and_gates_timing(tmp_path, m
 
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(float16="float16", bfloat16="bfloat16", float32="float32"))
     monkeypatch.setitem(sys.modules, "tests.cusparse_generic_baseline", SimpleNamespace(benchmark_isolated=isolated))
-    run = load_functions("tests/test_spmv_csr.py", ["_hcu_native_vendor"], Path=Path)["_hcu_native_vendor"]
+    run = load_functions("tests/test_spmv_csr.py", ["_csr_native_vendor"], Path=Path)["_csr_native_vendor"]
     args = SimpleNamespace(csv_csr=str(tmp_path / "bench.csv"), vendor_timeout=30, iters=10, warmup=2)
     result = run(tensor("values"), tensor("cols"), tensor("ptr"), tensor("x"), (4, 3), "non",
                  SimpleNamespace(shape=(4,)), 1e-6, 1e-6, args, 1)

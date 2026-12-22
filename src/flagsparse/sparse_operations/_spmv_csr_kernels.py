@@ -2122,6 +2122,33 @@ def row_tile_kernel(
 
 
 @triton.jit
+def hcu_rows_kernel(A, CI, RP, X, Y, M, R: tl.constexpr, V: tl.constexpr,
+                    STEPS: tl.constexpr, ACC: tl.constexpr):
+    # Prepare proves every row fits STEPS*V. The two independent column
+    # gathers precede their RHS reads, while the lane addition order remains
+    # unchanged. No CTA-wide maximum, row-group loop or scratch allocation.
+    row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+    valid = row < M
+    start = tl.load(RP + row, valid, 0).to(tl.int64)
+    stop = tl.load(RP + row + 1, valid, 0).to(tl.int64)
+    pos = start[:, None] + tl.arange(0, V)[None, :]
+    acc = tl.zeros((R, V), ACC)
+    for step in tl.static_range(0, STEPS, 2):
+        p = pos + step * V
+        take = p < stop[:, None]
+        i = tl.load(CI + p, take, 0)
+        a = tl.load(A + p, take, 0).to(ACC)
+        if step + 1 < STEPS:
+            take2 = p + V < stop[:, None]
+            j = tl.load(CI + p + V, take2, 0)
+            b = tl.load(A + p + V, take2, 0).to(ACC)
+        acc += a * tl.load(X + i, take, 0).to(ACC)
+        if step + 1 < STEPS:
+            acc += b * tl.load(X + j, take2, 0).to(ACC)
+    tl.store(Y + row, tl.sum(acc, 1), valid)
+
+
+@triton.jit
 def row_subgroup_stream_kernel(
     A, CI, RP, X, Y, M, R: tl.constexpr, V: tl.constexpr,
     GROUPS: tl.constexpr, STAGES: tl.constexpr,
@@ -2495,7 +2522,7 @@ def build_plan(prepared, config, adaptive):
     }
 
 
-def compute(prepared, x, y, alg, config, plan=None):
+def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
     from . import _spmv_csr_config as _csr_config
     m = prepared.n_rows
     if not m:
@@ -2546,7 +2573,8 @@ def compute(prepared, x, y, alg, config, plan=None):
     # gfx936's FP64 accumulation doubles value traffic and register pressure,
     # but a row spanning more than two 16-wide chunks can exceed the public
     # FP32 tolerance.  The predicate is shared with the direct benchmark path.
-    native_rocm_fp32 = alg != "row_subgroup_stream" and uses_native_rocm_fp32_accumulation(prepared)
+    native_rocm_fp32 = (alg not in ("row_subgroup_stream", "csr_subgroup_pair_mixed")
+                        and uses_native_rocm_fp32_accumulation(prepared))
     acc_dtype = (
         torch.float32
         if native_rocm_fp32
@@ -2567,12 +2595,24 @@ def compute(prepared, x, y, alg, config, plan=None):
         c = config[alg]
         subgroup_pair_mixed_kernel[(triton.cdiv(m, c["rows_per_program"] * c["row_tiles_per_program"]),)](
             *args, m, x.stride(0), y.stride(0), R=c["rows_per_program"], V=c["lanes_per_row"],
-            GROUPS=c["row_tiles_per_program"], CHUNKS=c["prefetch_chunks"],
+            GROUPS=c["row_tiles_per_program"], CHUNKS=c["prefetch_chunks"], ACC=acc,
             num_warps=c["num_warps"], num_stages=1, enable_fp_fusion=False)
         return y
+    if prepared.alg in ("csr_row_vector_packed", "csr_row_tile_dual", "csr_row_subgroup_dual"):
+        geometry = prepared.compiler_environment.get("hcu_row_geometry")
+        if geometry is not None:
+            r, v, steps, waves = geometry
+            grid = (triton.cdiv(m, r),)
+            invoke = hcu_launch.bind(hcu_rows_kernel, grid) if hcu_launch else hcu_rows_kernel[grid]
+            invoke(*args, m, R=r, V=v, STEPS=steps, ACC=acc, num_warps=waves, num_stages=1,
+                   enable_fp_fusion=(alg == "row_tile" and data.dtype == torch.float32))
+            return y
     if alg == "row_subgroup_stream":
         c = config[alg]
-        row_subgroup_stream_kernel[(triton.cdiv(m, c["rows_per_program"] * c["row_tiles_per_program"]),)](
+        grid = (triton.cdiv(m, c["rows_per_program"] * c["row_tiles_per_program"]),)
+        invoke = (hcu_launch.bind(row_subgroup_stream_kernel, grid) if hcu_launch
+                  else row_subgroup_stream_kernel[grid])
+        invoke(
             *args, m, R=c["rows_per_program"], V=c["lanes_per_row"],
             GROUPS=c["row_tiles_per_program"], STAGES=c["loop_num_stages"],
             COMPLEX=complex_input, ACC=acc, num_warps=c["num_warps"], enable_fp_fusion=False,
@@ -2626,7 +2666,7 @@ def compute(prepared, x, y, alg, config, plan=None):
                     )
                     if prepared.alg == "csr_row_tile_bounded":
                         fixed_steps = prepared.compiler_environment.get("hcu_tile_steps", fixed_steps)
-                row_tile_real_kernel[grid](
+                (hcu_launch.bind(row_tile_real_kernel, grid) if hcu_launch else row_tile_real_kernel[grid])(
                     *launch_args,
                     INDEXED=rows is not None,
                     R=c["rows_per_program"],
@@ -2648,7 +2688,8 @@ def compute(prepared, x, y, alg, config, plan=None):
         n = m if rows is None else rows.numel()
         c = config["row_vector"]
         if n:
-            row_vector_kernel[(n,)](
+            invoke = hcu_launch.bind(row_vector_kernel, (n,)) if hcu_launch else row_vector_kernel[(n,)]
+            invoke(
                 *args,
                 prepared.kernel_indptr if rows is None else rows,
                 n,
@@ -2713,7 +2754,7 @@ def compute(prepared, x, y, alg, config, plan=None):
 @triton.jit
 def subgroup_pair_mixed_kernel(A, I, P, X, Y, M, XS, YS,
          R: tl.constexpr, V: tl.constexpr, GROUPS: tl.constexpr,
-         CHUNKS: tl.constexpr):
+         CHUNKS: tl.constexpr, ACC: tl.constexpr):
     """Native compressed-axis mixed reduction with independent accumulation chains."""
     first = tl.program_id(0).to(tl.int64) * R * GROUPS
     lane = tl.arange(0, V)
@@ -2722,8 +2763,8 @@ def subgroup_pair_mixed_kernel(A, I, P, X, Y, M, XS, YS,
         valid = row < M
         start = tl.load(P + row, valid, 0).to(tl.int64)
         end = tl.load(P + row + 1, valid, 0).to(tl.int64)
-        acc0 = tl.zeros((R, V), tl.float32)
-        acc1 = tl.zeros((R, V), tl.float32)
+        acc0 = tl.zeros((R, V), ACC)
+        acc1 = tl.zeros((R, V), ACC)
         steps = tl.max(tl.cdiv(end - start, V * CHUNKS), 0)
         for step in range(steps):
             p0 = start[:, None] + step * V * CHUNKS + lane[None, :]
@@ -2737,9 +2778,9 @@ def subgroup_pair_mixed_kernel(A, I, P, X, Y, M, XS, YS,
                 c1 = tl.load(I + p1, m1, 0).to(tl.int64)
                 a1 = tl.load(A + p1, m1, 0)
                 x1 = tl.load(X + c1 * XS, m1, 0)
-            acc0 += a0.to(tl.float32) * x0.to(tl.float32)
+            acc0 += a0.to(ACC) * x0.to(ACC)
             if CHUNKS == 2:
-                acc1 += a1.to(tl.float32) * x1.to(tl.float32)
+                acc1 += a1.to(ACC) * x1.to(ACC)
         if CHUNKS == 2:
             acc0 += acc1
         tl.store(Y + row * YS, tl.sum(acc0, 1), valid)
@@ -3560,7 +3601,9 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
             # Triton specializes even the unused auxiliary pointer. Reuse the
             # real component view there while preserving actual plan buffers.
             target_arg = view(target)
-            compiled = portfolio_raw_kernel[(grid,)](
+            cache = prepared._hcu_launch if hcu_output_only and which in (16, 17, 18, 22) else None
+            invoke = cache.bind(portfolio_raw_kernel, (grid,)) if cache else portfolio_raw_kernel[(grid,)]
+            compiled = invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), target_arg,
                 target_arg if aux is None else aux, m if count is None else count, z,
                 vector.stride(0), target.stride(0), FUNCTION=prepared.raw_function,
@@ -3609,8 +3652,13 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                     count = min(capacity, triton.cdiv(total - first, threads) * threads)
                     slots = 2 * (count // threads)
                     aux = torch.empty(16 + slots * (8 + width), dtype=torch.uint8, device=x.device)
-                    aux[:16].view(torch.int64).copy_(torch.tensor([first, slots], dtype=torch.int64, device=x.device))
-                    launch(mode, count // threads, ipt, aux=aux)
+                    # For the HCU grid variant the first batch needs no CPU
+                    # tensor creation or synchronous host-to-device header copy.
+                    # Later batches still carry their 64-bit event offset.
+                    implicit = prepared.alg == "csr_alpha_merge_grid_raw" and first == 0
+                    if not implicit:
+                        aux[:16].view(torch.int64).copy_(torch.tensor([first, slots], dtype=torch.int64, device=x.device))
+                    launch(mode, count // threads, ipt, option=int(implicit), aux=aux)
                     owner = aux[16:16 + slots * 8].view(torch.int64)
                     partial = aux[16 + slots * 8:].view(component)
                     if (m and policy.is_hcu_caps(prepared.backend_caps)
@@ -3652,9 +3700,11 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         return y
     _, compute_ms = phase(compute, timing)
     environment = prepared.compiler_environment
-    if prepared.alg == "csr_alpha_merge_run_boundary_raw":
+    if prepared.alg in ("csr_alpha_merge_run_boundary_raw", "csr_alpha_merge_grid_raw"):
         path = ("baseline_row_search" if not run_batches else
                 "boundary_runs" if run_batches == batches else "mixed_boundary_batches")
+        if prepared.alg == "csr_alpha_merge_grid_raw" and batches:
+            path = "grid_" + path
         environment = dict(environment, hcu_variant_path=path)
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=process_ms if timing else None,
         compute_ms=compute_ms, compute_dtype=str(compute_dtype).removeprefix("torch."),
@@ -3737,7 +3787,7 @@ def run_portfolio(prepared, x, out, timing, phase):
         flush_mode=cfg.get("flush_mode"), kernel_boundary="prepared_run_compute")
 
 
-def run_abc(prepared, x, out, timing, phase):
+def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
     from . import _spmv_csr_config as policy
     alg, cfg = policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg), prepared.config
     atomic = alg in policy.ABC_ATOMIC_ALGORITHMS
@@ -3768,8 +3818,13 @@ def run_abc(prepared, x, out, timing, phase):
                 abc_aligned_vector_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"], D=cfg["alignment_nnz"], **launch)
             elif (alg == "csr_rowwindow_smem_reduce" and policy.is_hcu_caps(prepared.backend_caps)
                   and prepared.compiler_environment.get("hcu_single_window")):
-                abc_hcu_rowwindow_single_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
-                    *args, m, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
+                rows = prepared.compiler_environment.get("hcu_wave_rows", cfg["rows_per_group"])
+                if "hcu_wave_rows" in prepared.compiler_environment:
+                    launch["num_warps"] = 1
+                grid = (triton.cdiv(m, rows),)
+                cache = prepared._hcu_launch if hcu_output_only else None
+                (cache.bind(abc_hcu_rowwindow_single_kernel, grid) if cache else abc_hcu_rowwindow_single_kernel[grid])(
+                    *args, m, xs, ys, T=cfg["block_nnz"], R=rows, V=cfg["lanes_per_row"], **launch)
             elif alg == "csr_rowwindow_smem_reduce":
                 abc_rowwindow_smem_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
                     *args, m, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
@@ -3800,6 +3855,9 @@ def run_abc(prepared, x, out, timing, phase):
         if target is not y:
             y.copy_(target)
 
+    if hcu_output_only:
+        compute()
+        return y
     _, compute_ms = phase(compute, timing)
     tile = cfg.get("block_nnz", cfg.get("strips_per_program", 0) * cfg.get("events_per_strip", 0))
     smem = tile * width if alg in ("csr_rowwindow_smem_reduce", "csr_flat_smem_atomic", "csr_merge_smem_atomic") else 0

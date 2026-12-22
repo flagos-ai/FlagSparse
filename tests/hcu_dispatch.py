@@ -3,6 +3,8 @@
 """Opt-in CSR SpMV dispatch study, in a separate HCU worker without hipprof."""
 
 import cProfile
+import os
+from copy import copy
 import pstats
 from statistics import median
 from time import perf_counter_ns
@@ -89,12 +91,52 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
         return module._execute_spmv_route_with_fallback(prepared, rhs, out)[0]
 
     controls = {"route": route}
+    cache = getattr(prepared, "_hcu_launch", None)
+    if cache is not None:
+        # Same plan, data, output and stream. Only the compiled-call shortcut
+        # is disabled in this control. No archive or second JIT is needed.
+        original = copy(prepared)
+        original._hcu_launch = None
+        controls["public_jit"] = lambda: run(original, rhs, **fixed)
+
+        # Capture the actual arguments of one validated single-kernel route
+        # here only. Production never stores references to input/output buffers.
+        class Capture:
+            def __init__(self):
+                self.calls = []
+
+            def bind(self, kernel, grid):
+                submit = cache.bind(kernel, grid)
+
+                def record(*args, **kw):
+                    compiled = submit(*args, **kw)
+                    self.calls.append((compiled, args))
+                    return compiled
+
+                return record
+
+        probe = copy(prepared)
+        probe._hcu_launch = capture = Capture()
+        run(probe, rhs, **fixed)
+        if len(capture.calls) == 1 and cache.entry is not None:
+            compiled, args = capture.calls[0]
+            _, _, _, _, runner, tail, cached = cache.entry
+            if compiled is cached and args[4] is out:
+                def bare():
+                    runner(*args, *tail)
+                    return out
+                controls["compiled_only"] = bare
     if hasattr(run, "__wrapped__"):
         controls["generic"] = lambda: run.__wrapped__(prepared, rhs, **fixed)
     if "out" not in kwargs:
         controls["public_allocating"] = lambda: run(prepared, rhs, **kwargs)
     reason = module._csr_config.hcu_graph_skip_reason(prepared.alg, prepared.transpose)
-    _measure(public, rhs, out, reference, save, controls, "out" in kwargs, "flagsparse", reason)
+    def record(report):
+        if cache is not None:
+            report["launch_reuse"] = dict(hits=cache.hits, misses=cache.misses)
+        save(report)
+
+    _measure(public, rhs, out, reference, record, controls, "out" in kwargs, "flagsparse", reason)
 
 
 def _measure(public, rhs, out, reference, save, controls, reused, provider, graph_skip_reason):
@@ -128,7 +170,22 @@ def _measure(public, rhs, out, reference, save, controls, reused, provider, grap
             else:
                 torch.testing.assert_close(fn(), reference, atol=atol, rtol=rtol)
             report[name] = _sample(cuda, fn)
+            if name in ("public_jit", "compiled_only"):
+                report[name + "_single"] = _sample(cuda, fn, batch=1)
+                report[name + "_host"] = _host_profile(fn)
         report["host_profile"] = _host_profile(public)
+        if os.environ.get("FLAGSPARSE_HCU_DISPATCH_EAGER_ONLY") == "1":
+            graph_skip_reason = "eager dispatch study requested"
+            report["empty_events"] = _sample(cuda, lambda: None, batch=1)
+            # Same fresh Event creation and filtering as both formal runs.
+            from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark
+            for name, fn in (("formal", public), ("empty", lambda: None),
+                             ("jit_formal", controls.get("public_jit")),
+                             ("compiled_formal", controls.get("compiled_only"))):
+                if fn is not None:
+                    samples = []
+                    _, elapsed = event_benchmark(fn, 10, 50, samples_out=samples)
+                    report[name] = dict(event_us=elapsed * 1000, samples_us=[v * 1000 for v in samples])
         cuda.synchronize(rhs.device)
         if graph_skip_reason:
             report.update(status="PROFILE_OK", graph_status="skipped", graph_reason=graph_skip_reason)

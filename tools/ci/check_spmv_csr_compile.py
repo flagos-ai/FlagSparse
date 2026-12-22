@@ -91,6 +91,41 @@ def main():
         )
         print(f"compiled {name} {pointers} {constants}", flush=True)
 
+    # CSR vector routes share all seven real input/output combinations. SpMM
+    # panels below retain their separate half-input contract.
+    for value, output in (("fp16", "fp16"), ("bf16", "bf16"), ("fp16", "fp32"),
+                          ("bf16", "fp32"), ("fp32", "fp32"), ("fp32", "fp64"), ("fp64", "fp64")):
+        acc = tl.float32 if value in ("fp16", "bf16") else tl.float64
+        for chunks in (1, 2):
+            check("subgroup_pair_mixed_kernel",
+                  dict(A="*" + value, I="*i32", P="*i32", X="*" + value, Y="*" + output),
+                  ("M", "XS", "YS"), dict(R=8, V=16, GROUPS=2, CHUNKS=chunks, ACC=acc))
+        for fixed in (False, True):
+            if not fixed and acc == tl.float32:
+                continue  # Both index widths already covered below.
+            scratch = "*fp32" if acc == tl.float32 else "*fp64"
+            pointers = dict(A="*" + value, I="*i32", P="*i32", B="*" + value,
+                            C=scratch, Partial=scratch, Owners="*i64", Out="*" + output)
+            constants = dict(TILE=128, PANEL=1, FIXED=fixed)
+            if fixed:
+                pointers["Bounds"] = "*i64"
+            else:
+                constants["Bounds"] = None
+            check("_mixed_nnz_panel", pointers,
+                  ("M", "NNZ", "FIRST_TILE", "ROW_FIRST", "ROW_END", "COL_FIRST", "WIDTH",
+                   "BS0", "BS1", "CS0", "CS1", "OS0", "OS1"), constants)
+        if acc == tl.float64:
+            check("_mixed_nnz_output", dict(C="*fp64", P="*i32", Out="*" + output),
+                  ("ROW_FIRST", "ROW_END", "COLUMN", "WIDTH", "OS0", "OS1"), dict(TILE=128, PANEL=1))
+    for final in (True, False):
+        check("_fixed_boundary_reduce", dict(Input="*fp64", Owners="*i64", Output="*fp64",
+              NextOwners="*i64", P="*i32", C="*fp64"), ("COUNT", "M", "ROW_FIRST", "ROW_END"),
+              dict(TILE=128, WIDTH=1, BLOCK=256, FINAL=final))
+    check("_mixed_boundary_reduce", dict(Input="*fp64", Output="*fp64", Starts="*i64", Ends="*i64"),
+          (), dict(WIDTH=1, BLOCK=256))
+    check("_mixed_boundary_finish", dict(Input="*fp64", Rows="*i64", C="*fp64"),
+          ("ROW_FIRST",), dict(WIDTH=1))
+
     # Complex pointers expose native real components, never a Triton complex type.
     for value, index, panel, wide in itertools.product(("fp16", "bf16"), ("i32", "i64"), (1, 16), (False, True)):
         output = "fp32" if wide else value

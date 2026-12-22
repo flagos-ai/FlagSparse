@@ -1,5 +1,45 @@
 # CUDA 容器测试作业
 
+## 已分配 A800 计算节点上的 CSR SpMV non 全测
+
+在项目根目录用 Bash 依次执行。每条命令直接使用当前计算节点的 GPU，
+自动进入容器并检查 FlagTree。各阶段在 `slurm_results/csr-non-*` 下使用独立目录，
+保留 `launch.log` 和 `data/`。同一张卡上请串行运行。
+
+```bash
+export FLAGSPARSE_RUN_ROOT=/data01/run01/scwb320/exp_tmp
+bash tools/run_cuda_csr_non.sh check
+bash tools/run_cuda_csr_non.sh regular
+bash tools/run_cuda_csr_non.sh mixed
+bash tools/run_cuda_csr_non.sh profile
+```
+
+- `check` 执行真实 GPU 正确性回归并写入 `data/accuracy.xml`。所选用例跳过也会返回失败。
+  逐一检查 12 个适用于 non 的 TLE Raw 算法与 7 种实数输入输出组合，
+  额外覆盖两种 NNZ 方案、两种预取深度、空行、长行、跨步输出和多轮调用。
+- `regular` 测 FP32、FP64，`mixed` 测 FP16 和 BF16 各自同精度输出及 FP32 输出，
+  以及 FP32 输入、FP64 计算和输出。矩阵和向量的输入精度相同。
+  两组都对 `MATRIX_DIR` 下全部 `.mtx` 执行 51 个算法，列索引和行指针均为 int32，
+  每项预热 10 次，采样 50 次。每次运行所需的计划、初始化、转换和归约保留在计时内。
+  `data/manifest.json` 给出清单，`data/{regular,mixed}/non/results.csv` 是明细，
+  `data/summary.json` 检查漏行、重复、分派、精度、计时和 Raw 编译身份。
+  regular 要求每个矩阵都具备通过正确性验证的原生 cuSPARSE FP64 基线。
+- `profile` 单独运行 Nsight Systems，对 roadNet-TX、filter3D、neos3、mip1 的
+  6 个算法和全部 7 种精度各捕获 5 次，关闭 vendor。检查 `data/overview.csv`、
+  `data/kernels.csv` 和 `data/dispatch.csv`，保留原始报告及 SQLite。
+
+上面的性能命令启用 `--cuda-csr-public`。普通和混合精度使用同一个外层 Event 采样器，
+都复用预先分配的输出。cuSPARSE 使用独立进程的 Generic C API，准备 descriptor 和 workspace
+的耗时在采样外。旧版 regular 默认使用 CuPy，历史记录和新结果应分组分析。
+
+`ms = process_cpu_ms + gpu_ms`。当 GPU 追上主机时，Event 间隔可能包含等待提交的时间。
+`host_submit_ms` 和 `vendor_host_submit_ms` 单独测量设备排空后主机调用至返回的时间，
+包含调用内同步，可能与 GPU 工作重叠，不能从 `ms` 直接扣除。
+`dispatch.csv` 通过 NVTX 和 CUPTI 关联每次提交的 kernel。用 `kernel_union_us`
+查看 kernel 活跃时长，用 `gap_us` 查看单次调用内的 kernel 间隙，
+用 `previous_run_gap_us` 查看相邻调用间隙。内存操作、同步和分析器本身都会影响这些间隙。
+采集标为 `PARTIAL` 时要同时检查 `issues` 和 `trace_warnings`。
+
 迁移后的 A800 环境请直接看[存储迁移后在 A800 上运行](#存储迁移后在-a800-上运行)，其中包含副本检查、环境配置、编译验证和提交命令。
 
 统一使用 `tools/run_cuda_tests.sbatch`，无需每个算子复制环境脚本。

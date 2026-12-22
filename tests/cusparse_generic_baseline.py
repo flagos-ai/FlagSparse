@@ -886,9 +886,9 @@ def _isolated_benchmark_worker(request, response):
                         result["vendor_library_identity_reason"] = f"expected one loaded sparse library; found {names}"
             except OSError as exc:
                 result["vendor_library_identity_reason"] = str(exc)
-        if payload.get("hcu_csr_event"):
+        if payload.get("hcu_csr_event") or payload.get("cuda_csr_public"):
             # Same initial run, warmup, stream events, end synchronization
-            # and filtering as measure_route in the parent HCU CSR benchmark.
+            # and filtering as measure_route in the parent CSR benchmark.
             from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark
             from utils import benchmark_sample_summary
             stage = "vendor_timing"
@@ -910,6 +910,10 @@ def _isolated_benchmark_worker(request, response):
         result.update({"vendor_" + key: value for key, value in metrics.items() if key != "passed"})
         result.update(vendor_status="PASS" if passed else "FAIL", vendor_ms=elapsed,
                       vendor_reason="" if passed else "correctness/initial-state check failed")
+        if payload.get("cuda_csr_public"):
+            from flagsparse.sparse_operations._spmv_csr_benchmark import cuda_submission_ms
+            stage = "vendor_host_submission"
+            result["vendor_host_submit_ms"] = cuda_submission_ms(plan.run, payload["iters"])
     except NotImplementedError as exc:
         result.update(getattr(exc, "vendor_metadata", {}))
         result.update(vendor_status="SKIP", vendor_reason=str(exc), vendor_error_stage=stage)

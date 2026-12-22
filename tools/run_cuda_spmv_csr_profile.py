@@ -151,6 +151,8 @@ def main():
     parser.add_argument("--matrix", type=Path, nargs="+", help="Explicit .mtx files. Omit for the built-in FP32 smoke.")
     parser.add_argument("--alg", nargs="+", help="Separate benchmark per algorithm (real matrices only)")
     parser.add_argument("--suite", choices=("regular", "mixed", "both"), help="Real matrices only")
+    parser.add_argument("--cuda-csr-public", action="store_true", help="Use the full sweep's public timing boundary")
+    parser.add_argument("--output-dir", type=Path, help="New directory for this invocation")
     parser.add_argument("--profile", choices=("nsys", "ncu", "both"), help="Default: both for smoke, nsys for real data")
     parser.add_argument("--profile-iters", type=int, default=3, choices=range(1, 11))
     args = parser.parse_args()
@@ -158,12 +160,16 @@ def main():
     args.profile_artifacts = True
     args.profile_timeout = 300
     args.profile_sync = "batched"
-    if not args.matrix and (args.alg or args.suite):
-        parser.error("--alg and --suite require --matrix")
+    if not args.matrix and (args.alg or args.suite or args.cuda_csr_public):
+        parser.error("--alg, --suite and --cuda-csr-public require --matrix")
     if args.matrix and (len({p.name for p in args.matrix}) != len(args.matrix)
                         or any(p.suffix != ".mtx" or not p.is_file() for p in args.matrix)):
         parser.error("provide existing .mtx files with distinct names")
-    folder = Path(tempfile.mkdtemp(prefix="csr-profile-", dir=Path(os.environ["TRITON_CACHE_DIR"]).parent))
+    folder = args.output_dir
+    if folder is None:
+        folder = Path(tempfile.mkdtemp(prefix="csr-profile-", dir=Path(os.environ["TRITON_CACHE_DIR"]).parent))
+    else:
+        folder.mkdir(parents=True, exist_ok=False)
     print("Profile results", folder, flush=True)
     # The A800 image also provides these tool directories outside some clean PATHs.
     # Prefer an explicit environment and never import the host's PATH.
@@ -188,14 +194,25 @@ def main():
                     continue
                 expected.update((p.name, t, alg) for p in args.matrix for t in types)
                 output = folder / f"{group}_{alg}.csv"
-                cmd = sweep.command(args.matrix, "non", [alg], group, types, output)
+                cmd = sweep.command(args.matrix, "non", [alg], group, types, output, cuda_public=args.cuda_csr_public)
                 cmd += ["--no-vendor", "--profile", args.profile, "--profile-artifacts",
                         "--profile-iters", str(args.profile_iters)]
                 rc = subprocess.run(cmd).returncode
-                if rc or not output.exists() or not sweep.audit(output, args.matrix, "non", [alg], types)["all_pass"]:
+                if rc or not output.exists() or not sweep.audit(
+                        output, args.matrix, "non", [alg], types, cuda_public=args.cuda_csr_public)["all_pass"]:
                     print("Benchmark failed", output, rc)
                     ok = False
     status = summarize(folder, expected, args.profile, args.profile_iters)
+    if args.cuda_csr_public and args.profile in ("nsys", "both"):
+        if __package__:
+            from . import cuda_spmv_nsys_summary
+        else:
+            import cuda_spmv_nsys_summary
+        if any(folder.rglob("*.sqlite")):
+            ok &= cuda_spmv_nsys_summary.main([str(folder), "--output", str(folder / "dispatch.csv")]) == 0
+        else:
+            print("No Nsight SQLite export for submission analysis")
+            ok = False
     if not ok:
         status = "FAILED"
     print(f"[{status}] {folder / 'overview.csv'}")

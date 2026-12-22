@@ -362,6 +362,17 @@ def test_hcu_non_raw_mode_and_width_change_compiled_identity(hcu_binding):
         keys.add(handle.cache_key)
 
 
+@pytest.mark.parametrize("mode,key", [(17, "vector_wave"), (21, "merge_grid")])
+def test_hcu_wave_and_grid_are_separate_raw_sources(hcu_binding, mode, key):
+    module, caps, *_ = hcu_binding
+    options = dict(tile_capacity=256, scratch_bytes=8208, non_mode=mode, non_q=4)
+    parent, _ = module.prepare_hcu_raw(caps=caps, alpha=True, hcu_resources=options)
+    variant, _ = module.prepare_hcu_raw(caps=caps, alpha=True, hcu_resources=dict(options, **{key: True}))
+    macro = f"#define FLAGSPARSE_HCU_{key.upper()} 1"
+    assert macro in variant.code and macro not in parent.code
+    assert parent.cache_key != variant.cache_key
+
+
 def test_hcu_alpha_arena_specialization_is_bound_and_cache_distinct(hcu_binding):
     module, caps, *_ = hcu_binding
     small, meta = module.prepare_hcu_raw(caps=caps, alpha=True,

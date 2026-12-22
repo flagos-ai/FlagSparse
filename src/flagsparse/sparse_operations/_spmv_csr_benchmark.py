@@ -106,6 +106,7 @@ def _filtered_avg_ms(times):
 
 
 def event_benchmark(fn, warmup, iters, *, samples_out=None):
+    """Stream elapsed time, including any idle gaps while the host submits work."""
     if warmup < 0 or iters < 1:
         raise ValueError("require warmup >= 0 and iters >= 1")
     # Always compile before measuring, including --warmup=0.
@@ -125,6 +126,24 @@ def event_benchmark(fn, warmup, iters, *, samples_out=None):
     if samples_out is not None:
         samples_out.extend(samples)
     return value, _filtered_avg_ms(samples)
+
+
+def cuda_submission_ms(fn, iters):
+    """Warm host call latency, including any blocking inside fn, outside formal events.
+
+    Start each call on a drained device. The final wait is deliberately outside
+    the timer. This overlaps GPU work and must never be subtracted from gpu_ms.
+    """
+    from time import perf_counter_ns
+
+    samples = []
+    for _ in range(iters):
+        common._ACCEL.synchronize()
+        start = perf_counter_ns()
+        fn()
+        samples.append((perf_counter_ns() - start) / 1e6)
+    common._ACCEL.synchronize()
+    return _filtered_avg_ms(samples)
 
 
 def _rocm_graph_replay(fn, output):
@@ -162,7 +181,8 @@ def _rocm_graph_replay(fn, output):
         return fn
 
 
-def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out=None):
+def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out=None,
+                  out_dtype=None, cuda_public=False):
     with _spmv_device_context(prepared.data.device):
         # Keep the timed operation equivalent to the prepared hipSPARSE path,
         # whose DnVec output is allocated during descriptor setup.  The CSR
@@ -170,7 +190,8 @@ def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out
         # per-iteration initialization.
         output_size = prepared.n_cols if prepared.transpose else prepared.n_rows
         out = torch.empty(
-            output_size, dtype=prepared.data.dtype, device=prepared.data.device
+            output_size, dtype=prepared.data.dtype if out_dtype is None else out_dtype,
+            device=prepared.data.device
         )
         # Use the same ordinary API submission mode as the vendor baseline.
         def timed_op():
@@ -181,7 +202,7 @@ def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out
         # HCU diagnostics use the generic path. Don't let that path overwrite
         # the public fast-path result before the caller checks correctness.
         diagnostics_out = out
-        if prepared.backend_caps is not None and policy.is_hcu_caps(prepared.backend_caps):
+        if cuda_public or (prepared.backend_caps is not None and policy.is_hcu_caps(prepared.backend_caps)):
             diagnostics_out = torch.empty_like(out)
         _, meta = flagsparse_spmv_csr_run(
             prepared, x, out=diagnostics_out, return_meta=True, timing=timing
@@ -189,6 +210,9 @@ def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out
         meta.update(gpu_ms=gpu_ms, op_gpu_ms=gpu_ms)
         meta["ms"] = meta["process_cpu_ms"] + gpu_ms
         meta["op_total_ms"] = meta["ms"]
+        if cuda_public:
+            meta["host_submit_ms"] = cuda_submission_ms(
+                lambda: flagsparse_spmv_csr_run(prepared, x, out=diagnostics_out), iters)
         return value, meta
 
 

@@ -382,6 +382,33 @@ static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,G
     long long row=live?(mode==25?((GCP<long long>)Aux)[item]:item):0;
     long long b=live?hcu_index(P,row,pb):0,e=live?hcu_index(P,row+1,pb):0;
     T re=T(0),im=T(0);
+#if defined(FLAGSPARSE_HCU_VECTOR_WAVE)
+    // In a short-row wave a single extreme outlier otherwise holds every
+    // other subgroup idle. Elect exactly one owner, broadcast its bounds,
+    // and redistribute the whole row. No global queue or atomics. Multiple
+    // long rows keep their original independent subgroup reductions.
+    bool delegated=false;
+    if(width<ALPHA_WAVE) {
+      unsigned long long heads=__ballot(live && sub==0 && e-b>=8*ALPHA_WAVE);
+      if(heads && !(heads & (heads-1))) {
+        int leader=__builtin_ctzll(heads);
+        long long lo=alpha_lane(b,leader), hi=alpha_lane(e,leader);
+        long long owner=alpha_lane(row,leader);
+        T sum=T(0);
+        for(long long pos=lo+lane;pos<hi;pos+=ALPHA_WAVE) {
+          T rr,ii;
+          hcu_product<T,false>(A,X,pos,hcu_index(I,pos,ib),xs,type,false,rr,ii);
+          sum=hcu_add(sum,rr);
+        }
+        #pragma unroll
+        for(int d=ALPHA_WAVE/2;d;d/=2) sum=hcu_add(sum,alpha_down(sum,d));
+        if(lane==0) alpha_put<T,false>(Y,owner,ys,sum,T(0),yt,false);
+        delegated=live && row==owner;
+        if(delegated) e=b;
+      }
+    }
+    live=live && !delegated;
+#endif
     // Native transpose retains source-row x reuse, including complex lanes.
     T xr=T(0),xi=T(0);
     if(mode==26 && live) {
@@ -562,7 +589,7 @@ static __device__ __forceinline__ T alpha_storage(const unsigned char *ptr, long
 template <typename T,bool C>
 static __device__ __forceinline__ void alpha_merge(GConst A,GConst I,GConst P,GConst X,
     GMutable Y,GMutable Aux,long long m,long long z,long long xs,long long ys,
-    int type,int ib,int pb,int yt,int ipt,bool boundary) {
+    int type,int ib,int pb,int yt,int ipt,bool boundary,bool implicit_header) {
 
   // Bounded CTA staging of ORIGINAL storage bits and both index streams.
   // Payload is packed by storage dtype; allocation is a conservative fixed
@@ -570,7 +597,7 @@ static __device__ __forceinline__ void alpha_merge(GConst A,GConst I,GConst P,GC
   unsigned char *values=alpha_scratch();
   long long *columns=(long long*)(values+16*ALPHA_TILE);
   long long *pointers=columns+ALPHA_TILE;
-  long long offset=boundary?((GCP<long long>)Aux)[0]:0;
+  long long offset=boundary && !implicit_header?((GCP<long long>)Aux)[0]:0;
   long long block_begin=(offset+(long long)blockIdx.x*blockDim.x)*ipt;
   long long block_end=alpha_min(block_begin+(long long)blockDim.x*ipt,m+z);
   block_begin=alpha_min(block_begin,m+z);
@@ -586,7 +613,7 @@ static __device__ __forceinline__ void alpha_merge(GConst A,GConst I,GConst P,GC
   __syncthreads();
 
   long long tid=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-  long long slots=boundary?((GCP<long long>)Aux)[1]:0;
+  long long slots=implicit_header?2LL*gridDim.x:(boundary?((GCP<long long>)Aux)[1]:0);
   long long begin=(offset+tid)*ipt, end=alpha_min(begin+ipt,m+z);
   long long row=row_lo, right=row_hi;
   while(row<right) { long long mid=row+(right-row+1)/2;
@@ -721,7 +748,14 @@ static __device__ __forceinline__ void alpha_execute(GConst A,GConst I,GConst P,
   else if(mode==17 || mode==18 || mode==25 || mode==26)
     alpha_vector<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,mode,q,option!=0,conj);
   else if(mode==19) alpha_selective<T,C>(A,I,P,X,Y,m,z,xs,ys,type,ib,pb,q,option!=0,flags!=0);
-  else if(mode==20 || mode==21) alpha_merge<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,q,mode==21);
+  else if(mode==20 || mode==21) {
+#if defined(FLAGSPARSE_HCU_MERGE_GRID)
+    bool implicit_header=mode==21 && option!=0;
+#else
+    bool implicit_header=false;
+#endif
+    alpha_merge<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,q,mode==21,implicit_header);
+  }
   else if(mode==28 || mode==29) alpha_long<T,C>(A,I,P,X,Y,Aux,xs,ys,type,ib,yt,q,mode==28);
   else {
     int width=flags&255; bool coalesced=(flags&256)!=0;

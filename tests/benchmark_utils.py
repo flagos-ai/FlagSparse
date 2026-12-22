@@ -1059,6 +1059,17 @@ HCU_CSR_SAMPLE_FIELDS = ("sample_count", "sample_kept", "sample_min_ms", "sample
                          "sample_max_ms", "sample_cv")
 
 
+HCU_CSR_LAUNCH_FIELDS = ("hcu_compiled_enabled", "hcu_compiled_hits", "hcu_jit_misses")
+
+
+def hcu_csr_launch_counts(prepared):
+    """Snapshot after Event samples, before extra wall/diagnostic runs."""
+    launch = getattr(prepared, "_hcu_launch", None)
+    return dict(hcu_compiled_enabled=launch is not None,
+                hcu_compiled_hits=launch.hits if launch else 0,
+                hcu_jit_misses=launch.misses if launch else 0)
+
+
 def hcu_csr_comparison(row):
     """Preserve measured ratios separately from verified like-for-like speedups."""
     from tests.utils import finite_speedup
@@ -1195,6 +1206,11 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     prepare = getattr(module, "prepare_" + operator + ("_route" if matrix else ""))
     run = getattr(module, "flagsparse_" + operator + "_run")
     backend, device = _backend_name(), accelerator_device()
+    cuda_public = getattr(args, "cuda_csr_public", False)
+    if cuda_public:
+        if operator != "spmv_csr" or backend != "cuda":
+            parser.error("--cuda-csr-public requires CUDA CSR SpMV")
+        from flagsparse.sparse_operations._spmv_csr_benchmark import measure_route
     hcu_csr = False
     if operator == "spmv_csr" and backend == "rocm":
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
@@ -1252,9 +1268,13 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                    "row_grid_blocks", "partial_slot_capacity", "medium_queue_capacity", "long_queue_capacity", "medium_grid_blocks", "medium_grid_limit", "medium_rounds_capacity", "long_row_grid_blocks", "long_consumer_grid_blocks", "long_schedule", "ticket_batch", "long_worker_programs", "long_worker_limit", "task_capacity", "ticket_counter_dtype", "ticket_counter_max_bound"]
     if operator == "spmv_csr":
         fields += CSR_EXPERIMENT_FIELDS
+        if cuda_public:
+            fields += ["host_submit_ms", "vendor_host_submit_ms", "vendor_binding"]
+            fields.extend("vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS)
         if hcu_csr:
             fields += ["raw_speedup_vs_vendor", "comparison_reason"]
             fields.extend(module._csr_config.HCU_VARIANT_FIELDS)
+            fields.extend(HCU_CSR_LAUNCH_FIELDS)
             fields += ["vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS]
     if args.locality_diagnostics:
         fields += CSR_LOCALITY_FIELDS
@@ -1284,7 +1304,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
         writer.writeheader()
         stream.flush()
     print("Registered type combinations; prepare excluded; full run includes required conversions and reductions.")
-    print("ms=process_cpu_ms+gpu_ms; paired total median +/-10% mean; phase diagnostics measured separately.")
+    if cuda_public:
+        print("Public prepared run, reused output, outer events. host_submit_ms is a separate, overlapping measurement.")
+    else:
+        print("ms=process_cpu_ms+gpu_ms; paired total median +/-10% mean; phase diagnostics measured separately.")
     print(f"{'Matrix':24} {'A/RHS/Out':23} {'A/B':9} {'Lay/N':9} {'Algorithm':32} {'ms':>9} {'CPU':>8} {'ProcGPU':>8} {'Compute':>8} {'Vendor':>9} {'V/Alg':>8}"
           + (" Wall GPU-GF/s GPU-LGB/s" if metrics_enabled else "") + " Status")
     if metrics_enabled:
@@ -1469,7 +1492,18 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             # Compile and validate once even when --warmup=0.
                             progress("first_run_compile_and_execute", row)
                             public_out = None
-                            if hcu_csr:
+                            if cuda_public:
+                                progress("public_warmup_and_event_samples", row)
+                                gpu = []
+                                result, meta = measure_route(
+                                    prepared, rhs, args.warmup, args.iters, samples_out=gpu,
+                                    out_dtype=output_dtype, cuda_public=True)
+                                public_out = result
+                                cpu = [meta["process_cpu_ms"]] * len(gpu)
+                                row.update(gpu_ms=meta["gpu_ms"], process_cpu_ms=meta["process_cpu_ms"],
+                                           sample_rule="median +/-10% filtered mean", compute_dtype=meta["compute_dtype"],
+                                           host_submit_ms=meta["host_submit_ms"])
+                            elif hcu_csr:
                                 size = prepared.n_cols if prepared.transpose else prepared.n_rows
                                 public_out = torch.empty(size, dtype=output_dtype, device=rhs.device)
                                 kwargs["out"] = public_out
@@ -1498,6 +1532,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 row.update(gpu_ms=meta["gpu_ms"], process_cpu_ms=0.0,
                                            sample_rule="median +/-10% filtered mean", compute_dtype=meta["compute_dtype"])
                                 row.update({k: meta.get(k) for k in module._csr_config.HCU_VARIANT_FIELDS})
+                                row.update(hcu_csr_launch_counts(prepared))
                             if getattr(args, "task_diagnostics", False):
                                 row["timing_samples"] = dict(cpu_ms=cpu, gpu_ms=gpu)
                             row["ms"] = row["gpu_ms"] + row["process_cpu_ms"]
@@ -1506,7 +1541,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                     dense_cols=ncols, a_dtype=combo[0], rhs_dtype=combo[1], output_dtype=combo[2],
                                     index_dtype=index, indptr_dtype=ptr, op=op, ms=row["ms"], gpu_ms=row["gpu_ms"]))
                                 sample_summary = benchmark_sample_summary([c + g for c, g in zip(cpu, gpu)])
-                                if not hcu_csr:
+                                if public_out is None:
                                     sample_summary.pop("sample_kept", None)  # retain the paired median fallback count
                                 row.update(sample_summary)
                                 row.update(sparse_reference_metrics(row, **reference_options))
@@ -1554,6 +1589,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 row.update(status="FAIL", reason="non-finite input/reference/output; see finite-count columns")
                             if args.timing:
                                 progress("phase_diagnostics", row)
+                                if cuda_public:
+                                    kwargs["out"] = torch.empty_like(public_out)
                                 _, _, diagnostics = run(prepared, rhs, timing=True, **kwargs)
                                 row.update({key: diagnostics.get(key) for key in ("process_gpu_ms", "compute_ms", "fused_plan_compute_ms", "init_ms", "producer_ms", "consumer_ms", "finish_ms", "scatter_ms", "reduce_ms")})
                                 if operator == "spmv_csr":
@@ -1617,7 +1654,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                                        device_index=rhs.device.index or 0, vendor_alg=vendor_alg,
                                                        vendor_preprocess=preprocess, diagnostic=bool(diagnostic),
                                                        narrow_tolerances=close_tolerances(dtype))
-                                        if public_out is not None:
+                                        if cuda_public:
+                                            payload["cuda_csr_public"] = True
+                                        elif hcu_csr:
                                             payload["hcu_csr_event"] = True
                                         progress("vendor_worker", row)
                                         vendor_result = vendor.benchmark_isolated(
@@ -1626,6 +1665,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                         vendor_results[vendor_key] = vendor_result
                                     row.update({key: value for key, value in vendor_result.items() if key.startswith("vendor_")})
                                     row["speedup_vs_vendor"] = finite_speedup(row.get("vendor_ms"), row.get("ms"))
+                                    if cuda_public:
+                                        row["vendor_binding"] = "isolated_c_api"
+                                        if row.get("vendor_status") != "PASS":
+                                            row["speedup_vs_vendor"] = None
                                     if hcu_csr:
                                         row.update(hcu_csr_comparison(row))
                                     _write_benchmark_state(checkpoint, dict(row, checkpoint_state="vendor_completed"))

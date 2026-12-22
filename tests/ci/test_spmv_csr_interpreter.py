@@ -3,7 +3,7 @@
 Run in a fresh process with TRITON_INTERPRET=1. This is not hardware validation.
 """
 
-import importlib.util
+import importlib
 import os
 import sys
 from contextlib import nullcontext
@@ -28,16 +28,33 @@ def close_tolerances(dtype):
     return module.close_tolerances(dtype)
 
 
-def load_module(name, filename):
-    spec = importlib.util.spec_from_file_location(name, SOURCE / filename)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+# The kernels use package-relative imports for backend and launch policy.
+sys.path.insert(0, str(SOURCE.parents[1]))
+from flagsparse.sparse_operations import _spmv_csr_kernels as kernels
+from flagsparse.sparse_operations import _spmv_csr_config as policy
 
 
-kernels = load_module("_csr_interpreter_kernels", "_spmv_csr_kernels.py")
-policy = load_module("_csr_interpreter_policy", "_spmv_csr_config.py")
+@pytest.mark.parametrize("chunks", [1, 2])
+@pytest.mark.parametrize("dtype,output", [
+    (torch.float16, torch.float16), (torch.float16, torch.float32),
+    (torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32),
+    (torch.float32, torch.float32), (torch.float32, torch.float64), (torch.float64, torch.float64),
+])
+def test_subgroup_pair_real_precision(chunks, dtype, output):
+    import triton.language as tl
+    d = 2.0 ** (-26 if dtype == torch.float64 else -13 if dtype == torch.float32 else -4)
+    a = torch.tensor([1 + d, -1] + [0.125] * 513, dtype=dtype)
+    col = torch.tensor([0] + [1] * 514, dtype=torch.int32)
+    ptr = torch.tensor([0, 2, 2, 515, 515], dtype=torch.int64)
+    x = torch.tensor([1 - d, 0., 1., 0.], dtype=dtype)[::2]
+    backing = torch.full((8,), float("nan"), dtype=output)
+    acc = getattr(tl, policy.compute_dtype("csr_subgroup_pair_mixed", dtype))
+    kernels.subgroup_pair_mixed_kernel[(1,)](
+        a, col, ptr, x, backing[::2], 4, 2, 2, R=4, V=16, GROUPS=2, CHUNKS=chunks, ACC=acc,
+        num_warps=4, num_stages=1, enable_fp_fusion=False)
+    assert torch.isnan(backing[1::2]).all()
+    expected = torch.tensor([-d * d, 0, 513 / 8, 0], dtype=output)
+    torch.testing.assert_close(backing[::2], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("alg", [a for a in policy.NEW_ALGORITHMS if a != "csr_nnz_tile_reduce"])

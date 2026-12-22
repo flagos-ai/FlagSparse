@@ -53,5 +53,18 @@ def test_spmv_csr_fp32_fp64(alg, op, request):
     assert meta["compute_dtype"] == meta["output_dtype"] == "float64"
     assert alg == "auto" or meta["alg_resolved"] == alg
     torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+    # The output-only route must retain the same precision and observe changed
+    # inputs when the prepared route and output allocation are reused.
+    x.neg_()
+    out.fill_(float("nan"))
+    assert fs.flagsparse_spmv_csr_run(prepared, x, out=out) is out
+    torch.testing.assert_close(out.cpu(), -reference, rtol=0, atol=0)
+    x.neg_()
+    allocated = fs.flagsparse_spmv_csr_run(prepared, x, out_dtype=torch.float64)
+    torch.testing.assert_close(allocated.cpu(), reference, rtol=0, atol=0)
     direct = fs.flagsparse_spmv_csr(a, ci, rp, x, (5, n), op=op, alg=alg, out_dtype=torch.float64)
     torch.testing.assert_close(direct.cpu(), reference, rtol=0, atol=0)
+    reused = fs.flagsparse_spmv_csr(a, ci, rp, x, (5, n), op=op, alg=alg,
+                                   prepared=prepared, out=out)
+    assert reused is out
+    torch.testing.assert_close(reused.cpu(), reference, rtol=0, atol=0)

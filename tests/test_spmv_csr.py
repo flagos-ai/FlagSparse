@@ -124,6 +124,9 @@ def parser():
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--timing", action="store_true")
+    p.add_argument("--cuda-csr-public", action="store_true",
+                   help="CUDA only: time public prepared launches with reusable outputs and "
+                        "the cuSPARSE Generic API, and separately sample host call latency")
     p.add_argument(
         "--no-vendor", "--no-cusparse", dest="no_vendor", action="store_true"
     )
@@ -196,14 +199,16 @@ def synthetic_cases(torch, dtype, device):
         yield name, (a.to(device), col.to(device), ptr.to(device), (len(lengths), n))
 
 
-def _hcu_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, atol, args, case_id):
-    """Use the isolated hipSPARSE C API with the same HCU event sampler."""
+def _csr_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, atol, args, case_id):
+    """Use the isolated vendor C API with the same prepared-run event sampler."""
     import torch
     from tests.cusparse_generic_baseline import benchmark_isolated
 
     logs = Path(args.csv_csr + ".vendor_logs") if args.csv_csr else Path("vendor_logs/spmv_csr")
     compute = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
-    payload = dict(fmt="csr", backend="rocm", matrix=False, shape=shape, hcu_csr_event=True,
+    cuda = getattr(args, "cuda_csr_public", False)
+    payload = dict(fmt="csr", backend="cuda" if cuda else "rocm", matrix=False, shape=shape,
+                   hcu_csr_event=not cuda, cuda_csr_public=cuda,
                    arrays=tuple(t.detach().cpu() for t in (data, indices, indptr)),
                    rhs=x.detach().cpu(), output_shape=tuple(reference.shape), output_stride=(1,),
                    output_dtype=data.dtype, compute_dtype=compute, op_a=op, op_b="non",
@@ -211,7 +216,7 @@ def _hcu_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, ato
                    device_index=x.device.index or 0)
     result = benchmark_isolated(payload, log_prefix=logs / f"case_{case_id:06d}", timeout=args.vendor_timeout)
     vendor = {k: v for k, v in result.items() if k.startswith("vendor_")}
-    vendor.update(vendor_backend="hipsparse", vendor_binding="isolated_c_api")
+    vendor.update(vendor_backend="cusparse" if cuda else "hipsparse", vendor_binding="isolated_c_api")
     if vendor.get("vendor_status") not in ("PASS", "FAIL"):
         vendor["vendor_ms"] = None
     return vendor
@@ -261,6 +266,8 @@ def main(argv=None):
         choices(args.indptr_dtypes, ("int32", "int64")) if args.indptr_dtypes else None
     )
     ops = choices(args.ops, ("non", "trans", "conj"))
+    if args.cuda_csr_public and common._backend_name() != "cuda":
+        p.error("--cuda-csr-public requires CUDA")
     if not common._ACCEL.is_available():
         raise RuntimeError(f"no accelerator available for {common._backend_name()}")
     device = torch.device(common._ACCEL_DEVICE_TYPE)
@@ -299,6 +306,8 @@ def main(argv=None):
         iters=args.iters,
     )
     print(json.dumps(environment, ensure_ascii=False))
+    if args.cuda_csr_public:
+        print("Public prepared run, reused output, outer events. host_submit_ms is a separate, overlapping measurement.")
     print(
         "Native CSR SpMV; Ref=CPU FP64/complex128 (correctness only). ms=process_cpu_ms+gpu_ms; phase diagnostics run separately. Vendor=N/A when native same-device CSR is unavailable."
     )
@@ -354,13 +363,21 @@ def main(argv=None):
                    "prepared_useful_gflops", "prepared_logical_gbs", "cpu_gpu_overlap_risk"]
     hcu_c_api = False
     hcu_samples = False
+    if args.cuda_csr_public:
+        from tests.utils import benchmark_sample_summary
+        from benchmark_utils import HCU_CSR_SAMPLE_FIELDS
+        fields += ["host_submit_ms", "vendor_host_submit_ms", "vendor_binding", "vendor_version",
+                   "vendor_compute_dtype", "vendor_error_stage", "vendor_stdout", "vendor_stderr"]
+        fields.extend(HCU_CSR_SAMPLE_FIELDS)
+        fields.extend("vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS)
     if common._is_rocm_runtime():
         fields += ["execution_kernel", "nnz_prepare_ms", "nnz_metadata_bytes"]
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
-        from benchmark_utils import HCU_CSR_SAMPLE_FIELDS
+        from benchmark_utils import HCU_CSR_SAMPLE_FIELDS, HCU_CSR_LAUNCH_FIELDS, hcu_csr_launch_counts
         if is_hcu_runtime():
             from flagsparse.sparse_operations._spmv_csr_config import HCU_VARIANT_FIELDS
             fields.extend(HCU_VARIANT_FIELDS)
+            fields.extend(HCU_CSR_LAUNCH_FIELDS)
         hcu_samples = is_hcu_runtime() and args.perf_metrics
         if hcu_samples:
             from tests.utils import benchmark_sample_summary
@@ -482,13 +499,14 @@ def main(argv=None):
                                         "disabled" if args.no_vendor else None
                                     ),
                                 )
-                                if hcu_c_api:
+                                if hcu_c_api or (args.cuda_csr_public and not args.no_vendor):
                                     vendor_case += 1
                                     try:
-                                        vendor.update(_hcu_native_vendor(data, ci, rp, x, shape, op, ref, rtol,
+                                        vendor.update(_csr_native_vendor(data, ci, rp, x, shape, op, ref, rtol,
                                                                          atol, args, vendor_case))
                                     except Exception as exc:
-                                        vendor.update(vendor_backend="hipsparse", vendor_binding="isolated_c_api",
+                                        vendor.update(vendor_backend="cusparse" if args.cuda_csr_public else "hipsparse",
+                                                      vendor_binding="isolated_c_api",
                                                       vendor_status="ERROR", vendor_reason=str(exc),
                                                       vendor_error_stage="parent")
                                 elif not args.no_vendor:
@@ -551,7 +569,7 @@ def main(argv=None):
                                         alg=alg,
                                         config=args.config,
                                     )
-                                    timing_samples = [] if args.task_diagnostics or hcu_samples else None
+                                    timing_samples = [] if args.task_diagnostics or hcu_samples or args.cuda_csr_public else None
                                     value, meta = measure_route(
                                         prepared,
                                         x,
@@ -559,9 +577,12 @@ def main(argv=None):
                                         args.iters,
                                         args.timing,
                                         samples_out=timing_samples,
+                                        cuda_public=args.cuda_csr_public,
                                     )
-                                    if hcu_samples:
+                                    if hcu_samples or args.cuda_csr_public:
                                         row.update(benchmark_sample_summary(timing_samples))
+                                    if hcu_samples:
+                                        row.update(hcu_csr_launch_counts(prepared))
                                     if args.task_diagnostics:
                                         row["timing_samples"] = dict(gpu_ms=timing_samples)
                                     ok, error = check_result(value, ref, rtol, atol)
@@ -624,7 +645,8 @@ def main(argv=None):
                                         row.update(write_csr_task_diagnostics(args.csv_csr, row, prepared, x, value, args.task_diagnostic_repeats))
                                     row["speedup_vs_vendor"] = (
                                         row["vendor_ms"] / row["ms"]
-                                        if isinstance(row.get("vendor_ms"), (int, float))
+                                        if (not args.cuda_csr_public or row.get("vendor_status") == "PASS")
+                                        and isinstance(row.get("vendor_ms"), (int, float))
                                         and math.isfinite(row["vendor_ms"])
                                         and row["vendor_ms"] > 0
                                         and math.isfinite(row["ms"])

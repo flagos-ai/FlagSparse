@@ -177,7 +177,7 @@ class PreparedCsrSpmv:
         "compiler_environment",
         "thread_layout",
         "raw_function",
-    ) + (("rocm_nnz_plan",) if _is_rocm_runtime() else ())
+    ) + (("rocm_nnz_plan",) if _is_rocm_runtime() else ()) + (("_hcu_launch",) if _HCU_CSR_ENABLED else ())
 
     def __init__(
         self,
@@ -234,6 +234,9 @@ class PreparedCsrSpmv:
         self.compiler_environment = {}
         self.thread_layout = None
         self.raw_function = None
+        if _HCU_CSR_ENABLED:
+            from ._spmv_hcu_launch import new_launcher
+            self._hcu_launch = new_launcher()
         if _is_rocm_runtime():
             self.rocm_nnz_plan = None
 
@@ -1679,6 +1682,10 @@ def _configure_spmv_route(prepared, alg, config=None):
                 if variant:
                     resources.update(_csr_config.hcu_non_raw_constants(
                         resolved, actual, prepared.data.numel(), prepared.n_rows))
+                    if route == "csr_alpha_vector_wave_raw":
+                        resources["vector_wave"] = True
+                    if route == "csr_alpha_merge_grid_raw":
+                        resources["merge_grid"] = True
                 raw_function, compiler_environment = prepare_w1_raw(
                     caps=caps, alpha=True, hcu_resources=resources)
             else:
@@ -1801,13 +1808,30 @@ def _configure_spmv_route(prepared, alg, config=None):
         if resolved == "legacy_rowpar" and prepared.opt_max_segments is not None:
             raise ValueError("csr_row_dynamic_reduce derives segment counts from row lengths; omit max_segments")
         # A bound on every row is required here. A short mean alone is unsafe.
-        if resolved == "csr_rowwindow_smem_reduce":
+        if route in ("csr_row_vector_packed", "csr_row_subgroup_dual", "csr_row_tile_dual"):
+            geometry = _csr_config.hcu_row_geometry(route, actual, prepared.max_row_nnz)
+            if geometry is None or config is not None:
+                compiler_environment["hcu_variant_path"] = "baseline_dynamic_rows"
+            else:
+                compiler_environment["hcu_row_geometry"] = geometry
+                compiler_environment["hcu_variant_path"] = "rows_%dx%d_steps%d_w%d" % geometry
+        elif resolved == "csr_rowwindow_smem_reduce":
             if (prepared.max_row_nnz <= actual["lanes_per_row"]
                     and prepared.max_row_nnz * actual["rows_per_group"] <= actual["block_nnz"]):
                 compiler_environment["hcu_single_window"] = True
+                if route == "csr_rowwindow_wave_smem_reduce" and config is None:
+                    # Keep the LDS capacity but fill it with more rows per CTA.
+                    # One wave exchanges at most 256 products. Keep the original
+                    # reduction width and the explicit producer/consumer barrier.
+                    v = actual["lanes_per_row"]
+                    rows = min(64, actual["block_nnz"] // v)
+                    compiler_environment["hcu_wave_rows"] = rows
+                    compiler_environment["hcu_variant_path"] = f"wave64_rows_{rows}"
+                elif route == "csr_rowwindow_wave_smem_reduce":
+                    compiler_environment["hcu_variant_path"] = "baseline_explicit_window"
             else:
                 compiler_environment["hcu_variant_path"] = "baseline_multi_window"
-        elif resolved == "row_tile":
+        elif route == "csr_row_tile_bounded":
             lanes = actual["row_tile"]["lanes_per_row"]
             steps = 0
             if 0 < prepared.max_row_nnz <= lanes:
@@ -2099,10 +2123,15 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
 
         phases = Phases(timing)
         with phases.measure("compute_ms"):
-            vector = x.resolve_conj().contiguous()
+            vector = x.resolve_conj().resolve_neg().contiguous()
+            if execution.data.is_neg():
+                execution = copy(execution)
+                execution.data = execution.data.resolve_neg()
             y = out if out is not None else torch.empty(
                 execution.n_rows, dtype=execution.data.dtype, device=x.device)
-        stats = run_mixed(execution, vector[:, None], y[:, None], execution.config, phases)
+        compute_dtype = getattr(torch, _csr_config.compute_dtype(alg, execution.data.dtype))
+        stats = run_mixed(execution, vector[:, None], y[:, None], execution.config, phases,
+                          compute_dtype=compute_dtype)
         measured = phases.results()
         if timing:
             measured["process_gpu_ms"] += process_ms or 0.0
@@ -2433,12 +2462,15 @@ def _bind_hcu_csr_run(generic):
     """Fast ordinary submissions for prepared HCU Non routes without runtime plans."""
     from functools import wraps
 
+    from . import _spmv_csr_kernels as kernels
+
     plain = frozenset(("row_tile", "row_vector", "row_subgroup_stream",
                        "csr_rowgroup_stream_reduce", "csr_row_refill_reduce",
                        "csr_subgroup_pair_mixed", *_csr_config.SHORT_ROW_ALGORITHMS))
     alpha = frozenset((_csr_config.ALPHA_TLE_ALGORITHM, "csr_alpha_scalar_raw",
                        "csr_alpha_vector_raw", "csr_alpha_partition_raw", "csr_alpha_line_raw"))
-    algorithms = plain.union(alpha, _csr_config.NONRAW_ALGORITHMS, ("legacy_segbin",))
+    windows = ("csr_rowwindow_smem_reduce",)
+    algorithms = plain.union(alpha, _csr_config.NONRAW_ALGORITHMS, ("legacy_segbin",), windows)
     variants = _csr_config.HCU_NON_VARIANTS
     algorithms = algorithms.union(name for name, base in variants.items() if base in algorithms)
     half = (torch.float16, torch.bfloat16)
@@ -2488,12 +2520,14 @@ def _bind_hcu_csr_run(generic):
                 for src in (data, prepared.kernel_indices, prepared.kernel_indptr, x):
                     if src.numel() and address == src.untyped_storage().data_ptr():
                         raise ValueError("out must not overlap input storage")
-        from . import _spmv_csr_kernels as kernels
         with _spmv_device_context(device):
             if out is None and (target_dtype != dtype or family in plain):
                 out = torch.empty(prepared.n_rows, dtype=target_dtype, device=device)
             if family in plain:
-                return kernels.compute(prepared, x, out, family, prepared.config)
+                return kernels.compute(prepared, x, out, family, prepared.config,
+                                       hcu_launch=prepared._hcu_launch)
+            if family in windows:
+                return kernels.run_abc(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
             if prepared.alg == "legacy_segbin":
                 return _triton_spmv_csr_impl_prepared(prepared, x, out=out)
             launch = kernels.run_alpha_spmv if family in alpha else kernels.run_nonraw_spmv

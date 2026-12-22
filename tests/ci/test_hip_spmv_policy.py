@@ -107,7 +107,7 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
         return out
 
     kernels = SimpleNamespace(run_nonraw_spmv=launch, run_alpha_spmv=launch,
-                              compute=lambda p, x, out, alg, cfg: out)
+                              compute=lambda p, x, out, alg, cfg, *, hcu_launch=None: out)
     monkeypatch.setitem(sys.modules, "_hcu_test_route", SimpleNamespace(_spmv_csr_kernels=kernels))
     torch = SimpleNamespace(Tensor=Tensor, float16="f16", bfloat16="bf16", float32="float32", int64="int64",
                             is_tensor=lambda x: isinstance(x, Tensor),
@@ -121,7 +121,7 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
     hcu = replace(caps(), compiler_backend="hcu")
     p = SimpleNamespace(backend_caps=hcu, data=a, kernel_indices=col, kernel_indptr=ptr, n_rows=8, n_cols=8,
                         non_gather_plan=None, original_inputs=(original, col, ptr), transpose=False,
-                        rocm_nnz_plan=None, config={})
+                        rocm_nnz_plan=None, config={}, _hcu_launch=None)
     for p.alg in (*policy.NONRAW_ALGORITHMS, policy.ALPHA_TLE_ALGORITHM,
                   "csr_alpha_vector_raw", "csr_alpha_vector_prefetch_raw",
                   "row_vector", "row_tile", "csr_row_tile_bounded"):
@@ -253,10 +253,15 @@ def test_direct_benchmark_and_production_use_same_loop_and_position_policy():
         function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function_name)
         attributes = {n.attr for n in ast.walk(function) if isinstance(n, ast.Attribute)}
         assert {"hip_row_tile_fixed_steps", "hip_row_tile_uses_int32_positions"} <= attributes
-        launches = [n for n in ast.walk(function) if isinstance(n, ast.Call)
-                    and isinstance(n.func, ast.Subscript)
-                    and (isinstance(n.func.value, ast.Name) and n.func.value.id == "row_tile_real_kernel"
-                         or isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "row_tile_real_kernel")]
+        launches = []
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            launch = node.func.orelse if isinstance(node.func, ast.IfExp) else node.func
+            if isinstance(launch, ast.Subscript) and ast.unparse(launch.value).split(".")[-1] == "row_tile_real_kernel":
+                if isinstance(node.func, ast.IfExp):
+                    assert ast.unparse(node.func.body) == "hcu_launch.bind(row_tile_real_kernel, grid)"
+                launches.append(node)
         assert len(launches) == 1
         fusion = next(k.value for k in launches[0].keywords if k.arg == "enable_fp_fusion")
         assert ast.unparse(fusion) == "prepared.data.dtype == torch.float32"
@@ -912,6 +917,76 @@ def test_hcu_variant_registration_and_parent_contract(variant, base):
     with pytest.raises(ValueError, match="does not match"):
         policy.assert_route_match(variant, cfg, base)
     assert policy.hcu_graph_skip_reason(variant, False) == policy.hcu_graph_skip_reason(base, False)
+
+
+@pytest.mark.parametrize("route", ["csr_row_vector_packed", "csr_row_subgroup_dual", "csr_row_tile_dual"])
+@pytest.mark.parametrize("maximum", [0, 1, 5, 9, 13, 32, 64, 65537])
+def test_hcu_bounded_row_geometry_and_kernel(route, maximum):
+    import numpy as np
+
+    plan = configure(hcu_caps(), mean=5, maximum=maximum, alg=route)
+    geometry = plan.compiler_environment.get("hcu_row_geometry")
+    if geometry is None:
+        assert plan.compiler_environment["hcu_variant_path"] == "baseline_dynamic_rows"
+        assert maximum > (64 if route == "csr_row_vector_packed"
+                          else 4 * plan.config[policy.HCU_NON_VARIANTS[route]]["lanes_per_row"])
+        return
+    r, v, steps, waves = geometry
+    assert r and v * steps >= maximum and 1 <= steps <= 4
+    lang, ptr = _numpy_kernel_language()
+    lang.writes = []
+    kernel = _merge_kernel_functions({"hcu_rows_kernel"}, {"tl": lang})["hcu_rows_kernel"]
+    lengths = [0, maximum, maximum // 2] * r + [maximum, 0]
+    rp = np.cumsum([0, *lengths], dtype=np.int32)
+    values = np.arange(rp[-1], dtype=np.float64) % 19 - 9
+    cols = np.arange(len(values), dtype=np.int32) % 17
+    x = np.arange(17, dtype=np.float64)
+    out = np.full(len(lengths), np.nan)
+    for lang.pid in range((len(lengths) + r - 1) // r):
+        kernel(ptr(values), ptr(cols), ptr(rp), ptr(x), ptr(out), len(lengths), r, v, steps, np.float64)
+    assert sorted(i for _, i, _ in lang.writes) == list(range(len(lengths)))
+    products = values * x[cols]
+    np.testing.assert_equal(out, [products[i:j].sum() for i, j in zip(rp, rp[1:])])
+
+
+def test_hcu_reuse_binds_current_arguments_and_invalidates_on_storage_or_config_change():
+    spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    events = []
+
+    class Compiled:
+        src = SimpleNamespace(signature={"A": "*fp32", "N": "i32", "B": "constexpr"})
+
+        def __getitem__(self, grid):
+            assert grid == (5, 1, 1)
+            return lambda a, n, b: events.append(("hit", a.value, n, b))
+
+    class Kernel:
+        arg_names = ["A", "N", "B"]
+
+        def __getitem__(self, grid):
+            def run(a, n, **kw):
+                events.append(("jit", a.value, n, kw["B"]))
+                return Compiled()
+            return run
+
+    cache = module.HcuLaunch()
+    launch = cache.bind(Kernel(), (5,))
+    x = SimpleNamespace(value=2, dtype="fp32", device=0, data_ptr=lambda: 0x100, size=128)
+    x.untyped_storage = lambda: SimpleNamespace(nbytes=lambda: x.size)
+    launch(x, 8, B=32, num_warps=1)
+    x.value = 4
+    launch(x, 8, B=32, num_warps=1)
+    assert events == [("jit", 2, 8, 32), ("hit", 4, 8, 32)]
+    x.size = 2**31
+    launch(x, 8, B=32, num_warps=1)
+    x.data_ptr = lambda: 0x104
+    launch(x, 8, B=32, num_warps=1)
+    launch(x, 8, B=64, num_warps=1)
+    launch(x, 8, B=64, num_warps=2)
+    launch(x, 9, B=64, num_warps=2)
+    assert cache.hits == 1 and cache.misses == 6
 
 
 def test_hcu_row_tile_bound_only_on_named_variant():
