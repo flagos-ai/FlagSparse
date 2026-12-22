@@ -143,6 +143,23 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
     col.dtype = "int64"
     assert run(p, x, out=out) == "generic"
 
+    # V2 must enter the Alpha output-only path to reach both Merge launchers.
+    # V1 and diagnostics must keep the original generic path for comparison.
+    col.dtype = "int32"
+    kernels.run_nonraw_spmv = lambda *args, **kwargs: pytest.fail("wrong Merge family")
+    for p.alg in ("csr_alpha_merge_boundary_raw", "csr_alpha_merge_run_boundary_raw",
+                  "csr_alpha_merge_grid_raw"):
+        for p._hcu_launch in (None, SimpleNamespace(entry=None)):
+            assert run(p, x, out=out) == "generic"
+        p._hcu_launch = SimpleNamespace(merge_main=object(), merge_fixup=object())
+        assert run(p, x, out=out) is out
+        assert run(p, x, out=out, return_meta=True) == "generic"
+        with pytest.raises(ValueError, match="overlap"):
+            run(p, x, out=x)
+        ptr.dtype = "int64"
+        assert run(p, x, out=out) == "generic"
+        ptr.dtype = "int32"
+
 
 def configure(target, *, mean=3, maximum=8, config=None, alg="auto", dtype="float64", transpose=False):
     """Execute the actual public prepare-route body with host-only inputs."""

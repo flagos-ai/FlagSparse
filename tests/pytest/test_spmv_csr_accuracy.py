@@ -3955,6 +3955,12 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
             assert run(plan, x, out=out) is out
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
             cache = getattr(plan, "_hcu_launch", None)
+            if (index == 0 and base == "csr_alpha_merge_boundary_raw"
+                    and hasattr(cache, "merge_main")):
+                # Check routing in quick too, before the normal multi-batch test.
+                assert cache.merge_main.misses > 0, (plan.alg, "Merge main was bypassed")
+                if plan is prepared:
+                    assert cache.merge_fixup.misses > 0, (plan.alg, "Merge fixup was bypassed")
             if (cache is not None and index == 0 and
                     (base in ("row_tile", "row_vector", "row_subgroup_stream", "csr_alpha_vector_raw")
                      or plan.compiler_environment.get("hcu_single_window"))):

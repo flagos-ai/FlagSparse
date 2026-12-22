@@ -2467,8 +2467,9 @@ def _bind_hcu_csr_run(generic):
     plain = frozenset(("row_tile", "row_vector", "row_subgroup_stream",
                        "csr_rowgroup_stream_reduce", "csr_row_refill_reduce",
                        "csr_subgroup_pair_mixed", *_csr_config.SHORT_ROW_ALGORITHMS))
+    merge = "csr_alpha_merge_boundary_raw"
     alpha = frozenset((_csr_config.ALPHA_TLE_ALGORITHM, "csr_alpha_scalar_raw",
-                       "csr_alpha_vector_raw", "csr_alpha_partition_raw", "csr_alpha_line_raw"))
+                       "csr_alpha_vector_raw", "csr_alpha_partition_raw", "csr_alpha_line_raw", merge))
     windows = ("csr_rowwindow_smem_reduce",)
     algorithms = plain.union(alpha, _csr_config.NONRAW_ALGORITHMS, ("legacy_segbin",), windows)
     variants = _csr_config.HCU_NON_VARIANTS
@@ -2502,6 +2503,10 @@ def _bind_hcu_csr_run(generic):
 
         data = prepared.data
         family = variants.get(prepared.alg, prepared.alg)
+        # Merge has two launches and invocation-local scratch. Only V2 has
+        # a separate collector for each launch. Preserve the V1 control.
+        if family == merge and not hasattr(prepared._hcu_launch, "merge_main"):
+            return generic(prepared, x, out=out, out_dtype=out_dtype)
         direct = family in plain or family == "legacy_segbin"
         if direct and (prepared.rocm_nnz_plan is not None or data.is_complex() or data.is_neg()
                        or x.is_neg() or not x.is_contiguous()
