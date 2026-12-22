@@ -151,7 +151,7 @@ def _normalize_alpha_spmm_alg1_device_props(device):
     }
 
 
-def _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out):
+def _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out, *, allow_fp64_output=False):
     if B is None:
         raise ValueError("B is required")
     if B.ndim != 2:
@@ -173,10 +173,9 @@ def _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out):
             raise ValueError(
                 "out must be on the same CUDA device as sparse matrix data"
             )
-        if (
-            out.shape != (prepared.n_rows, int(B.shape[1]))
-            or out.dtype != prepared.data.dtype
-        ):
+        wide = (allow_fp64_output and B.dtype == torch.float32 and out.dtype == torch.float64
+                and _backend_name() == "cuda")
+        if out.shape != (prepared.n_rows, int(B.shape[1])) or (out.dtype != B.dtype and not wide):
             raise ValueError("out shape/dtype must match result")
     if _is_rocm_runtime():
         from ._hcu import is_hcu_runtime
@@ -1336,7 +1335,7 @@ def _run_alpha_spmm_alg1_tle_opt(prepared, B, meta, out=None):
         BLOCK_ROWS=meta["block_rows"],
         BLOCK_COLS=meta["block_cols"],
         MAX_ROW_NNZ=meta["max_row_nnz"],
-        ACC_DTYPE=_alpha_spmm_alg1_acc_dtype(prepared.data.dtype),
+        ACC_DTYPE=_alpha_spmm_alg1_acc_dtype(C_out.dtype),
         num_warps=meta["num_warps"],
         num_stages=meta["num_stages"],
     )
@@ -1390,7 +1389,7 @@ def _run_alpha_spmm_alg1_tle_opt2(prepared, B, meta, out=None):
         BLOCK_ROWS=meta["block_rows"],
         BLOCK_COLS=meta["block_cols"],
         MAX_ROW_NNZ=meta["max_row_nnz"],
-        ACC_DTYPE=_alpha_spmm_alg1_acc_dtype(prepared.data.dtype),
+        ACC_DTYPE=_alpha_spmm_alg1_acc_dtype(C_out.dtype),
         num_warps=meta["num_warps"],
         num_stages=meta["num_stages"],
     )
@@ -1495,7 +1494,7 @@ def flagsparse_alpha_spmm_alg1_tle_opt(
             )
         prepared = prepare_alpha_spmm_alg1_tle_opt(data, indices, indptr, shape)
 
-    B = _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out)
+    B = _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out, allow_fp64_output=True)
     if meta is None:
         meta = _build_alpha_spmm_alg1_tle_opt_runtime_meta(prepared, B)
     meta = _with_alpha_spmm_alg1_route(meta, "alpha_spmm_alg1_tle_opt")
@@ -1532,7 +1531,7 @@ def flagsparse_alpha_spmm_alg1_tle_opt2(
             )
         prepared = prepare_alpha_spmm_alg1_tle_opt2(data, indices, indptr, shape)
 
-    B = _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out)
+    B = _validate_alpha_spmm_alg1_runtime_inputs(prepared, B, out, allow_fp64_output=True)
     if meta is None:
         meta = _build_alpha_spmm_alg1_tle_opt2_runtime_meta(prepared, B)
     meta = _with_alpha_spmm_alg1_route(meta, "alpha_spmm_alg1_tle_opt2")

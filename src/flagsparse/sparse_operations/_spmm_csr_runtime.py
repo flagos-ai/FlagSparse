@@ -153,7 +153,7 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
     phases = Phases(timing)
     m, n = prepared.n_rows, int(B.shape[1])
     complex_input = prepared.data.is_complex()
-    acc = tl.float64 if B.dtype in (torch.float64, torch.complex128) else tl.float32
+    acc = tl.float64 if output_dtype in (torch.float64, torch.complex128) else tl.float32
     launch = dict(num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     counts = {"tile_rows": 0, "kparallel_rows": 0, "split_rows": 0, "panel_rows": 0}
     stats = dict(segment_count=0, reduction_levels=0, workspace_peak_bytes=0,
@@ -350,8 +350,10 @@ def run(prepared, B, *, algorithm, config, config_meta, timing=False,
 def _split(prepared, A, B, C, rows, cfg, phases, stats, complex_input, acc, launch):
     n = B.shape[1]
     bn = cfg["block_n"]
-    partial_dtype = torch.float32 if B.dtype in (torch.float16, torch.bfloat16) else B.dtype
-    element_bytes = 4 if B.dtype in (torch.float16, torch.bfloat16) else B.element_size()
+    # C is already FP32 for narrow output and FP64 for the FP32 -> FP64 route.
+    # Every level must retain that precision, including cross-batch partials.
+    partial_dtype = C.dtype
+    element_bytes = C.element_size()
     # Three equally sized numeric slabs bound X/Y plus allocation transition.
     wave, capacity = policy.workspace_geometry(n, element_bytes, cfg)
     with phases.measure("process_gpu_ms"):

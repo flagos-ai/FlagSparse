@@ -580,6 +580,7 @@ def test_registered_alpha_metadata_preserves_identity_and_timing(
         prepared=types.SimpleNamespace(data=types.SimpleNamespace(dtype=dtype)),
         B=types.SimpleNamespace(dtype=dtype), output_dtype=dtype, op_name="trans",
         materialize_legacy=False, route_meta=route_meta, dense_layout="row", half_legacy=False,
+        fp64_output=False,
         operator_ms=11.25, gpu_ms=10.0, process_cpu_ms=1.25, process_gpu_ms=5.0,
         auto_selection=None, extension=False, timing=timing, diagnostics=True,
         _is_rocm_runtime=lambda: backend == "rocm",

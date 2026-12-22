@@ -349,6 +349,19 @@ def test_hcu_alpha_source_selection_and_cache_identity(hcu_binding):
     assert all(call["extern_func_name"] == "flagsparse_w1_spmv" for call in bindings)
 
 
+def test_hcu_non_raw_mode_and_width_change_compiled_identity(hcu_binding):
+    module, caps, *_ = hcu_binding
+    keys = set()
+    for mode, q in [(16, 4), (17, 4), (17, 8), (18, 0), (21, 4), (22, 256)]:
+        handle, info = module.prepare_hcu_raw(caps=caps, alpha=True,
+            hcu_resources=dict(tile_capacity=256, scratch_bytes=8208, non_mode=mode, non_q=q))
+        assert f"#define FLAGSPARSE_HCU_NON_MODE {mode}\n" in handle.code
+        assert f"#define FLAGSPARSE_HCU_NON_Q {q}\n" in handle.code
+        assert info["hcu_non_mode"] == mode and info["hcu_non_q"] == q
+        assert handle.cache_key not in keys
+        keys.add(handle.cache_key)
+
+
 def test_hcu_alpha_arena_specialization_is_bound_and_cache_distinct(hcu_binding):
     module, caps, *_ = hcu_binding
     small, meta = module.prepare_hcu_raw(caps=caps, alpha=True,

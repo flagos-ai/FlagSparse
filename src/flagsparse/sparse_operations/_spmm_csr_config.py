@@ -289,13 +289,17 @@ def hcu_alpha_native_launch(dtype, n, max_row_nnz, caps):
                 config_source="hcu_wave64_heuristic", hardware_validation="unverified")
 
 
-def resolve_config(algorithm, dtype, n, layout, caps, overrides=None, *, op="non"):
+def resolve_config(algorithm, dtype, n, layout, caps, overrides=None, *, op="non",
+                   compute_dtype=None):
     algorithm_spec(algorithm)
     if overrides is not None and not isinstance(overrides, dict):
         raise TypeError("config must be a dictionary")
     if dtype not in algorithm_spec(algorithm)["value_dtypes"]:
         raise TypeError(f"{algorithm} does not support {dtype}")
-    reason = capability_reason(caps, dtype, op=op, algorithm=algorithm)
+    compute_dtype = dtype if compute_dtype is None else compute_dtype
+    if compute_dtype != dtype and (dtype, compute_dtype) != ("float32", "float64"):
+        raise TypeError(f"unsupported CSR SpMM storage/compute dtypes: {dtype}/{compute_dtype}")
+    reason = capability_reason(caps, compute_dtype, op=op, algorithm=algorithm)
     if reason:
         raise BackendCapabilityUnavailable(reason)
     if algorithm == "csr_shared_multipanel":
@@ -366,11 +370,11 @@ def resolve_config(algorithm, dtype, n, layout, caps, overrides=None, *, op="non
                    1 << (max(1, n) - 1).bit_length()), atomic_mode="boundary")
     source = "conservative"
     rejections = []
-    hip_defaults = _hip_launch_defaults(algorithm, dtype, n, layout, caps)
+    hip_defaults = _hip_launch_defaults(algorithm, compute_dtype, n, layout, caps)
     if hip_defaults:
         cfg.update(hip_defaults)
         source = f"hip_wave{caps.subgroup_width}_heuristic"
-    hcu_defaults = _hcu_launch_defaults(algorithm, dtype, n, layout, caps)
+    hcu_defaults = _hcu_launch_defaults(algorithm, compute_dtype, n, layout, caps)
     if hcu_defaults:
         cfg.update(hcu_defaults)
         source = "hcu_wave64_heuristic"

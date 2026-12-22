@@ -2624,6 +2624,8 @@ def compute(prepared, x, y, alg, config, plan=None):
                         max_row_nnz=prepared.max_row_nnz, mean_row_nnz=avg_nnz,
                         lanes_per_row=c["lanes_per_row"],
                     )
+                    if prepared.alg == "csr_row_tile_bounded":
+                        fixed_steps = prepared.compiler_environment.get("hcu_tile_steps", fixed_steps)
                 row_tile_real_kernel[grid](
                     *launch_args,
                     INDEXED=rows is not None,
@@ -2829,6 +2831,36 @@ def _abc_allocate(T: tl.constexpr, ACC: tl.constexpr):
     else:
         return _abc_tle.gpu.alloc([T], tl.float32, scope=_abc_tle.gpu.smem,
                                   nv_mma_shared_layout=False)
+
+
+@triton.jit
+def abc_hcu_rowwindow_single_kernel(A, I, P, X, Y, M, XS, YS,
+                                T: tl.constexpr, R: tl.constexpr, V: tl.constexpr,
+                                COMPLEX: tl.constexpr, ACC: tl.constexpr):
+    # Non only. Prepare proved max_row <= V and R * max_row <= T.
+    # A single exchange needs neither a cross-row max nor a reuse barrier.
+    first = tl.program_id(0).to(tl.int64) * R
+    row = first + tl.arange(0, R).to(tl.int64)
+    begin = tl.load(P + first).to(tl.int64)
+    end = tl.load(P + tl.minimum(first + R, M)).to(tl.int64)
+    tile = tl.arange(0, T)
+    pr, pi = _short_row_product(A, I, X, begin + tile, begin + tile < end, XS, COMPLEX, ACC)
+    sr = _abc_allocate(T, ACC)
+    tl.store(_abc_tle.gpu.local_ptr(sr, [tile]), pr)
+    if COMPLEX:
+        si = _abc_allocate(T, ACC)
+        tl.store(_abc_tle.gpu.local_ptr(si, [tile]), pi)
+    start = tl.load(P + row, row < M, 0).to(tl.int64)
+    stop = tl.load(P + row + 1, row < M, 0).to(tl.int64)
+    pos = start[:, None] + tl.arange(0, V)[None, :]
+    valid = (row[:, None] < M) & (pos < stop[:, None])
+    offset = tl.where(valid, pos - begin, 0).to(tl.int32)
+    tl.debug_barrier()
+    re = tl.load(_abc_tle.gpu.local_ptr(sr, [offset]), valid, 0)
+    im = tl.zeros((R, V), ACC)
+    if COMPLEX:
+        im = tl.load(_abc_tle.gpu.local_ptr(si, [offset]), valid, 0)
+    _csr_direct_store(Y, row, tl.sum(re, 1), tl.sum(im, 1), row < M, YS, COMPLEX)
 
 
 @triton.jit
@@ -3366,6 +3398,44 @@ def alpha_selective_tle_kernel(A, I, P, X, Y, M, Z, XS, YS,
 
 
 @triton.jit
+def hcu_boundary_run_fixup(OWNER, PART, Y, M, SLOTS, YS,
+                           COMPLEX: tl.constexpr, ACC: tl.constexpr, B: tl.constexpr):
+    # Each CTA emits its first and last corank, in nondecreasing row order.
+    # Exactly one program owns each run, even when a row spans many CTAs.
+    start = tl.program_id(0).to(tl.int64)
+    row = tl.load(OWNER + start)
+    previous = tl.load(OWNER + (start - 1), start > 0, -1)
+    if (row >= M) | (previous == row):
+        return
+    # Adjacent CTA boundaries usually form pairs. Search only on a longer run.
+    limit = tl.cast(SLOTS, tl.int64)
+    lo = start + 1
+    if tl.load(OWNER + lo, lo < limit, -1) == row:
+        lo += 1
+        if tl.load(OWNER + lo, lo < limit, -1) == row:
+            hi = limit
+            while lo < hi:
+                mid = lo + (hi - lo) // 2
+                key = tl.load(OWNER + mid)
+                lo = tl.where(key <= row, mid + 1, lo)
+                hi = tl.where(key <= row, hi, mid)
+    # Preserve the old B-wide lane accumulation and reduction order.
+    lane = tl.arange(0, B).to(tl.int64)
+    re, im = tl.zeros((B,), ACC), tl.zeros((B,), ACC)
+    for base in range(start, lo, B):
+        p = base + lane
+        re += tl.load(PART + (2 if COMPLEX else 1) * p, p < lo, 0)
+        if COMPLEX:
+            im += tl.load(PART + 2 * p + 1, p < lo, 0)
+    offset = row * tl.cast(YS, tl.int64)
+    old = tl.load(Y + (2 if COMPLEX else 1) * offset)
+    tl.store(Y + (2 if COMPLEX else 1) * offset, old + tl.sum(re, 0))
+    if COMPLEX:
+        old_im = tl.load(Y + 2 * offset + 1)
+        tl.store(Y + 2 * offset + 1, old_im + tl.sum(im, 0))
+
+
+@triton.jit
 def alpha_boundary_fixup(OWNER, PART, Y, M, SLOTS, YS,
                          COMPLEX: tl.constexpr, ACC: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
@@ -3401,7 +3471,7 @@ def alpha_boundary_fixup(OWNER, PART, Y, M, SLOTS, YS,
 def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
     """AlphaSparse task families, invocation-local plans, unchanged Raw ABI."""
     from . import _spmv_csr_config as policy
-    cfg, alg = prepared.config, prepared.alg
+    cfg, alg = prepared.config, policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
     mode = policy.ALPHA_MODES.get(alg, 19)
     raw = alg in policy.ALPHA_MODES
     scatter = mode == 26
@@ -3466,10 +3536,11 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         lists, descriptors, process_ms = (), None, 0.0 if timing else None
     numeric_peak = extra
     batches = 0
+    run_batches = 0
     plan = "gpu_long_segments" if mode == 24 else "gpu_length_buckets_whole_rows" if mode == 25 else "fused_partition" if mode == 18 else "inline_worker_seed" if mode == 19 else "none"
 
     def compute():
-        nonlocal numeric_peak, descriptor_peak, batches
+        nonlocal numeric_peak, descriptor_peak, batches, run_batches
         data = prepared.data.resolve_conj().resolve_neg()
         vector = x.resolve_conj().resolve_neg()
         target = torch.empty(output_rows, dtype=compute_dtype, device=y.device) if extra else y
@@ -3482,9 +3553,16 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         def launch(which, grid, q, option=0, flags=0, aux=None, count=None):
             if not grid:
                 return
+            if policy.is_hcu_caps(prepared.backend_caps) and "hcu_non_mode" in prepared.compiler_environment:
+                env = prepared.compiler_environment
+                if which != env["hcu_non_mode"] or q != env["hcu_non_q"]:
+                    raise RuntimeError("HCU Non Raw mode/width differs from the prepared source")
+            # Triton specializes even the unused auxiliary pointer. Reuse the
+            # real component view there while preserving actual plan buffers.
+            target_arg = view(target)
             compiled = portfolio_raw_kernel[(grid,)](
-                view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
-                target if aux is None else aux, m if count is None else count, z,
+                view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), target_arg,
+                target_arg if aux is None else aux, m if count is None else count, z,
                 vector.stride(0), target.stride(0), FUNCTION=prepared.raw_function,
                 FAMILY=int(prepared.raw_function._flagsparse_raw_family.split(".")[1]),
                 TYPE=types[data.dtype], IBITS=64 if prepared.kernel_indices.dtype == torch.int64 else 32,
@@ -3493,7 +3571,7 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                 MODE=which, Q=q, REUSE=option, FLUSH=flags,
                 CONJ=scatter and int(prepared.op) == 2, DIAGNOSTICS=which == 21,
                 num_warps=warps, num_stages=1, enable_fp_fusion=False)
-            _portfolio_compiled(compiled, alg + f":mode{which}")
+            _portfolio_compiled(compiled, prepared.alg + f":mode{which}")
 
         if not raw:
             if z:
@@ -3535,7 +3613,15 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                     launch(mode, count // threads, ipt, aux=aux)
                     owner = aux[16:16 + slots * 8].view(torch.int64)
                     partial = aux[16 + slots * 8:].view(component)
-                    if m:
+                    if (m and policy.is_hcu_caps(prepared.backend_caps)
+                            and prepared.compiler_environment.get("hcu_non_mode") == 21
+                            and slots < m):
+                        run_batches += 1
+                        hcu_boundary_run_fixup[(slots,)](
+                            owner, partial, view(target), m, slots, target.stride(0),
+                            COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                            B=128, num_warps=2, num_stages=1, enable_fp_fusion=False)
+                    elif m:
                         alpha_boundary_fixup[(m,)](owner, partial, view(target), m, slots, target.stride(0),
                             COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
                             B=128 if policy.is_hcu_caps(prepared.backend_caps) else 256,
@@ -3565,10 +3651,15 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         compute()
         return y
     _, compute_ms = phase(compute, timing)
+    environment = prepared.compiler_environment
+    if prepared.alg == "csr_alpha_merge_run_boundary_raw":
+        path = ("baseline_row_search" if not run_batches else
+                "boundary_runs" if run_batches == batches else "mixed_boundary_batches")
+        environment = dict(environment, hcu_variant_path=path)
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=process_ms if timing else None,
         compute_ms=compute_ms, compute_dtype=str(compute_dtype).removeprefix("torch."),
         output_dtype=str(y.dtype).removeprefix("torch."), implementation_version=2,
-        **prepared.compiler_environment, uses_tle=raw or cfg.get("layout_mode") == "explicit",
+        **environment, uses_tle=raw or cfg.get("layout_mode") == "explicit",
         uses_tle_raw=raw, alpha_mode=mode, plan_strategy=plan, cross_call_plan_cache=False,
         alpha_family=alg, shared_static_capacity_bytes=shared_capacity if raw and mode in (20, 21, 22, 23, 24, 25) else 0,
         descriptor_accounting="explicit_plan_buffers_excludes_framework_temporaries",
@@ -3648,7 +3739,7 @@ def run_portfolio(prepared, x, out, timing, phase):
 
 def run_abc(prepared, x, out, timing, phase):
     from . import _spmv_csr_config as policy
-    alg, cfg = prepared.alg, prepared.config
+    alg, cfg = policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg), prepared.config
     atomic = alg in policy.ABC_ATOMIC_ALGORITHMS
     complex_input = prepared.data.is_complex()
     component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
@@ -3675,6 +3766,10 @@ def run_abc(prepared, x, out, timing, phase):
         if m and (z or not atomic):
             if alg == "csr_aligned_vector_reduce":
                 abc_aligned_vector_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"], D=cfg["alignment_nnz"], **launch)
+            elif (alg == "csr_rowwindow_smem_reduce" and policy.is_hcu_caps(prepared.backend_caps)
+                  and prepared.compiler_environment.get("hcu_single_window")):
+                abc_hcu_rowwindow_single_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
+                    *args, m, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
             elif alg == "csr_rowwindow_smem_reduce":
                 abc_rowwindow_smem_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
                     *args, m, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)

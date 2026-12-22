@@ -46,6 +46,19 @@ ALPHA_ATOMIC = tuple(n for n, mode in ALPHA_MODES.items() if mode in (19, 20, 23
 NEW_ALGORITHMS += ALPHA_ALGORITHMS
 LEGACY_ALGORITHMS = ("legacy_rowpar", "legacy_segbin", "legacy_bucket_vector")
 ALGORITHMS = LEGACY_ALGORITHMS + NEW_ALGORITHMS
+# Kept separate from the portable registry. Only the HCU compiler advertises
+# these explicit Non routes. Auto selection continues to use the original names.
+HCU_NON_VARIANTS = {
+    "csr_row_dynamic_reduce": "legacy_rowpar",
+    "csr_row_tile_bounded": "row_tile",
+    "csr_rowwindow_single_smem_reduce": "csr_rowwindow_smem_reduce",
+    "csr_alpha_scalar_specialized_raw": "csr_alpha_scalar_raw",
+    "csr_alpha_vector_prefetch_raw": "csr_alpha_vector_raw",
+    "csr_alpha_partition_prefetch_raw": "csr_alpha_partition_raw",
+    "csr_alpha_line_compact_raw": "csr_alpha_line_raw",
+    "csr_alpha_merge_run_boundary_raw": "csr_alpha_merge_boundary_raw",
+}
+HCU_VARIANT_FIELDS = ("hcu_variant_base", "hcu_variant_path")
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
 VALUE_DTYPES = ("float16", "bfloat16", "float32", "float64", "complex64", "complex128")
 
@@ -70,6 +83,9 @@ class _AlphaRawSource:
         if self.hcu_resources is not None:
             prefix += f"#define FLAGSPARSE_HCU_ALPHA_TILE {self.hcu_resources['tile_capacity']}\n"
             prefix += f"#define FLAGSPARSE_HCU_ALPHA_SCRATCH_BYTES {self.hcu_resources['scratch_bytes']}\n"
+            if "non_mode" in self.hcu_resources:
+                for key in ("non_mode", "non_q"):
+                    prefix += f"#define FLAGSPARSE_HCU_{key.upper()} {int(self.hcu_resources[key])}\n"
         return prefix + self.path.read_text(*args, **kwargs)
 
     def __fspath__(self):
@@ -81,6 +97,7 @@ class _AlphaRawSource:
 
 def portfolio_tle_reason(alg, *, version=None, backend=None):
     """CPU-only distribution gate shared by the native CSR/COO portfolio."""
+    alg = HCU_NON_VARIANTS.get(alg, alg)
     if alg in ALPHA_ALGORITHMS:
         alg = "csr_storage_layout_reduce" if alg == ALPHA_TLE_ALGORITHM else "csr_cursor_stream_atomic"
     if alg not in PORTFOLIO_ALGORITHMS + PORTFOLIO_RAW_ALGORITHMS:
@@ -169,6 +186,7 @@ def abc_tle_reason(alg, *, version=None, backend=None):
     B deliberately uses the 0.5 common API on both measured compiler families.
     C is restricted to the reviewed 0.7 family, not an arbitrary newer main.
     """
+    alg = HCU_NON_VARIANTS.get(alg, alg)
     if alg not in TLE_ALGORITHMS:
         return None
     if backend == "rocm":
@@ -306,6 +324,7 @@ def is_hcu_caps(caps):
 
 def hcu_graph_skip_reason(alg, transpose):
     """Capture eligibility only. Eager execution and hipprof remain available."""
+    alg = HCU_NON_VARIANTS.get(alg, alg)
     if transpose:
         if alg in ("csr_transpose_sharded_atomic", "csr_alpha_transpose_raw"):
             return None
@@ -355,7 +374,7 @@ def normalize_alg(alg):
     name = "auto" if alg is None else str(alg).strip().lower()
     if name == "base":
         name = "auto"
-    if name not in ("auto",) + ALGORITHMS:
+    if name not in ("auto",) + ALGORITHMS and name not in HCU_NON_VARIANTS:
         raise ValueError(
             f"unknown CSR SpMV algorithm {name!r}; expected auto or {ALGORITHMS}"
         )
@@ -363,6 +382,7 @@ def normalize_alg(alg):
 
 
 def compute_dtype(alg, dtype):
+    alg = HCU_NON_VARIANTS.get(alg, alg)
     name = dtype_name(dtype)
     if name in ("float16", "bfloat16"):
         return "float32"
@@ -417,6 +437,16 @@ def resolve_nonraw_config(alg, caps, config=None):
 
 def algorithm_spec(alg):
     name = normalize_alg(alg)
+    if name in HCU_NON_VARIANTS:
+        base = HCU_NON_VARIANTS[name]
+        spec = algorithm_spec(base)
+        spec.update(name=name, ops=("non",), backends=("rocm",), compiler_backend="hcu",
+                    hcu_variant_base=base, transpose_strategy="unsupported",
+                    runtime_process=False, runtime_process_ops=(), validation="hardware_unverified")
+        if base in ("legacy_rowpar", "row_tile"):
+            spec["value_dtypes"] = ("float16", "bfloat16", "float32", "float64")
+            spec["compute_dtype_by_input"] = {dt: compute_dtype(base, dt) for dt in spec["value_dtypes"]}
+        return spec
     if name == "auto":
         raise ValueError("auto is a selection policy, not a concrete algorithm")
     new = name in NEW_ALGORITHMS
@@ -563,11 +593,12 @@ def algorithm_spec(alg):
     }
 
 
-def list_algorithms(op=None, dtype=None, backend=None):
+def list_algorithms(op=None, dtype=None, backend=None, *, hcu=False):
     if backend is not None and backend not in BACKENDS:
         raise ValueError(f"unknown backend {backend!r}")
     result = []
-    for name in ALGORITHMS:
+    names = ALGORITHMS + tuple(HCU_NON_VARIANTS) if hcu and backend in (None, "rocm") else ALGORITHMS
+    for name in names:
         spec = algorithm_spec(name)
         if op is not None and op not in spec["ops"]:
             continue
@@ -581,6 +612,14 @@ def list_algorithms(op=None, dtype=None, backend=None):
 
 def validate_support(alg, op, dtype, indices_dtype, indptr_dtype, caps):
     spec = algorithm_spec(alg)
+    if alg in HCU_NON_VARIANTS:
+        if not is_hcu_caps(caps):
+            raise BackendCapabilityUnavailable(f"{alg} requires the HCU HIP wave64 compiler")
+        if op != "non" or dtype_name(dtype) not in spec["value_dtypes"]:
+            raise NotImplementedError(f"{alg} does not support {op}/{dtype_name(dtype)}")
+        if not caps.int64 or not caps.reduction or (compute_dtype(alg, dtype) == "float64" and not caps.fp64):
+            raise BackendCapabilityUnavailable(f"{alg}: required arithmetic capabilities unavailable")
+        alg = HCU_NON_VARIANTS[alg]
     if alg in ALPHA_ALGORITHMS:
         if not caps.scan:
             raise BackendCapabilityUnavailable(f"{alg}: scan capability required")
@@ -943,6 +982,24 @@ def hcu_alpha_vector_width(nnz, rows):
                  if mean < bound), 64)
 
 
+def hcu_non_raw_constants(alg, config, nnz, rows):
+    """Specialize only single-launch Non families. Partition width can be local."""
+    mode = ALPHA_MODES[alg]
+    if mode == 16:
+        q = config["unroll"]
+    elif mode == 17:
+        q = config["lanes_per_row"] or hcu_alpha_vector_width(nnz, rows)
+    elif mode == 18:
+        q = config["lanes_per_row"]
+    elif mode == 21:
+        q = config["events_per_thread"]
+    elif mode == 22:
+        q = config["block_nnz"]
+    else:
+        return {}
+    return dict(non_mode=mode, non_q=q)
+
+
 def resolve_alpha_config(alg, caps, config=None):
     if not ((caps.backend == "cuda" and caps.subgroup_width == 32) or is_hcu_caps(caps)):
         raise BackendCapabilityUnavailable("Alpha Raw/TLE requires reviewed CUDA or HCU target")
@@ -1014,6 +1071,10 @@ def resolve_alpha_config(alg, caps, config=None):
 
 
 def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_nnz=0):
+    if alg in HCU_NON_VARIANTS:
+        if not is_hcu_caps(caps):
+            raise BackendCapabilityUnavailable(f"{alg} requires the HCU HIP wave64 compiler")
+        alg = HCU_NON_VARIANTS[alg]
     if alg in ALPHA_ALGORITHMS:
         actual, source = resolve_alpha_config(alg, caps, config)
         return (actual, source, []) if return_rejections else (actual, source)

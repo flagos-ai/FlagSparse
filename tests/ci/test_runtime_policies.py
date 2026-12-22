@@ -837,13 +837,15 @@ def test_profiler_accepts_regular_csr_and_preserves_disabled_defaults(tmp_path):
     from tests.benchmark_utils import validate_profiler_arguments
 
     validate_profiler_arguments("spmv_csr", _profiler_policy_args(tmp_path), argparse.ArgumentParser())
+    validate_profiler_arguments("spmm_csr", _profiler_policy_args(tmp_path, alg="csr_row_panel"),
+                                argparse.ArgumentParser())
     validate_profiler_arguments("spmv_coo", _profiler_policy_args(tmp_path, alg="coo_owner_stream_atomic"), argparse.ArgumentParser())
     args = _profiler_policy_args(tmp_path, profile=None, alg="auto", csv=None)
     validate_profiler_arguments("spmm_csc", args, argparse.ArgumentParser())
 
 
 @pytest.mark.parametrize("operator,combos", [
-    ("spmm_csr", None), ("spmv_csc", None), ("spmm_csc", None),
+    ("spmm_coo", None), ("spmv_csc", None), ("spmm_csc", None),
     ("spmv_bsr", "float16:float16:float32"),
 ])
 def test_profiler_rejects_unwired_legacy_routes(tmp_path, operator, combos):

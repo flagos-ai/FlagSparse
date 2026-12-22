@@ -430,6 +430,21 @@ def _native_operations(op_a, op_b, a_dtype, rhs_dtype):
     return actual_a, actual_b
 
 
+def _validate_fp32_fp64_contract(fmt, a_dtype, rhs_dtype, out_dtype, compute_dtype):
+    """Keep the CSR FP32-input/FP64-output request native and explicit.
+
+    Passing this check is not a vendor support claim. The installed library's
+    descriptor, buffer-size and execution probes remain authoritative; inputs
+    must not be promoted to manufacture a supported FP64 baseline.
+    """
+    if (a_dtype, rhs_dtype, out_dtype) == (torch.float32, torch.float32, torch.float64):
+        if fmt != "csr":
+            raise NotImplementedError("float32:float32:float64 baseline is enabled only for native CSR SpMV/SpMM")
+        if compute_dtype != torch.float64:
+            raise ValueError("float32:float32:float64 requires FP64 vendor compute; "
+                             f"got {compute_dtype}")
+
+
 def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
                                 compute_dtype, backend, matrix, *, algorithm="default", preprocess=None):
     """Explicit native baseline, with a device-local handle owned by this plan.
@@ -439,6 +454,7 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
     """
     if backend not in ("cuda", "rocm"):
         raise NotImplementedError(f"direct sparse C API is unavailable on {backend}")
+    _validate_fp32_fp64_contract(fmt, arrays[0].dtype, rhs.dtype, out.dtype, compute_dtype)
     hip = backend == "rocm"
     if algorithm not in _CUDA_SPMM_ALGORITHMS:
         raise ValueError(f"unknown vendor algorithm {algorithm!r}")
@@ -608,6 +624,7 @@ def prepare_spmv(fmt, arrays, shape, x, y, op, compute_dtype, *, backend=None):
     """y = op(A) @ x; x / y dtypes may differ from A's (mixed precision)."""
     if backend is not None:
         return _prepare_registered_generic(fmt, arrays, shape, x, y, op, "non", compute_dtype, backend, False)
+    _validate_fp32_fp64_contract(fmt, arrays[0].dtype, x.dtype, y.dtype, compute_dtype)
     requested_op = op
     op, _ = _native_operations(op, "non", arrays[0].dtype, x.dtype)
     lib, handle = _lib(), _handle()
@@ -651,6 +668,7 @@ def prepare_spmm(fmt, arrays, shape, B, C, op_a, op_b, compute_dtype, *, backend
     if backend is not None:
         return _prepare_registered_generic(fmt, arrays, shape, B, C, op_a, op_b, compute_dtype, backend, True,
                                            algorithm=algorithm, preprocess=preprocess)
+    _validate_fp32_fp64_contract(fmt, arrays[0].dtype, B.dtype, C.dtype, compute_dtype)
     if algorithm != "default" or preprocess is not None:
         raise ValueError("explicit vendor algorithm/preprocess requires backend selection")
     requested_a, requested_b = op_a, op_b
@@ -793,8 +811,8 @@ def _isolated_benchmark_worker(request, response):
             from tests.hipprof_utils import disable_worker_core_dumps
             disable_worker_core_dumps()
     plan = None
-    # Low-precision combinations accumulate in FP32. A regular HCU CSR
-    # SpMV fallback can also request native FP64 scalars and descriptors.
+    # Half-precision combinations accumulate in FP32. CSR FP32:FP32:FP64
+    # and regular FP64 requests explicitly supply FP64 scalars/compute.
     compute_dtype = payload.get("compute_dtype", torch.float32)
     compute_name = str(compute_dtype).removeprefix("torch.")
     result = dict(vendor_backend="hipsparse" if payload["backend"] == "rocm" else "cusparse",
@@ -872,8 +890,11 @@ def _isolated_benchmark_worker(request, response):
             # Same initial run, warmup, stream events, end synchronization
             # and filtering as measure_route in the parent HCU CSR benchmark.
             from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark
+            from utils import benchmark_sample_summary
             stage = "vendor_timing"
-            actual, elapsed = event_benchmark(plan.run, payload["warmup"], payload["iters"])
+            samples = []
+            actual, elapsed = event_benchmark(plan.run, payload["warmup"], payload["iters"], samples_out=samples)
+            result.update({"vendor_" + key: value for key, value in benchmark_sample_summary(samples).items()})
         else:
             stage = "vendor_first_run"
             plan.run()

@@ -22,14 +22,17 @@ def load_functions(relative, names, **namespace):
     return namespace
 
 
-@pytest.mark.parametrize("dtype, status", [("float64", "PASS"), ("float32", "FAIL")])
+@pytest.mark.parametrize("dtype, status", [("float64", "PASS"), ("float32", "FAIL"),
+                                           ("float16", "FAIL"), ("bfloat16", "SKIP"),
+                                           ("float32", "ERROR"), ("float64", "SKIP")])
 def test_hcu_spmv_native_vendor_preserves_precision_and_gates_timing(tmp_path, monkeypatch, dtype, status):
     from types import SimpleNamespace
 
     def isolated(payload, *, log_prefix, timeout):
         assert payload["hcu_csr_event"]
         assert payload["backend"] == "rocm" and payload["fmt"] == "csr" and not payload["matrix"]
-        assert payload["compute_dtype"] == payload["output_dtype"] == dtype
+        assert payload["output_dtype"] == dtype
+        assert payload["compute_dtype"] == ("float32" if dtype in ("float16", "bfloat16") else dtype)
         assert payload["arrays"] == ("values", "cols", "ptr") and payload["rhs"] == "x"
         assert timeout == 30 and log_prefix.name == "case_000001"
         return dict(vendor_status=status, vendor_ms=1.5, compute_dtype="vendor_only")
@@ -38,13 +41,31 @@ def test_hcu_spmv_native_vendor_preserves_precision_and_gates_timing(tmp_path, m
         return SimpleNamespace(dtype=dtype, device=SimpleNamespace(index=0),
                                detach=lambda: SimpleNamespace(cpu=lambda: name))
 
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(float16="float16", bfloat16="bfloat16", float32="float32"))
     monkeypatch.setitem(sys.modules, "tests.cusparse_generic_baseline", SimpleNamespace(benchmark_isolated=isolated))
     run = load_functions("tests/test_spmv_csr.py", ["_hcu_native_vendor"], Path=Path)["_hcu_native_vendor"]
     args = SimpleNamespace(csv_csr=str(tmp_path / "bench.csv"), vendor_timeout=30, iters=10, warmup=2)
     result = run(tensor("values"), tensor("cols"), tensor("ptr"), tensor("x"), (4, 3), "non",
                  SimpleNamespace(shape=(4,)), 1e-6, 1e-6, args, 1)
     assert "compute_dtype" not in result and result["vendor_status"] == status
-    assert result["vendor_ms"] == (1.5 if status == "PASS" else None)
+    assert result["vendor_ms"] == (1.5 if status in ("PASS", "FAIL") else None)
+
+
+@pytest.mark.parametrize("status,vendor,acc,ms,raw,verified", [
+    ("PASS", "PASS", "float32", 1.5, 3, 3),
+    ("FAIL", "PASS", "float32", 1.5, 3, None),
+    ("PASS", "FAIL", "float32", 1.5, 3, None),
+    ("PASS", "PASS", "float64", 1.5, 3, None),
+    ("PASS", "SKIP", "float32", None, None, None),
+    ("PASS", "FAIL", "float32", float("nan"), None, None),
+])
+def test_hcu_raw_and_validated_ratios(status, vendor, acc, ms, raw, verified):
+    compare = load_functions("tests/benchmark_utils.py", ["hcu_csr_comparison"])["hcu_csr_comparison"]
+    result = compare(dict(status=status, vendor_status=vendor, compute_dtype=acc,
+                          vendor_compute_dtype="float32", vendor_ms=ms, ms=0.5))
+    assert result["raw_speedup_vs_vendor"] == raw
+    assert result["speedup_vs_vendor"] == verified
+    assert bool(result["comparison_reason"]) == (verified is None)
 
 
 def test_hcu_csr_samples_use_public_call_and_check_its_output(monkeypatch):
@@ -66,7 +87,8 @@ def test_hcu_csr_samples_use_public_call_and_check_its_output(monkeypatch):
 
     module = "flagsparse.sparse_operations._spmv_csr_benchmark"
     monkeypatch.setitem(sys.modules, module, SimpleNamespace(event_benchmark=events))
-    mixed = load_functions("tests/benchmark_utils.py", ["_hcu_csr_public_samples"])["_hcu_csr_public_samples"]
+    mixed = load_functions("tests/benchmark_utils.py", ["_hcu_csr_public_samples"],
+                           torch=SimpleNamespace(empty_like=lambda x: []))["_hcu_csr_public_samples"]
     out = []
     value, meta, samples = mixed(submit, None, None, out, 2, 3)
     assert value is out and value == ["public"] and meta["ms"] == 2 and samples == [1, 2, 3]

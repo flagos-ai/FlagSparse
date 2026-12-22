@@ -954,7 +954,8 @@ def csc_column_structure(indptr, indices, n_rows, *, op="non"):
 def add_type_combo_arguments(parser, *, spmm=False):
     """Extend the existing CLIs without changing their legacy defaults."""
     add_profiler_arguments(parser)
-    parser.add_argument("--type-combos", help="A:RHS:output triples, comma-separated")
+    parser.add_argument("--type-combos", help="A:RHS:output triples, comma-separated; "
+                        "FP16/BF16 inputs with matching or FP32 output, plus CSR-only float32:float32:float64")
     if spmm:
         parser.add_argument("--op-b", default="non", help="non,trans,conj or all (type-combos or CSR SpMM)")
     parser.add_argument("--vendor-diagnostic", default=None, help="CSC SpMM: ones_fanin,rectangular")
@@ -1000,7 +1001,7 @@ def add_type_combo_arguments(parser, *, spmm=False):
         parser._option_string_actions["--dense-cols"].type = dense_columns
 
 
-def parse_type_combos(value, argv):
+def parse_type_combos(value, argv, *, operator=None):
     """Pure CLI validation; parser defaults are not explicit dtype requests."""
     if any(token.split("=", 1)[0] in ("--dtype", "--dtypes") for token in argv):
         raise ValueError("--type-combos conflicts with explicit --dtype/--dtypes")
@@ -1011,8 +1012,15 @@ def parse_type_combos(value, argv):
     }
     combos = tuple(dict.fromkeys(tuple(part.strip() for part in item.split(":"))
                                 for item in value.split(",")))
+    fp32_fp64 = ("float32", "float32", "float64")
+    if fp32_fp64 in combos:
+        if operator not in ("spmv_csr", "spmm_csr"):
+            raise ValueError("float32:float32:float64 requires CSR SpMV or CSR SpMM; "
+                             "other formats are not supported")
+        allowed.add(fp32_fp64)
     if not combos or any(combo not in allowed for combo in combos):
-        raise ValueError("expected FP16/BF16 matching inputs with same-type or FP32 output")
+        raise ValueError("expected FP16/BF16 matching inputs with same-type or FP32 output, "
+                         "or float32:float32:float64 for CSR SpMV/SpMM")
     return combos
 
 
@@ -1047,17 +1055,35 @@ def parse_vendor_options(operator, args):
     return algorithms, preprocessing, cases, lengths
 
 
+HCU_CSR_SAMPLE_FIELDS = ("sample_count", "sample_kept", "sample_min_ms", "sample_median_ms",
+                         "sample_max_ms", "sample_cv")
+
+
+def hcu_csr_comparison(row):
+    """Preserve measured ratios separately from verified like-for-like speedups."""
+    from tests.utils import finite_speedup
+
+    raw = finite_speedup(row.get("vendor_ms"), row.get("ms"))
+    reason = ""
+    if row.get("vendor_status") != "PASS" or row.get("status") != "PASS" or raw is None:
+        reason = "missing validated pair"
+    elif not row.get("compute_dtype") or row.get("vendor_compute_dtype") != row["compute_dtype"]:
+        reason = "compute dtype mismatch"
+    return dict(raw_speedup_vs_vendor=raw, speedup_vs_vendor=None if reason else raw,
+                comparison_reason=reason)
+
+
 def _hcu_csr_public_samples(run, prepared, rhs, out, warmup, iters):
-    """Measure the same plan-free public call as regular HCU CSR and hipSPARSE."""
+    """Match regular HCU CSR and hipSPARSE, including per-call planning in the event."""
     from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark
 
-    # Collect diagnostics before sampling so they cannot overwrite the checked result.
-    _, meta = run(prepared, rhs, out=out, return_meta=True)
-    if meta["process_cpu_ms"] != 0:
-        raise RuntimeError("HCU public CSR timing requires a plan-free route")
     samples = []
     value, ms = event_benchmark(lambda: run(prepared, rhs, out=out), warmup, iters,
                                 samples_out=samples)
+    # Keep the actual timed output intact for the correctness check.
+    _, meta = run(prepared, rhs, out=torch.empty_like(out), return_meta=True)
+    if meta["process_cpu_ms"] != 0:
+        raise RuntimeError("HCU CSR event cannot account for separately timed CPU work")
     meta.update(gpu_ms=ms, op_gpu_ms=ms, ms=ms, op_total_ms=ms)
     return value, meta, samples
 
@@ -1129,7 +1155,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     fmt = operator.rsplit("_", 1)[1]
     try:
         sparse_reference_metrics({}, **reference_options)  # Validate before device work.
-        combos = parse_type_combos(args.type_combos, tokens)
+        combos = parse_type_combos(args.type_combos, tokens, operator=operator)
         ops = selection(option("ops", "op", default="non") or "non", ("non", "trans", "conj"))
         op_bs = selection(args.op_b, ("non", "trans", "conj")) if matrix else ("non",)
         layouts = selection(option("layout", default="row"), ("row", "col")) if matrix else ("row",)
@@ -1169,6 +1195,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     prepare = getattr(module, "prepare_" + operator + ("_route" if matrix else ""))
     run = getattr(module, "flagsparse_" + operator + "_run")
     backend, device = _backend_name(), accelerator_device()
+    hcu_csr = False
+    if operator == "spmv_csr" and backend == "rocm":
+        from flagsparse.sparse_operations._hcu import is_hcu_runtime
+        hcu_csr = is_hcu_runtime()
     metrics_enabled = getattr(args, "perf_metrics", False)
     environment = {}
     if metrics_enabled:
@@ -1222,6 +1252,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                    "row_grid_blocks", "partial_slot_capacity", "medium_queue_capacity", "long_queue_capacity", "medium_grid_blocks", "medium_grid_limit", "medium_rounds_capacity", "long_row_grid_blocks", "long_consumer_grid_blocks", "long_schedule", "ticket_batch", "long_worker_programs", "long_worker_limit", "task_capacity", "ticket_counter_dtype", "ticket_counter_max_bound"]
     if operator == "spmv_csr":
         fields += CSR_EXPERIMENT_FIELDS
+        if hcu_csr:
+            fields += ["raw_speedup_vs_vendor", "comparison_reason"]
+            fields.extend(module._csr_config.HCU_VARIANT_FIELDS)
+            fields += ["vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS]
     if args.locality_diagnostics:
         fields += CSR_LOCALITY_FIELDS
     if metrics_enabled:
@@ -1314,6 +1348,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
             context = dict(matrix=source_name, type_combo=":".join(combo))
             progress("source_load", context)
             dtype, rhs_dtype, output_dtype = (getattr(torch, item) for item in combo)
+            compute_dtype = torch.float64 if output_dtype == torch.float64 else torch.float32
             # Construct once per matrix/type; quantize before forming the CPU golden.
             if source is None or diagnostic:
                 import scipy.sparse as sparse
@@ -1395,7 +1430,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                         checkpoint = None
                         emitted = False
                         row = dict(matrix=source_name, dtype=combo[0], type_combo=":".join(combo), a_dtype=combo[0],
-                                   rhs_dtype=combo[1], compute_dtype="float32", output_dtype=combo[2], op=op,
+                                   rhs_dtype=combo[1], compute_dtype=str(compute_dtype).removeprefix("torch."), output_dtype=combo[2], op=op,
                                    op_a=op, op_b=op_b, layout=layout, dense_cols=ncols, index_dtype=index,
                                    indptr_dtype=ptr, alg=alg, alg_requested=alg, backend=backend, m=shape[0], n=shape[1], nnz=a.numel(),
                                    timed="prepared_run", sample_rule="paired total median +/-10% mean", status="ERROR",
@@ -1434,14 +1469,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             # Compile and validate once even when --warmup=0.
                             progress("first_run_compile_and_execute", row)
                             public_out = None
-                            if (operator == "spmv_csr" and backend == "rocm"
-                                    and prepared.backend_caps is not None
-                                    and module._csr_config.is_hcu_caps(prepared.backend_caps)
-                                    and prepared.alg in (*module._csr_config.NONRAW_ALGORITHMS,
-                                                         module._csr_config.ALPHA_TLE_ALGORITHM)
-                                    and not prepared.transpose and prepared.non_gather_plan is None
-                                    and not module._spmv_uses_int64_indices(prepared)):
-                                public_out = torch.empty(prepared.n_rows, dtype=output_dtype, device=rhs.device)
+                            if hcu_csr:
+                                size = prepared.n_cols if prepared.transpose else prepared.n_rows
+                                public_out = torch.empty(size, dtype=output_dtype, device=rhs.device)
                                 kwargs["out"] = public_out
                                 progress("public_warmup_and_event_samples", row)
                                 result, meta, gpu = _hcu_csr_public_samples(
@@ -1458,7 +1488,16 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                     result, elapsed, meta = run(prepared, rhs, **kwargs)
                                     gpu.append(float(meta.get("gpu_ms", elapsed)))
                                     cpu.append(float(meta.get("process_cpu_ms", 0.0)))
-                            row.update(paired_timing_summary(cpu, gpu))
+                                row.update(paired_timing_summary(cpu, gpu))
+                            if output_dtype == torch.float64:
+                                actual_compute = str(meta.get("compute_dtype")).removeprefix("torch.")
+                                if result.dtype != output_dtype or actual_compute != "float64":
+                                    raise RuntimeError("float32:float32:float64 requires FP64 compute and output; "
+                                                       f"got compute={actual_compute}, output={result.dtype}")
+                            if hcu_csr:
+                                row.update(gpu_ms=meta["gpu_ms"], process_cpu_ms=0.0,
+                                           sample_rule="median +/-10% filtered mean", compute_dtype=meta["compute_dtype"])
+                                row.update({k: meta.get(k) for k in module._csr_config.HCU_VARIANT_FIELDS})
                             if getattr(args, "task_diagnostics", False):
                                 row["timing_samples"] = dict(cpu_ms=cpu, gpu_ms=gpu)
                             row["ms"] = row["gpu_ms"] + row["process_cpu_ms"]
@@ -1467,7 +1506,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                     dense_cols=ncols, a_dtype=combo[0], rhs_dtype=combo[1], output_dtype=combo[2],
                                     index_dtype=index, indptr_dtype=ptr, op=op, ms=row["ms"], gpu_ms=row["gpu_ms"]))
                                 sample_summary = benchmark_sample_summary([c + g for c, g in zip(cpu, gpu)])
-                                sample_summary.pop("sample_kept", None)  # retain the paired median fallback count
+                                if not hcu_csr:
+                                    sample_summary.pop("sample_kept", None)  # retain the paired median fallback count
                                 row.update(sample_summary)
                                 row.update(sparse_reference_metrics(row, **reference_options))
                                 # CPU processing inside the outer event can already be included
@@ -1570,6 +1610,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                         payload = dict(fmt=fmt, arrays=tuple(t.detach().cpu() for t in arrays),
                                                        shape=shape, rhs=rhs.detach().cpu(),
                                                        output_shape=tuple(result.shape), output_stride=output_stride, output_dtype=output_dtype,
+                                                       compute_dtype=compute_dtype,
                                                        op_a=op, op_b=op_b, backend=backend, matrix=matrix,
                                                        golden=torch.as_tensor(golden), rtol=rtol, atol=atol,
                                                        warmup=args.warmup, iters=args.iters,
@@ -1585,6 +1626,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                         vendor_results[vendor_key] = vendor_result
                                     row.update({key: value for key, value in vendor_result.items() if key.startswith("vendor_")})
                                     row["speedup_vs_vendor"] = finite_speedup(row.get("vendor_ms"), row.get("ms"))
+                                    if hcu_csr:
+                                        row.update(hcu_csr_comparison(row))
                                     _write_benchmark_state(checkpoint, dict(row, checkpoint_state="vendor_completed"))
                                     emit(row)
                                     emitted = True

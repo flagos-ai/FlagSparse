@@ -74,6 +74,12 @@ SPMV_CSR_NEW_ALGORITHMS = (
     "csr_alpha_bucket_raw", "csr_alpha_transpose_raw",
 )
 SPMV_CSR_SUPPORTED_ALGORITHMS = _csr_config.ALGORITHMS
+_HCU_CSR_ENABLED = False
+if _is_rocm_runtime():
+    from ._hcu import is_hcu_runtime as _is_hcu_runtime
+    _HCU_CSR_ENABLED = _is_hcu_runtime()
+    if _HCU_CSR_ENABLED:
+        SPMV_CSR_SUPPORTED_ALGORITHMS += tuple(_csr_config.HCU_NON_VARIANTS)
 SPMV_CSR_NEW_VALUE_DTYPES = (
     torch.float16,
     torch.bfloat16,
@@ -418,6 +424,8 @@ def _spmv_csr_real_kernel(
     start = tl.load(indptr_ptr + row).to(tl.int64)
     end = tl.load(indptr_ptr + row + 1).to(tl.int64)
     acc = tl.load(data_ptr + start, mask=start < end, other=0.0) * 0
+    if y_ptr.dtype.element_ty == tl.float64 and data_ptr.dtype.element_ty == tl.float32:
+        acc = acc.to(tl.float64)
     for seg in range(MAX_SEGMENTS):
         idx = start + seg * BLOCK_NNZ
         offsets = idx + tl.arange(0, BLOCK_NNZ)
@@ -425,6 +433,9 @@ def _spmv_csr_real_kernel(
         a = tl.load(data_ptr + offsets, mask=mask, other=0.0)
         col = tl.load(indices_ptr + offsets, mask=mask, other=0).to(tl.int64)
         x_vals = tl.load(x_ptr + col, mask=mask, other=0.0)
+        if y_ptr.dtype.element_ty == tl.float64 and data_ptr.dtype.element_ty == tl.float32:
+            a = a.to(tl.float64)
+            x_vals = x_vals.to(tl.float64)
         if XPU_COMPAT:
             # Masked loads already contribute zero. XPU's UnrollControl pass
             # rejects the scalar/tensor type join emitted by tl.where here.
@@ -436,6 +447,40 @@ def _spmv_csr_real_kernel(
     if HAS_BETA:
         out = out + beta * tl.load(y_ptr + row)
     tl.store(y_ptr + row, out)
+
+
+@triton.jit
+def _hcu_rowpar_real_kernel(
+    data, indices, indptr, x, y, BLOCK_NNZ: tl.constexpr, ACC: tl.constexpr,
+):
+    # A single outlier row must not set the trip count for every HCU wave.
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.load(indptr + row).to(tl.int64)
+    end = tl.load(indptr + row + 1).to(tl.int64)
+    lanes = tl.arange(0, BLOCK_NNZ)
+    acc = tl.full((), 0.0, ACC)
+    for base in range(start, end, BLOCK_NNZ):
+        pos = base + lanes
+        valid = pos < end
+        col = tl.load(indices + pos, mask=valid, other=0).to(tl.int64)
+        a = tl.load(data + pos, mask=valid, other=0.0).to(ACC)
+        b = tl.load(x + col, mask=valid, other=0.0).to(ACC)
+        acc += tl.sum(a * b, axis=0)
+    tl.store(y + row, acc)
+
+
+def _hcu_rowpar_real(prepared, x, out):
+    if out is None:
+        out = torch.empty(prepared.n_rows, dtype=prepared.data.dtype, device=x.device)
+    if prepared.n_rows:
+        # Preserve legacy accumulation precision without materializing promoted
+        # copies of A and x. Each row still reduces its segments in CSR order.
+        acc = tl.float64 if prepared._baseline_compute_dtype == torch.float64 else tl.float32
+        _hcu_rowpar_real_kernel[(prepared.n_rows,)](
+            prepared.data.resolve_neg(), prepared.kernel_indices, prepared.kernel_indptr,
+            x.resolve_neg(), out, BLOCK_NNZ=prepared.block_nnz, ACC=acc,
+        )
+    return out
 
 
 @triton.jit
@@ -672,7 +717,7 @@ def _spmv_csr_batched_short_f64(
             a = tl.load(data_ptr + offs, mask=mask, other=0.0)
             col = tl.load(indices_ptr + offs, mask=mask, other=0).to(tl.int64)
             xv = tl.load(x_ptr + col, mask=mask, other=0.0)
-            acc += tl.where(mask, a * xv, 0.0)
+            acc += tl.where(mask, a.to(tl.float64) * xv.to(tl.float64), 0.0)
         tl.store(y_ptr + row, tl.sum(acc), mask=active)
 
 
@@ -732,7 +777,7 @@ def _spmv_csr_vector_rows_f64(
         a = tl.load(data_ptr + offs, mask=mask, other=0.0)
         col = tl.load(indices_ptr + offs, mask=mask, other=0).to(tl.int64)
         xv = tl.load(x_ptr + col, mask=mask, other=0.0)
-        acc = tl.where(mask, acc + a * xv, acc)
+        acc = tl.where(mask, acc + a.to(tl.float64) * xv.to(tl.float64), acc)
     tl.store(y_ptr + row, tl.sum(acc))
 
 
@@ -861,7 +906,7 @@ def _triton_spmv_csr_impl_opt_prepared(prepared, x, opt_buckets=None, out=None):
         br = max(1, int(bucket.get("batch_rows", 1)))
         n_r = rows.numel()
         if br > 1:
-            kernel = bat_f64 if dtype == torch.float64 else bat_f32
+            kernel = bat_f64 if y.dtype == torch.float64 else bat_f32
             grid = (triton.cdiv(n_r, br),)
             kernel[grid](
                 prepared.data,
@@ -878,7 +923,7 @@ def _triton_spmv_csr_impl_opt_prepared(prepared, x, opt_buckets=None, out=None):
                 num_stages=bucket["num_stages"],
             )
         else:
-            kernel = vec_f64 if dtype == torch.float64 else vec_f32
+            kernel = vec_f64 if y.dtype == torch.float64 else vec_f32
             grid = (n_r,)
             kernel[grid](
                 prepared.data,
@@ -1211,8 +1256,12 @@ def _triton_spmv_csr_impl_rowpar(prepared, x, compute_dtype, out=None):
     )
     if not prepared.n_rows:
         return y
-    _, data_in = _get_spmv_baseline_data(prepared)
-    x_in = x if compute_dtype == x.dtype else x.to(compute_dtype)
+    if dtype == torch.float32 and y.dtype == torch.float64:
+        # Preserve FP32 input traffic and promote each operand inside the kernel.
+        data_in, x_in = prepared.data, x
+    else:
+        _, data_in = _get_spmv_baseline_data(prepared)
+        x_in = x if compute_dtype == x.dtype else x.to(compute_dtype)
     if _is_xpu_runtime():
         data_in, kernel_indices, kernel_indptr = _xpu_rowpar_padded_inputs(
             prepared, data_in
@@ -1328,6 +1377,8 @@ def _triton_spmv_csr_impl_prepared(prepared, x, out=None):
         # summation is order-dependent, so results carry standard fp32 SpMV error
         # (not the fp64-then-cast accuracy of the former baseline).
         acc_dtype = dtype if dtype in (torch.float32, torch.float64) else torch.float32
+        if dtype == torch.float32 and out is not None and out.dtype == torch.float64:
+            acc_dtype = torch.float64
         nnz = int(prepared.data.numel())
         y_out = (
             out.zero_()
@@ -1549,13 +1600,16 @@ def _spmv_backend_caps(device):
 def list_spmv_csr_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=None,
                              out_dtype=None):
     op_name = None if op is None else _spmv_op_to_name(op)
-    names = _csr_config.list_algorithms(op_name, dtype, backend)
+    names = _csr_config.list_algorithms(op_name, dtype, backend, hcu=_HCU_CSR_ENABLED)
     if rhs_dtype is not None or out_dtype is not None:
         if dtype is None:
             raise ValueError("dtype is required for type-combination filtering")
         try:
+            def as_dtype(value):
+                return getattr(torch, _csr_config.dtype_name(value), value) if isinstance(value, str) else value
             _mixed_spmx.resolve_registered_types(
-                dtype, dtype if rhs_dtype is None else rhs_dtype, out_dtype=out_dtype
+                as_dtype(dtype), as_dtype(dtype if rhs_dtype is None else rhs_dtype),
+                out_dtype=as_dtype(out_dtype), allow_fp64_output=backend in (None, "cuda")
             )
         except TypeError:
             return ()
@@ -1567,6 +1621,13 @@ def list_spmv_csr_algorithms(op=None, dtype=None, backend=None, *, rhs_dtype=Non
 
 def get_spmv_csr_algorithm_spec(alg):
     spec = _csr_config.algorithm_spec(alg)
+    if "hcu_variant_base" in spec:
+        if not _HCU_CSR_ENABLED:
+            spec["unavailable_reason"] = "requires the HCU HIP wave64 compiler"
+        elif spec.get("uses_tle"):
+            spec["unavailable_reason"] = (_csr_config.portfolio_tle_reason(alg, backend="rocm")
+                                          or _csr_config.abc_tle_reason(alg, backend="rocm"))
+        return spec
     if spec.get("uses_tle"):
         spec["unavailable_reason"] = (_csr_config.portfolio_tle_reason(alg)
             if alg in _csr_config.PORTFOLIO_ALGORITHMS + _csr_config.ALPHA_ALGORITHMS else _csr_config.abc_tle_reason(alg))
@@ -1596,6 +1657,11 @@ def _configure_spmv_route(prepared, alg, config=None):
         prepared.kernel_indptr.dtype,
         caps,
     )
+    # Keep the public route identity; reuse only the parent's configuration
+    # and launch family. Auto never opts into an experimental variant.
+    route = resolved
+    variant = route in _csr_config.HCU_NON_VARIANTS
+    resolved = _csr_config.HCU_NON_VARIANTS.get(route, route)
     actual, source, rejections = _csr_config.resolve_config(
         resolved, caps, config, return_rejections=True,
         mean_row_nnz=prepared.data.numel() / max(prepared.n_cols if prepared.transpose else prepared.n_rows, 1)
@@ -1609,9 +1675,12 @@ def _configure_spmv_route(prepared, alg, config=None):
                     dict(lanes_per_row=caps.subgroup_width, elements_per_lane=1,
                          num_warps=actual["num_warps"]), caps=caps)
             elif _csr_config.is_hcu_caps(caps):
+                resources = _csr_config.hcu_alpha_resources(resolved, actual, caps)
+                if variant:
+                    resources.update(_csr_config.hcu_non_raw_constants(
+                        resolved, actual, prepared.data.numel(), prepared.n_rows))
                 raw_function, compiler_environment = prepare_w1_raw(
-                    caps=caps, alpha=True,
-                    hcu_resources=_csr_config.hcu_alpha_resources(resolved, actual, caps))
+                    caps=caps, alpha=True, hcu_resources=resources)
             else:
                 raw_function, compiler_environment = prepare_w1_raw(caps=caps, alpha=True)
     elif _csr_config.is_hcu_caps(caps) and resolved in _csr_config.TLE_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS:
@@ -1727,7 +1796,34 @@ def _configure_spmv_route(prepared, alg, config=None):
         elif avg_nnz_per_row >= 9.0:
             actual["row_tile"].update(rows_per_program=32, lanes_per_row=16)
             source += ":rowlen-32x16"
-    prepared.alg_requested, prepared.alg = requested, resolved
+    if variant:
+        compiler_environment.update(hcu_variant_base=resolved, hcu_variant_path=route)
+        if resolved == "legacy_rowpar" and prepared.opt_max_segments is not None:
+            raise ValueError("csr_row_dynamic_reduce derives segment counts from row lengths; omit max_segments")
+        # A bound on every row is required here. A short mean alone is unsafe.
+        if resolved == "csr_rowwindow_smem_reduce":
+            if (prepared.max_row_nnz <= actual["lanes_per_row"]
+                    and prepared.max_row_nnz * actual["rows_per_group"] <= actual["block_nnz"]):
+                compiler_environment["hcu_single_window"] = True
+            else:
+                compiler_environment["hcu_variant_path"] = "baseline_multi_window"
+        elif resolved == "row_tile":
+            lanes = actual["row_tile"]["lanes_per_row"]
+            steps = 0
+            if 0 < prepared.max_row_nnz <= lanes:
+                steps = 1
+            elif (lanes < prepared.max_row_nnz <= 2 * lanes
+                  and prepared.data.numel() > lanes * prepared.n_rows):
+                steps = 2
+            previous = _csr_config.hip_row_tile_fixed_steps(
+                caps, dtype=prepared.data.dtype, max_row_nnz=prepared.max_row_nnz,
+                mean_row_nnz=prepared.data.numel() / max(prepared.n_rows, 1), lanes_per_row=lanes)
+            if steps and steps != previous:
+                compiler_environment["hcu_tile_steps"] = steps
+                compiler_environment["hcu_variant_path"] = f"fixed_steps_{steps}"
+            else:
+                compiler_environment["hcu_variant_path"] = "baseline_same_tile"
+    prepared.alg_requested, prepared.alg = requested, route
     prepared.config, prepared.config_source, prepared.backend_caps = (
         actual,
         source,
@@ -1755,6 +1851,8 @@ def _configure_spmv_route(prepared, alg, config=None):
         # gfx936; explicit configurations and other devices retain row_tile.
         prepared.rocm_nnz_plan = _spmv_csr_nnz.prepare(prepared)
         prepared.config_source += ":prepared-nnz-balanced"
+        if variant:
+            compiler_environment["hcu_variant_path"] = "baseline_nnz_balanced"
     return prepared
 
 
@@ -1771,9 +1869,10 @@ def _spmv_check_output(out, prepared, x, output_dtype=None):
         raise ValueError("out shape/dtype/device must match the CSR SpMV result")
     strided_algorithms = ("csr_nnz_tile_reduce", "csr_subgroup_pair_mixed", "csr_nnz_local_reduce_atomic", "csr_longrow_grid_atomic", "csr_longrow_queue_atomic", "csr_rowgroup_stream_reduce", "csr_row_refill_reduce", "csr_transpose_sharded_atomic", *_csr_config.SHORT_ROW_ALGORITHMS, *_csr_config.ROWQUEUE_ALGORITHMS, *_csr_config.COOPERATIVE_ALGORITHMS, *_csr_config.THREE_TIER_ALGORITHMS, *_csr_config.EXPERIMENT_ALGORITHMS, *_csr_config.ABC_ALGORITHMS, *_csr_config.PORTFOLIO_ALGORITHMS, *_csr_config.NONRAW_ALGORITHMS)
     strided_algorithms += _csr_config.ALPHA_ALGORITHMS
-    if not out.is_contiguous() and prepared.alg not in strided_algorithms:
+    family = _csr_config.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
+    if not out.is_contiguous() and family not in strided_algorithms:
         raise ValueError("out must be contiguous")
-    if prepared.alg in strided_algorithms and out.numel() > 1 and out.stride(0) <= 0:
+    if family in strided_algorithms and out.numel() > 1 and out.stride(0) <= 0:
         raise ValueError("out must have non-overlapping positive strides")
     if out.is_conj() or out.is_neg():
         raise ValueError("out must not be a lazy conjugate or negative view")
@@ -1855,7 +1954,7 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
             "execution_indices_dtype": str(prepared.kernel_indices.dtype).removeprefix("torch."),
             "execution_indptr_dtype": str(prepared.kernel_indptr.dtype).removeprefix("torch."),
         }
-    if _spmv_transpose_scatter_enabled(prepared):
+    if _spmv_transpose_scatter_enabled(prepared, out):
         from . import _spmv_csr_transpose
 
         # Build invocation-local transpose topology inside the full-run event.
@@ -1873,7 +1972,7 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
             "execution_indices_dtype": str(prepared.kernel_indices.dtype).removeprefix("torch."),
             "execution_indptr_dtype": str(prepared.kernel_indptr.dtype).removeprefix("torch."),
         }
-    alg = prepared.alg
+    alg = _csr_config.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
     if alg == "csr_alpha_transpose_raw":
         from ._spmv_csr_kernels import run_alpha_spmv
         return run_alpha_spmv(prepared, x, out, timing, _spmv_phase)
@@ -2047,6 +2146,8 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
                 matrix, vector, opt_buckets=buckets, out=out
             )
         if alg == "legacy_rowpar":
+            if prepared.alg == "csr_row_dynamic_reduce":
+                return _hcu_rowpar_real(matrix, vector, out)
             return _triton_spmv_csr_impl_rowpar(
                 matrix, vector, matrix._baseline_compute_dtype, out=out
             )
@@ -2067,9 +2168,11 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
     }
 
 
-def _spmv_transpose_scatter_enabled(prepared):
+def _spmv_transpose_scatter_enabled(prepared, out=None):
     # Explicit algorithm requests retain their reduction and tuning contracts.
+    # The automatic transpose gather uses FP32 accumulators.
     return (prepared.transpose and prepared.alg_requested == "auto"
+            and (out is None or out.dtype != torch.float64)
             and prepared.data.dtype in (torch.float32, torch.complex64))
 
 
@@ -2127,9 +2230,16 @@ def flagsparse_spmv_csr_run(
         # Check overlap before contiguous materialization can hide an aliased x view.
         checked_x = _validate_spmv_x(x, prepared)
         types = _mixed_spmx.resolve_registered_types(
-            prepared.data.dtype, x.dtype, out=out, out_dtype=out_dtype
+            prepared.data.dtype, x.dtype, out=out, out_dtype=out_dtype,
+            allow_fp64_output=prepared.backend_caps.backend == "cuda",
         )
         output_dtype = types["output_dtype"]
+        wide_fp64 = output_dtype != prepared.data.dtype and output_dtype == torch.float64
+        if wide_fp64:
+            caps = prepared.backend_caps
+            if not caps.fp64 or (prepared.alg == "legacy_segbin" and not caps.fp64_atomic):
+                raise _csr_config.BackendCapabilityUnavailable(
+                    f"{prepared.alg}: FP64 computation and any required FP64 atomics must be available")
         _spmv_check_output(out, prepared, x, output_dtype)
         x = checked_x
         def execute(route, diagnostics=False):
@@ -2152,7 +2262,9 @@ def flagsparse_spmv_csr_run(
             _, phases, _ = execute(actual, diagnostics=True)
         spec = get_spmv_csr_algorithm_spec(actual.alg)
         compute_dtype = phases.get("compute_dtype", _csr_config.compute_dtype(actual.alg, actual.data.dtype))
-        scatter = _spmv_transpose_scatter_enabled(actual)
+        if wide_fp64:
+            compute_dtype = "float64"
+        scatter = _spmv_transpose_scatter_enabled(actual, y)
         non_gather = actual.non_gather_plan is not None and actual.alg_requested == "auto"
         if scatter:
             compute_dtype = str(actual.data.dtype).removeprefix("torch.")
@@ -2184,7 +2296,7 @@ def flagsparse_spmv_csr_run(
                 compute_dtype, compute_dtype
             ),
             "transpose_strategy": (
-                "per_run_structure_gather" if _spmv_transpose_scatter_enabled(actual)
+                "per_run_structure_gather" if scatter
                 else "native_csr_sharded_scatter" if actual.alg == "csr_transpose_sharded_atomic"
                 else "per_run_csr_rebuild" if prepared.transpose else "none"
             ),
@@ -2267,6 +2379,9 @@ def flagsparse_spmv_csr_run(
             meta.update(grid_capacity=phases["grid_capacity"], task_acquisition=phases["task_acquisition"])
             if timing:
                 meta.update({key: phases[key] for key in ("init_ms", "producer_ms", "consumer_ms", "finish_ms")})
+        if actual.alg in _csr_config.HCU_NON_VARIANTS:
+            meta.update(execution_path="native_" + actual.alg, **actual.compiler_environment)
+            meta.update(phases)
         if actual.alg in _csr_config.ABC_ALGORITHMS + _csr_config.PORTFOLIO_ALGORITHMS + _csr_config.NONRAW_ALGORITHMS + _csr_config.ALPHA_ALGORITHMS:
             meta.update(execution_path="native_" + actual.alg)
             meta.update(phases)
@@ -2315,10 +2430,17 @@ def flagsparse_spmv_csr_run(
 
 
 def _bind_hcu_csr_run(generic):
-    """Fast ordinary submissions for the three prepared, plan-free HCU routes."""
+    """Fast ordinary submissions for prepared HCU Non routes without runtime plans."""
     from functools import wraps
 
-    algorithms = (*_csr_config.NONRAW_ALGORITHMS, _csr_config.ALPHA_TLE_ALGORITHM)
+    plain = frozenset(("row_tile", "row_vector", "row_subgroup_stream",
+                       "csr_rowgroup_stream_reduce", "csr_row_refill_reduce",
+                       "csr_subgroup_pair_mixed", *_csr_config.SHORT_ROW_ALGORITHMS))
+    alpha = frozenset((_csr_config.ALPHA_TLE_ALGORITHM, "csr_alpha_scalar_raw",
+                       "csr_alpha_vector_raw", "csr_alpha_partition_raw", "csr_alpha_line_raw"))
+    algorithms = plain.union(alpha, _csr_config.NONRAW_ALGORITHMS, ("legacy_segbin",))
+    variants = _csr_config.HCU_NON_VARIANTS
+    algorithms = algorithms.union(name for name, base in variants.items() if base in algorithms)
     half = (torch.float16, torch.bfloat16)
 
     @wraps(generic)
@@ -2336,6 +2458,12 @@ def _bind_hcu_csr_run(generic):
                            timing=timing, return_time=return_time, return_meta=return_meta)
 
         data = prepared.data
+        family = variants.get(prepared.alg, prepared.alg)
+        direct = family in plain or family == "legacy_segbin"
+        if direct and (prepared.rocm_nnz_plan is not None or data.is_complex() or data.is_neg()
+                       or x.is_neg() or not x.is_contiguous()
+                       or (out is not None and not out.is_contiguous())):
+            return generic(prepared, x, out=out, out_dtype=out_dtype)
         device, dtype = data.device, data.dtype
         target_dtype = out.dtype if out is not None else (dtype if out_dtype is None else out_dtype)
         # Unusual or invalid inputs get exactly the normal API diagnostics.
@@ -2361,20 +2489,21 @@ def _bind_hcu_csr_run(generic):
                     if src.numel() and address == src.untyped_storage().data_ptr():
                         raise ValueError("out must not overlap input storage")
         from . import _spmv_csr_kernels as kernels
-        launch = (kernels.run_alpha_spmv if prepared.alg == _csr_config.ALPHA_TLE_ALGORITHM
-                  else kernels.run_nonraw_spmv)
         with _spmv_device_context(device):
-            if out is None and target_dtype != dtype:
+            if out is None and (target_dtype != dtype or family in plain):
                 out = torch.empty(prepared.n_rows, dtype=target_dtype, device=device)
+            if family in plain:
+                return kernels.compute(prepared, x, out, family, prepared.config)
+            if prepared.alg == "legacy_segbin":
+                return _triton_spmv_csr_impl_prepared(prepared, x, out=out)
+            launch = kernels.run_alpha_spmv if family in alpha else kernels.run_nonraw_spmv
             return launch(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
 
     return run
 
 
-if _is_rocm_runtime():
-    from ._hcu import is_hcu_runtime as _is_hcu_runtime
-    if _is_hcu_runtime():
-        flagsparse_spmv_csr_run = _bind_hcu_csr_run(flagsparse_spmv_csr_run)
+if _HCU_CSR_ENABLED:
+    flagsparse_spmv_csr_run = _bind_hcu_csr_run(flagsparse_spmv_csr_run)
 
 
 def flagsparse_spmv_csr(
@@ -2401,7 +2530,9 @@ def flagsparse_spmv_csr(
 ):
     """Native CSR SpMV; auto selects the backend and wave-aware default algorithm.
 
-    ``out_dtype`` (or ``out.dtype``) selects the cuSPARSE mixed outputs: float16 /
+    CUDA registered algorithms accept FP32 data and x with FP64 accumulation
+    and output via ``out_dtype=torch.float64`` or an FP64 ``out`` buffer.
+    ``out_dtype`` (or ``out.dtype``) also selects the cuSPARSE mixed outputs: float16 /
     bfloat16 -> float32, int8 -> int32 or float32. A real matrix times a complex
     ``x`` writes the complex type. Those combinations run in ``mixed_spmx``.
     """

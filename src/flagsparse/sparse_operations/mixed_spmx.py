@@ -85,23 +85,25 @@ def validate_registered_output_alias(prepared, rhs, out, inputs=()):
         raise ValueError("out must not overlap original input storage")
 
 
-def resolve_registered_types(a_dtype, rhs_dtype, *, out=None, out_dtype=None):
+def resolve_registered_types(a_dtype, rhs_dtype, *, out=None, out_dtype=None,
+                             allow_fp64_output=False):
     """Resolve storage/output types without allocating or selecting an algorithm.
 
-    Non-half compute policies remain owned by the selected algorithm. This is
-    deliberately separate from the legacy mixed dispatch and its INT8 routes.
+    CSR can opt into FP32 inputs with FP64 products, sums and output. Normal
+    same-type compute policies remain owned by the selected algorithm.
     """
     output_dtype = _requested_out_dtype(out, out_dtype) or a_dtype
     if rhs_dtype != a_dtype:
         raise TypeError("registered routes require matching sparse and dense input dtypes")
+    wide_fp64 = allow_fp64_output and a_dtype == torch.float32 and output_dtype == torch.float64
     allowed = (a_dtype, torch.float32) if a_dtype in _HALF else (a_dtype,)
-    if output_dtype not in allowed:
+    if output_dtype not in allowed and not wide_fp64:
         raise TypeError(f"unsupported registered type combination: {a_dtype}, "
                         f"{rhs_dtype} -> {output_dtype}")
     return {
         "a_dtype": a_dtype,
         "rhs_dtype": rhs_dtype,
-        "compute_dtype": torch.float32 if a_dtype in _HALF else None,
+        "compute_dtype": torch.float64 if wide_fp64 else torch.float32 if a_dtype in _HALF else None,
         "output_dtype": output_dtype,
     }
 

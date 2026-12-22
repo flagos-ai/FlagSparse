@@ -91,6 +91,10 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
             return False
 
         is_neg = is_conj
+        is_complex = is_conj
+
+        def is_contiguous(self):
+            return self.stride(0) == 1
 
         def stride(self, dim):
             return 1
@@ -102,7 +106,8 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
         assert hcu_output_only and not timing
         return out
 
-    kernels = SimpleNamespace(run_nonraw_spmv=launch, run_alpha_spmv=launch)
+    kernels = SimpleNamespace(run_nonraw_spmv=launch, run_alpha_spmv=launch,
+                              compute=lambda p, x, out, alg, cfg: out)
     monkeypatch.setitem(sys.modules, "_hcu_test_route", SimpleNamespace(_spmv_csr_kernels=kernels))
     torch = SimpleNamespace(Tensor=Tensor, float16="f16", bfloat16="bf16", float32="float32", int64="int64",
                             is_tensor=lambda x: isinstance(x, Tensor),
@@ -115,8 +120,11 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
     a, col, ptr, x, out, original = map(Tensor, range(6))
     hcu = replace(caps(), compiler_backend="hcu")
     p = SimpleNamespace(backend_caps=hcu, data=a, kernel_indices=col, kernel_indptr=ptr, n_rows=8, n_cols=8,
-                        non_gather_plan=None, original_inputs=(original, col, ptr), transpose=False)
-    for p.alg in (*policy.NONRAW_ALGORITHMS, policy.ALPHA_TLE_ALGORITHM):
+                        non_gather_plan=None, original_inputs=(original, col, ptr), transpose=False,
+                        rocm_nnz_plan=None, config={})
+    for p.alg in (*policy.NONRAW_ALGORITHMS, policy.ALPHA_TLE_ALGORITHM,
+                  "csr_alpha_vector_raw", "csr_alpha_vector_prefetch_raw",
+                  "row_vector", "row_tile", "csr_row_tile_bounded"):
         assert run(p, x, out=out) is out
         for invalid in (original, x, Tensor(a.address)):
             with pytest.raises(ValueError, match="overlap"):
@@ -126,6 +134,12 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
     for p.backend_caps in (caps(), replace(hcu, backend="cuda", target="cuda"), replace(hcu, subgroup_width=32)):
         assert run(p, x, out=out) == "generic"
     p.backend_caps = hcu
+    p.rocm_nnz_plan = {}
+    assert run(p, x, out=out) == "generic"
+    p.rocm_nnz_plan = None
+    out.stride = lambda dim: 2
+    assert run(p, x, out=out) == "generic"
+    del out.stride
     col.dtype = "int64"
     assert run(p, x, out=out) == "generic"
 
@@ -149,7 +163,7 @@ def configure(target, *, mean=3, maximum=8, config=None, alg="auto", dtype="floa
         kernel_indices=SimpleNamespace(dtype="int64"),
         kernel_indptr=SimpleNamespace(dtype="int32"),
         n_rows=128, n_cols=256, max_row_nnz=maximum, transpose=transpose,
-        op="trans" if transpose else "non", non_gather_plan=None,
+        op="trans" if transpose else "non", non_gather_plan=None, opt_max_segments=None,
     )
     return env[function.name](prepared, alg, config)
 
@@ -762,7 +776,7 @@ def _numpy_kernel_language():
                 else:
                     pointer.data[offset] = item
         @classmethod
-        def store(cls, pointer, value, mask):
+        def store(cls, pointer, value, mask=True):
             cls.write(pointer, value, mask, False)
         @classmethod
         def atomic_add(cls, pointer, value, mask, **kwargs):
@@ -782,6 +796,136 @@ def _numpy_kernel_language():
             return tuple(array(np.moveaxis(value, 0, axis)) for value in result)
 
     return Language, Pointer
+
+
+@pytest.mark.parametrize("dtype,acc", [("float16", "float32"), ("float32", "float64"), ("float64", "float64")])
+def test_hcu_rowpar_real_visits_only_live_segments(dtype, acc):
+    import numpy as np
+
+    language, pointer = _numpy_kernel_language()
+    tree = ast.parse((SOURCE / "spmv_csr.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_hcu_rowpar_real_kernel")
+    fn.decorator_list = []
+    steps = []
+
+    def counted_range(*args):
+        bounds = range(*args)
+        steps.append(len(bounds))
+        return bounds
+
+    namespace = dict(tl=language, range=counted_range)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "spmv_csr.py", "exec"), namespace)
+    lengths = [0, 1, 255, 256, 257, 4097, 0]
+    ptr = np.cumsum([0, *lengths])
+    cols = np.arange(ptr[-1], dtype=np.int32) % 13
+    data = ((np.arange(ptr[-1]) % 5 - 2) / 16).astype(dtype)
+    x = np.arange(13, dtype=dtype) / 8
+    y = np.full(len(lengths), np.nan, dtype=dtype)
+    language.writes = []
+    for language.pid in range(len(lengths)):
+        namespace[fn.name](*map(pointer, (data, cols, ptr, x, y)), 256, np.dtype(acc))
+    assert steps == [0, 1, 1, 1, 2, 17, 0]
+    products = data.astype(acc) * x[cols].astype(acc)
+    np.testing.assert_array_equal(y, [products[i:j].sum() for i, j in zip(ptr, ptr[1:])])
+
+
+@pytest.mark.parametrize("complex_input", [False, True])
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_hcu_boundary_run_fixup_matches_row_search(complex_input, acc):
+    import numpy as np
+
+    tl, ptr = _numpy_kernel_language()
+    names = {"hcu_boundary_run_fixup", "alpha_boundary_fixup"}
+    kernels = _merge_kernel_functions(names, {"tl": tl})
+    rng = np.random.default_rng(254)
+    m, stride = 512, 3
+    width = 2 if complex_input else 1
+    initial = rng.standard_normal(m * stride * width).astype(acc)
+    old, new = initial.copy(), initial.copy()
+    # Same row may be continued by another workspace batch. M is a sentinel.
+    for rows in ([0, 1, 1] + [4] * 257, [4, 4, 4, 22, 22, m], [32, 32], [m, m]):
+        owner = np.array(rows, dtype=np.int64)
+        parts = rng.standard_normal(len(rows) * width).astype(acc)
+        for kernel, grid, output in (("alpha_boundary_fixup", m, old),
+                                     ("hcu_boundary_run_fixup", len(rows), new)):
+            tl.writes = []
+            for tl.pid in reversed(range(grid)):
+                kernels[kernel](ptr(owner), ptr(parts), ptr(output), m, len(rows), stride,
+                                complex_input, np.dtype(acc), 128)
+        assert len(tl.writes) == width * len(set(rows) - {m})
+        np.testing.assert_array_equal(new, old)
+
+
+@pytest.mark.parametrize("complex_input", [False, True])
+def test_hcu_single_window_tle_exact_tail_and_stride(complex_input):
+    import numpy as np
+
+    tl, ptr = _numpy_kernel_language()
+    tl.writes = []
+    tl.debug_barrier = staticmethod(lambda: None)
+    gpu = SimpleNamespace(local_ptr=lambda buf, index: ptr(buf, index[0]))
+    env = dict(tl=tl, _abc_tle=SimpleNamespace(gpu=gpu),
+               _abc_allocate=lambda n, dtype: np.full(n, np.nan, dtype=dtype))
+    functions = _merge_kernel_functions(
+        {"abc_hcu_rowwindow_single_kernel", "_short_row_product", "_csr_direct_store"}, env)
+    lengths = [0] * 16 + [0, 8, 7, 1, 0, 3, 5, 6] * 2 + [8, 0, 1]
+    rp = np.cumsum([0, *lengths], dtype=np.int32)
+    ci = np.arange(rp[-1], dtype=np.int32) % 13
+    dtype = np.complex128 if complex_input else np.float64
+    a = np.arange(len(ci), dtype=dtype) * (1+2j if complex_input else 1)
+    x = np.arange(26, dtype=dtype) * (2-1j if complex_input else 2)
+    y = np.full(2 * len(lengths), -19, dtype=dtype)
+    for tl.pid in range(3):
+        functions["abc_hcu_rowwindow_single_kernel"](
+            ptr(a.view(np.float64)), ptr(ci), ptr(rp), ptr(x.view(np.float64)),
+            ptr(y.view(np.float64)), len(lengths), 2, 2, 256, 16, 8, complex_input, np.float64)
+    values = a * x[2 * ci]
+    np.testing.assert_array_equal(y[::2], [values[b:e].sum() for b, e in zip(rp, rp[1:])])
+    assert (y[1::2] == -19).all()
+
+
+@pytest.mark.parametrize("variant,base", policy.HCU_NON_VARIANTS.items())
+def test_hcu_variant_registration_and_parent_contract(variant, base):
+    target = hcu_caps()
+    advertised = policy.list_algorithms("non", "float32", "rocm", hcu=True)
+    assert variant in advertised and base in advertised and advertised.count(variant) == 1
+    assert variant not in policy.list_algorithms(backend="rocm")
+    assert variant not in policy.list_algorithms(backend="cuda", hcu=True)
+    spec, parent = policy.algorithm_spec(variant), policy.algorithm_spec(base)
+    assert spec["name"] == variant and spec["hcu_variant_base"] == base
+    assert spec["compiler_backend"] == "hcu" and spec["ops"] == ("non",)
+    assert spec["backends"] == ("rocm",)
+    for field in ("uses_tle", "uses_tle_raw", "index_dtypes", "indptr_dtypes"):
+        assert spec[field] == parent[field]
+    for op in ("trans", "conj"):
+        assert variant not in policy.list_algorithms(op, hcu=True)
+        with pytest.raises(NotImplementedError):
+            policy.validate_support(variant, op, "float32", "int32", "int32", target)
+    for unsupported in (caps(), replace(target, backend="cuda", target="cuda", subgroup_width=32)):
+        with pytest.raises(policy.BackendCapabilityUnavailable):
+            policy.validate_support(variant, "non", "float32", "int32", "int32", unsupported)
+    for dt in spec["value_dtypes"]:
+        policy.validate_support(variant, "non", dt, "int32", "int64", target)
+        assert policy.compute_dtype(variant, dt) == policy.compute_dtype(base, dt)
+    cfg, _ = policy.resolve_config(variant, target)
+    assert cfg == policy.resolve_config(base, target)[0]
+    with pytest.raises(ValueError, match="does not match"):
+        policy.assert_route_match(variant, cfg, base)
+    assert policy.hcu_graph_skip_reason(variant, False) == policy.hcu_graph_skip_reason(base, False)
+
+
+def test_hcu_row_tile_bound_only_on_named_variant():
+    for target, trans in [(hcu_caps(), False), (hcu_caps(), True), (caps(64, "gfx936"), False)]:
+        plan = configure(target, mean=4.99, maximum=5, alg="row_tile", transpose=trans)
+        assert "hcu_tile_steps" not in plan.compiler_environment
+    for alg in ("auto", "legacy_rowpar", "csr_row_dynamic_reduce", "csr_row_tile_bounded"):
+        plan = configure(hcu_caps(), mean=4.99, maximum=5, alg=alg)
+        assert plan.alg_requested == alg
+        assert plan.alg == ("row_tile" if alg == "auto" else alg)
+        assert plan.compiler_environment.get("hcu_tile_steps") == (2 if alg == "csr_row_tile_bounded" else None)
+        assert ("hcu_variant_base" in plan.compiler_environment) == (alg in policy.HCU_NON_VARIANTS)
+    plan = configure(hcu_caps(), mean=4.99, maximum=4097, alg="csr_row_tile_bounded")
+    assert plan.compiler_environment["hcu_variant_path"] == "baseline_same_tile"
 
 
 def _numpy_classified_kernel():

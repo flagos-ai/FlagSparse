@@ -1,7 +1,7 @@
 """Offline compile of the production CSR JIT functions; no Torch/GPU execution.
 
 This checks compiler legality, not numerical correctness or device support.
-Example: python tools/ci/check_spmv_csr_compile.py --backend cuda --arch 80
+Example: python tools/ci/check_spmv_csr_compile.py --backend cuda --arch 80 --alpha
 """
 
 import argparse
@@ -14,15 +14,30 @@ import types
 from pathlib import Path
 
 
+def jit_definitions(tree, exclude=()):
+    """Select device functions without executing host-only decorators."""
+    return [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name not in exclude
+        and any(ast.unparse(decorator.func if isinstance(decorator, ast.Call) else decorator)
+                == "triton.jit" for decorator in node.decorator_list)
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     parser.add_argument("--arch", default="80")
     parser.add_argument("--subgroup-width", type=int, default=None)
+    parser.add_argument("--alpha", action="store_true",
+                        help="Also check CUDA Alpha fixup and compiler-layout selective reduction. "
+                             "Explicit layouts and Raw require the FlagTree GPU tests.")
     parser.add_argument(
         "--output", type=Path, default=Path("build/spmv_csr_compile.json")
     )
     args = parser.parse_args()
+    if args.alpha and (args.backend != "cuda" or args.subgroup_width not in (None, 32)):
+        parser.error("--alpha requires CUDA warp32")
     root = Path(__file__).resolve().parents[2]
     os.environ.setdefault("TRITON_CACHE_DIR", str(root / "build/triton-csr-cache"))
     import triton
@@ -33,11 +48,7 @@ def main():
     path = root / "src/flagsparse/sparse_operations/_spmv_csr_kernels.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     # Load exactly the production JIT definitions; exclude Torch orchestration.
-    definitions = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.decorator_list
-    ]
+    definitions = jit_definitions(tree)
     module = types.ModuleType("_spmv_csr_offline_kernels")
     module.__dict__.update(triton=triton, tl=tl, __file__=str(path))
     sys.modules[module.__name__] = module
@@ -47,9 +58,7 @@ def main():
     )
     nnz_path = path.with_name("_spmv_csr_nnz.py")
     nnz_tree = ast.parse(nnz_path.read_text(encoding="utf-8"))
-    nnz_definitions = [node for node in nnz_tree.body
-                       if isinstance(node, ast.FunctionDef) and node.decorator_list
-                       and node.name != "_nnz_kernel" and node.name != "_segmented_add"]
+    nnz_definitions = jit_definitions(nnz_tree, exclude=("_nnz_kernel", "_segmented_add"))
     exec(compile(ast.Module(body=nnz_definitions, type_ignores=[]), str(nnz_path), "exec"), module.__dict__)
     width = args.subgroup_width or (32 if args.backend == "cuda" else 64)
     target = GPUTarget(
@@ -89,7 +98,8 @@ def main():
               dict(A="*" + value, I="*" + index, P="*" + index, B="*" + value,
                    C="*fp32", Partial="*fp32", Owners="*i64", Out="*" + output),
               ("M", "NNZ", "FIRST_TILE", "ROW_FIRST", "ROW_END", "COL_FIRST", "WIDTH",
-               "BS0", "BS1", "CS0", "CS1", "OS0", "OS1"), dict(TILE=128 if panel == 1 else 32, PANEL=panel))
+               "BS0", "BS1", "CS0", "CS1", "OS0", "OS1"),
+              dict(TILE=128 if panel == 1 else 32, PANEL=panel, Bounds=None, FIXED=False))
         check("_mixed_nnz_output", dict(C="*fp32", P="*" + index, Out="*" + output),
               ("ROW_FIRST", "ROW_END", "COLUMN", "WIDTH", "OS0", "OS1"),
               dict(TILE=128 if panel == 1 else 32, PANEL=panel))
@@ -107,6 +117,20 @@ def main():
         ("fp32", True, tl.float32),
         ("fp64", True, tl.float64),
     )
+    if args.alpha:
+        for acc, complex_input in itertools.product((tl.float32, tl.float64), (False, True)):
+            target_ptr = "*fp64" if acc == tl.float64 else "*fp32"
+            check("alpha_boundary_fixup", dict(OWNER="*i64", PART=target_ptr, Y=target_ptr),
+                  ("M", "SLOTS", "YS"), dict(COMPLEX=complex_input, ACC=acc, B=256))
+        for (value, complex_input, acc), col, ptr in itertools.product(
+            value_modes, ("i32", "i64"), ("i32", "i64")
+        ):
+            check("alpha_selective_tle_kernel",
+                  dict(A="*" + value, I="*" + col, P="*" + ptr, X="*" + value,
+                       Y="*fp64" if acc == tl.float64 else "*fp32"),
+                  ("M", "Z", "XS", "YS"),
+                  dict(W=4, V=32, Q=256, STEPS=16, PREDICT=True, ALL=False,
+                       COMPLEX=complex_input, ACC=acc, EXPLICIT=False, LAYOUT=None))
     for (value, complex_input, acc), col, ptr, indexed in itertools.product(
         value_modes, ("i32", "i64"), ("i32", "i64"), (False, True)
     ):

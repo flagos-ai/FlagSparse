@@ -330,18 +330,23 @@ static __device__ __forceinline__ void alpha_scalar(GConst A,GConst I,GConst P,G
     GMutable Y,long long m,long long xs,long long ys,int type,int ib,int pb,int yt,int unroll) {
   long long row=(long long)blockIdx.x*blockDim.x+threadIdx.x;
   if(row>=m) return;
-  T re[8]={}, im[8]={};
+#if defined(FLAGSPARSE_HCU_NON_MODE) && FLAGSPARSE_HCU_NON_MODE == 16
+  constexpr int slots = FLAGSPARSE_HCU_NON_Q;
+#else
+  constexpr int slots = 8;
+#endif
+  T re[slots]={}, im[slots]={};
   long long start=hcu_index(P,row,pb), end=hcu_index(P,row+1,pb);
   for(long long p=start;p<end;p+=unroll) {
     #pragma unroll
-    for(int j=0;j<8;++j) if(j<unroll && p+j<end) {
+    for(int j=0;j<slots;++j) if(j<unroll && p+j<end) {
       T rr,ii; hcu_product<T,C>(A,X,p+j,hcu_index(I,p+j,ib),xs,type,false,rr,ii);
       re[j]=hcu_add(re[j],rr); if(C) im[j]=hcu_add(im[j],ii);
     }
   }
   T rr=T(0),ii=T(0);
   #pragma unroll
-  for(int j=0;j<8;++j) { rr=hcu_add(rr,re[j]); if(C) ii=hcu_add(ii,im[j]); }
+  for(int j=0;j<slots;++j) { rr=hcu_add(rr,re[j]); if(C) ii=hcu_add(ii,im[j]); }
   alpha_put<T,C>(Y,row,ys,rr,ii,yt,false);
 }
 
@@ -361,11 +366,18 @@ static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,G
     last=warp+1==nw?m:(z?hcu_owner(P,next,m,pb):m);
     if(!width) width=alpha_width(hcu_index(P,last,pb)-hcu_index(P,first,pb),last-first);
   } else if(!width) width=alpha_width(z,m);
-  int groups=ALPHA_WAVE/width, sub=lane%width;
+#if defined(FLAGSPARSE_HCU_NON_MODE) && (FLAGSPARSE_HCU_NON_MODE == 17 || FLAGSPARSE_HCU_NON_MODE == 18)
+  // All reviewed widths, including partition-local widths, are powers of two.
+  // Keep the group arithmetic in 32 bits even for int64 CSR positions.
+  int shift=__builtin_ctz((unsigned)width);
+  int groups=ALPHA_WAVE>>shift, sub=lane&(width-1), group=lane>>shift;
+#else
+  int groups=ALPHA_WAVE/width, sub=lane%width, group=lane/width;
+#endif
   long long base=mode==18?first:warp*groups;
   long long stride=mode==18?groups:nw*groups;
   for(;base<last;base+=stride) {
-    long long item=base+lane/width;
+    long long item=base+group;
     bool live=item<last;
     long long row=live?(mode==25?((GCP<long long>)Aux)[item]:item):0;
     long long b=live?hcu_index(P,row,pb):0,e=live?hcu_index(P,row+1,pb):0;
@@ -376,6 +388,26 @@ static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,G
       xr=hcu_load<T>(X,(C?2:1)*row*xs,type);
       if(C) xi=hcu_load<T>(X,2*row*xs+1,type);
     }
+#if defined(FLAGSPARSE_HCU_NON_MODE) && (FLAGSPARSE_HCU_NON_MODE == 17 || FLAGSPARSE_HCU_NON_MODE == 18)
+    long long start=aligned && width>=16 && e-b>width?b & -((long long)width):b;
+    // Issue two independent column gathers before consuming either product.
+    // Retain the original per-lane addition order and handle alignment padding.
+    long long p=start+sub;
+    if(p<b) p+=width;
+    for(; e-p>width; p+=2*width) {
+      long long i0=hcu_index(I,p,ib),i1=hcu_index(I,p+width,ib);
+      T r0,i0v,r1,i1v;
+      hcu_product<T,C>(A,X,p,i0,xs,type,false,r0,i0v);
+      hcu_product<T,C>(A,X,p+width,i1,xs,type,false,r1,i1v);
+      re=hcu_add(hcu_add(re,r0),r1);
+      if(C) im=hcu_add(hcu_add(im,i0v),i1v);
+    }
+    if(p<e) {
+      T rr,ii;
+      hcu_product<T,C>(A,X,p,hcu_index(I,p,ib),xs,type,false,rr,ii);
+      re=hcu_add(re,rr); if(C) im=hcu_add(im,ii);
+    }
+#else
     long long start=aligned && width>=16 && e-b>width?b/width*width:b;
     for(long long p=start+sub;p<e;p+=width) if(p>=b && live) {
       T rr,ii;
@@ -392,6 +424,7 @@ static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,G
         re=hcu_add(re,rr); if(C) im=hcu_add(im,ii);
       }
     }
+#endif
     for(int d=width/2;d;d/=2) {
       T rr=alpha_down(re,d),ii=alpha_down(im,d);
       if(sub+d<width) { re=hcu_add(re,rr); if(C) im=hcu_add(im,ii); }
@@ -415,9 +448,16 @@ static __device__ __forceinline__ void alpha_line(GConst A,GConst I,GConst P,GCo
   T re=T(0),im=T(0);
   for(long long base=begin;base<end;base+=q) {
     long long stop=alpha_min(base+q,end);
+#if defined(FLAGSPARSE_HCU_NON_MODE) && FLAGSPARSE_HCU_NON_MODE == 22
+    // Only the intersection [base,stop) is read by the consumers below.
+    for(int k=tid;k<stop-base;k+=blockDim.x) {
+      T rr,ii;
+      hcu_product<T,C>(A,X,base+k,hcu_index(I,base+k,ib),xs,type,false,rr,ii);
+#else
     for(int k=tid;k<q;k+=blockDim.x) {
       T rr=T(0),ii=T(0);
       if(base+k<stop) hcu_product<T,C>(A,X,base+k,hcu_index(I,base+k,ib),xs,type,false,rr,ii);
+#endif
       real[k]=rr; if(C) imag[k]=ii;
     }
     __syncthreads();
@@ -725,6 +765,12 @@ extern "C" __device__ void flagsparse_w1_spmv(
     int Type, int IBits, int PBits, int YType, int Compute64, int Complex,
     int Mode, int Q, int OwnerReuse, int FlushChunk, int Conjugate, int Diagnostics) {
 #if defined(FLAGSPARSE_ALPHA_RAW)
+#if defined(FLAGSPARSE_HCU_NON_MODE)
+  // Only Non plans with one Raw mode bind these constants. DTK can remove
+  // unrelated modes (including scratch/barriers) before Raw IR extraction.
+  Mode=FLAGSPARSE_HCU_NON_MODE;
+  Q=FLAGSPARSE_HCU_NON_Q;
+#endif
   if (Mode >= 16) {
     if (Compute64) {
       if (Complex) alpha_execute<double,true>(A,I,P,X,Y,Counters,M,Z,XS,YS,Type,IBits,PBits,YType,Mode,Q,OwnerReuse,FlushChunk,Conjugate);

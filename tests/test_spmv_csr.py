@@ -197,20 +197,22 @@ def synthetic_cases(torch, dtype, device):
 
 
 def _hcu_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, atol, args, case_id):
-    """Use the isolated hipSPARSE C API when the optional hip-python binding is absent."""
+    """Use the isolated hipSPARSE C API with the same HCU event sampler."""
+    import torch
     from tests.cusparse_generic_baseline import benchmark_isolated
 
     logs = Path(args.csv_csr + ".vendor_logs") if args.csv_csr else Path("vendor_logs/spmv_csr")
+    compute = torch.float32 if data.dtype in (torch.float16, torch.bfloat16) else data.dtype
     payload = dict(fmt="csr", backend="rocm", matrix=False, shape=shape, hcu_csr_event=True,
                    arrays=tuple(t.detach().cpu() for t in (data, indices, indptr)),
                    rhs=x.detach().cpu(), output_shape=tuple(reference.shape), output_stride=(1,),
-                   output_dtype=data.dtype, compute_dtype=data.dtype, op_a=op, op_b="non",
+                   output_dtype=data.dtype, compute_dtype=compute, op_a=op, op_b="non",
                    golden=reference, rtol=rtol, atol=atol, warmup=args.warmup, iters=args.iters,
                    device_index=x.device.index or 0)
     result = benchmark_isolated(payload, log_prefix=logs / f"case_{case_id:06d}", timeout=args.vendor_timeout)
     vendor = {k: v for k, v in result.items() if k.startswith("vendor_")}
     vendor.update(vendor_backend="hipsparse", vendor_binding="isolated_c_api")
-    if vendor.get("vendor_status") != "PASS":
+    if vendor.get("vendor_status") not in ("PASS", "FAIL"):
         vendor["vendor_ms"] = None
     return vendor
 
@@ -351,12 +353,23 @@ def main(argv=None):
                    "metrics_reason", "prepared_run_ms", "prepared_run_time_basis",
                    "prepared_useful_gflops", "prepared_logical_gbs", "cpu_gpu_overlap_risk"]
     hcu_c_api = False
+    hcu_samples = False
     if common._is_rocm_runtime():
         fields += ["execution_kernel", "nnz_prepare_ms", "nnz_metadata_bytes"]
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
-        hcu_c_api = (not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
-                     and (args.hcu_dispatch or not common._is_hipsparse_available()))
+        from benchmark_utils import HCU_CSR_SAMPLE_FIELDS
+        if is_hcu_runtime():
+            from flagsparse.sparse_operations._spmv_csr_config import HCU_VARIANT_FIELDS
+            fields.extend(HCU_VARIANT_FIELDS)
+        hcu_samples = is_hcu_runtime() and args.perf_metrics
+        if hcu_samples:
+            from tests.utils import benchmark_sample_summary
+            fields.extend(HCU_CSR_SAMPLE_FIELDS)
+        hcu_c_api = not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
         if hcu_c_api:
+            from benchmark_utils import hcu_csr_comparison
+            fields += ["vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS]
+            fields += ["raw_speedup_vs_vendor"]
             fields += ["vendor_binding", "vendor_version", "vendor_compute_dtype", "comparison_reason", "vendor_status_code",
                        "vendor_probe_stage", "vendor_exit_code", "vendor_error_stage", "vendor_stderr", "vendor_stdout"]
     from benchmark_utils import CSR_LOCALITY_FIELDS, CSR_EXPERIMENT_FIELDS
@@ -469,7 +482,7 @@ def main(argv=None):
                                         "disabled" if args.no_vendor else None
                                     ),
                                 )
-                                if hcu_c_api and dtype in (torch.float32, torch.float64):
+                                if hcu_c_api:
                                     vendor_case += 1
                                     try:
                                         vendor.update(_hcu_native_vendor(data, ci, rp, x, shape, op, ref, rtol,
@@ -538,7 +551,7 @@ def main(argv=None):
                                         alg=alg,
                                         config=args.config,
                                     )
-                                    timing_samples = [] if args.task_diagnostics else None
+                                    timing_samples = [] if args.task_diagnostics or hcu_samples else None
                                     value, meta = measure_route(
                                         prepared,
                                         x,
@@ -547,6 +560,8 @@ def main(argv=None):
                                         args.timing,
                                         samples_out=timing_samples,
                                     )
+                                    if hcu_samples:
+                                        row.update(benchmark_sample_summary(timing_samples))
                                     if args.task_diagnostics:
                                         row["timing_samples"] = dict(gpu_ms=timing_samples)
                                     ok, error = check_result(value, ref, rtol, atol)
@@ -616,11 +631,8 @@ def main(argv=None):
                                         and row["ms"] > 0
                                         else None
                                     )
-                                    if hcu_c_api and dtype in (torch.float32, torch.float64):
-                                        if row.get("vendor_status") != "PASS" or not ok:
-                                            row.update(speedup_vs_vendor=None, comparison_reason="missing validated pair")
-                                        elif row.get("vendor_compute_dtype") != row.get("compute_dtype"):
-                                            row.update(speedup_vs_vendor=None, comparison_reason="compute dtype mismatch")
+                                    if hcu_c_api:
+                                        row.update(hcu_csr_comparison(row))
                                     failures += not ok
                                 except NotImplementedError as exc:
                                     # New native routes use a precise capability error.

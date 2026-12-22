@@ -120,4 +120,6 @@ def prepare_hcu_raw(*, caps, alpha=False, hcu_resources=None):
     if hcu_resources is not None:
         environment.update(raw_tile_capacity=hcu_resources["tile_capacity"],
                            raw_shared_capacity_bytes=hcu_resources["scratch_bytes"])
+        if "non_mode" in hcu_resources:
+            environment.update(hcu_non_mode=hcu_resources["non_mode"], hcu_non_q=hcu_resources["non_q"])
     return function, environment

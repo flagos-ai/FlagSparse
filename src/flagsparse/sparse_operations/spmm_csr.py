@@ -1031,7 +1031,7 @@ def _materialize_spmm_csr_route_op(prepared, op_name, *, timing=False):
 
 
 def _run_spmm_csr_base_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row"
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", out_dtype=None
 ):
     return _run_spmm_csr_base_route_impl(
         prepared,
@@ -1039,13 +1039,15 @@ def _run_spmm_csr_base_route(
         timing=timing,
         diagnostics=diagnostics,
         dense_layout=dense_layout,
+        out_dtype=out_dtype,
         accuracy=False,
         route_name="csr_base",
     )
 
 
 def _run_spmm_csr_base_accuracy_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", half_precision=False
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", half_precision=False,
+    out_dtype=None,
 ):
     return _run_spmm_csr_base_route_impl(
         prepared,
@@ -1053,6 +1055,7 @@ def _run_spmm_csr_base_accuracy_route(
         timing=timing,
         diagnostics=diagnostics,
         dense_layout=dense_layout,
+        out_dtype=out_dtype,
         accuracy=not half_precision,
         route_name="csr_base_accuracy",
     )
@@ -1067,19 +1070,21 @@ def _run_spmm_csr_base_route_impl(
     dense_layout="row",
     accuracy=False,
     route_name="csr_base",
+    out_dtype=None,
 ):
     B = _validate_spmm_route_runtime_inputs(prepared, B)
     dense_layout = _normalize_dense_layout(dense_layout)
     B = _materialize_dense_layout(B, dense_layout)
+    output_dtype = prepared.data.dtype if out_dtype is None else out_dtype
     C_out = _empty_dense_layout(
         (prepared.n_rows, int(B.shape[1])),
-        prepared.data.dtype,
+        output_dtype,
         prepared.data.device,
         dense_layout,
     )
     device_props = _normalize_spmm_base_device_props(prepared.data.device)
     launch = _resolve_spmm_base_triton_launch(
-        prepared.data.dtype,
+        output_dtype,
         int(B.shape[1]),
         prepared.max_row_nnz,
         device_props=device_props,
@@ -1096,6 +1101,7 @@ def _run_spmm_csr_base_route_impl(
         # The batched kernels accumulate in the value dtype, so they cannot serve
         # the accuracy route -- csr_base_accuracy exists to accumulate wider.
         and not accuracy
+        and output_dtype == prepared.data.dtype
         and dense_layout == "row"
         and (prepared.data.dtype in (torch.float32, torch.float64)
              or (_backend_name() == "cuda" and prepared.data.dtype == torch.float16))
@@ -1201,13 +1207,14 @@ def _run_alpha_spmm_alg1_tle_route(
     timing=False,
     diagnostics=False,
     dense_layout="row",
+    out_dtype=None,
 ):
     B = _validate_spmm_route_runtime_inputs(prepared, B)
     dense_layout = _normalize_dense_layout(dense_layout)
     B = _materialize_dense_layout(B, dense_layout)
     C_out = _empty_dense_layout(
         (prepared.n_rows, int(B.shape[1])),
-        prepared.data.dtype,
+        prepared.data.dtype if out_dtype is None else out_dtype,
         prepared.data.device,
         dense_layout,
     )
@@ -1277,7 +1284,7 @@ def _run_alpha_spmm_alg1_tle_route(
 
 
 def _run_alpha_spmm_alg1_tle_opt_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row"
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", out_dtype=None
 ):
     return _run_alpha_spmm_alg1_tle_route(
         prepared,
@@ -1287,6 +1294,7 @@ def _run_alpha_spmm_alg1_tle_opt_route(
         unavailable_reason_fn_name="alpha_spmm_alg1_tle_opt_unavailable_reason",
         build_meta_fn_name="build_alpha_spmm_alg1_tle_opt_meta",
         run_fn_name="flagsparse_alpha_spmm_alg1_tle_opt",
+        out_dtype=out_dtype,
         timing=timing,
         diagnostics=diagnostics,
         dense_layout=dense_layout,
@@ -1294,7 +1302,7 @@ def _run_alpha_spmm_alg1_tle_opt_route(
 
 
 def _run_alpha_spmm_alg1_tle_opt2_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row"
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", out_dtype=None
 ):
     return _run_alpha_spmm_alg1_tle_route(
         prepared,
@@ -1304,6 +1312,7 @@ def _run_alpha_spmm_alg1_tle_opt2_route(
         unavailable_reason_fn_name="alpha_spmm_alg1_tle_opt2_unavailable_reason",
         build_meta_fn_name="build_alpha_spmm_alg1_tle_opt2_meta",
         run_fn_name="flagsparse_alpha_spmm_alg1_tle_opt2",
+        out_dtype=out_dtype,
         timing=timing,
         diagnostics=diagnostics,
         dense_layout=dense_layout,
@@ -1593,7 +1602,7 @@ def _spmm_csr_alg1_run_bucket(plan, bucket, B, C_out, block_n, device_props):
     rows = bucket["rows"]
     if rows.numel() == 0:
         return
-    dtype = plan.data.dtype
+    dtype = C_out.dtype
     kind = bucket["kind"]
     kernel_map = {
         ("batched", torch.float32): _spmm_csr_batched_rows_f32_kernel,
@@ -1676,17 +1685,17 @@ def _spmm_csr_alg1_run_split_bucket(plan, B, C_out, block_n, device_props):
     )
     workspace = torch.empty(
         (plan.long_part_rows.numel(), B.shape[1]),
-        dtype=B.dtype,
+        dtype=C_out.dtype,
         device=B.device,
     )
     split_kernel = (
         _spmm_csr_split_part_f64_kernel
-        if B.dtype == torch.float64
+        if C_out.dtype == torch.float64
         else _spmm_csr_split_part_f32_kernel
     )
     reduce_kernel = (
         _spmm_csr_split_reduce_f64_kernel
-        if B.dtype == torch.float64
+        if C_out.dtype == torch.float64
         else _spmm_csr_split_reduce_f32_kernel
     )
     split_launch = _resolve_spmm_opt_launch(
@@ -1694,7 +1703,7 @@ def _spmm_csr_alg1_run_split_bucket(plan, B, C_out, block_n, device_props):
         block_n,
         split_block_nnz,
         1,
-        B.dtype,
+        C_out.dtype,
         device_props,
     )
     reduce_launch = _resolve_spmm_opt_launch(
@@ -1702,7 +1711,7 @@ def _spmm_csr_alg1_run_split_bucket(plan, B, C_out, block_n, device_props):
         block_n,
         split_block_nnz,
         1,
-        B.dtype,
+        C_out.dtype,
         device_props,
     )
     split_grid = (
@@ -1809,14 +1818,14 @@ def _spmm_csr_alg1_compute(plan, B, *, out=None, dense_layout="row"):
 
 
 def _run_spmm_csr_alg1_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row"
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", out_dtype=None
 ):
     B = _validate_spmm_route_runtime_inputs(prepared, B)
     dense_layout = _normalize_dense_layout(dense_layout)
     B = _materialize_dense_layout(B, dense_layout)
     C_out = _empty_dense_layout(
         (prepared.n_rows, int(B.shape[1])),
-        prepared.data.dtype,
+        prepared.data.dtype if out_dtype is None else out_dtype,
         prepared.data.device,
         dense_layout,
     )
@@ -2345,7 +2354,7 @@ def _spmm_csr_alg2_run_bucket(
     launch = _resolve_spmm_csr_alg2_launch(
         bucket,
         int(B.shape[1]),
-        plan.data.dtype,
+        C_out.dtype,
         device_props,
     )
     rows = bucket["rows"]
@@ -2354,10 +2363,13 @@ def _spmm_csr_alg2_run_bucket(
 
     batched_kernel, row_kernel, segmented_kernel = kernels
     acc_dtype = (
-        tl.float64 if high_precision else _spmm_csr_alg2_acc_dtype(plan.data.dtype)
+        tl.float64 if high_precision else _spmm_csr_alg2_acc_dtype(C_out.dtype)
     )
-    out_dtype = tl.float64 if plan.data.dtype == torch.float64 else tl.float32
-    accuracy_kernel = bool(accuracy and plan.data.dtype == torch.float32)
+    out_dtype = tl.float64 if C_out.dtype == torch.float64 else tl.float32
+    # The legacy accuracy branch deliberately rounds products to FP32. A wide
+    # result must instead promote both inputs before multiplication.
+    accuracy_kernel = bool(accuracy and plan.data.dtype == torch.float32
+                           and C_out.dtype != torch.float64)
     common_kwargs = {
         "num_warps": launch["num_warps"],
         "num_stages": launch["num_stages"],
@@ -2525,14 +2537,14 @@ def _spmm_csr_alg2_compute(
 
 
 def _run_spmm_csr_alg2_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row"
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", out_dtype=None
 ):
     B = _validate_spmm_route_runtime_inputs(prepared, B)
     dense_layout = _normalize_dense_layout(dense_layout)
     B = _materialize_dense_layout(B, dense_layout)
     C_out = _empty_dense_layout(
         (prepared.n_rows, int(B.shape[1])),
-        prepared.data.dtype,
+        prepared.data.dtype if out_dtype is None else out_dtype,
         prepared.data.device,
         dense_layout,
     )
@@ -2583,7 +2595,8 @@ def _run_spmm_csr_alg2_route(
 
 
 def _run_spmm_csr_alg2_accuracy_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", half_precision=False
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", half_precision=False,
+    out_dtype=None,
 ):
     return _run_spmm_csr_alg2_accuracy_impl(
         prepared,
@@ -2591,6 +2604,7 @@ def _run_spmm_csr_alg2_accuracy_route(
         timing=timing,
         diagnostics=diagnostics,
         dense_layout=dense_layout,
+        out_dtype=out_dtype,
         high_precision=False,
         half_precision=half_precision,
         route_name="spmm_csr_alg2_accuracy",
@@ -2598,7 +2612,8 @@ def _run_spmm_csr_alg2_accuracy_route(
 
 
 def _run_spmm_csr_alg2_accuracy_hp_route(
-    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", half_precision=False
+    prepared, B, *, timing=False, diagnostics=False, dense_layout="row", half_precision=False,
+    out_dtype=None,
 ):
     return _run_spmm_csr_alg2_accuracy_impl(
         prepared,
@@ -2606,6 +2621,7 @@ def _run_spmm_csr_alg2_accuracy_hp_route(
         timing=timing,
         diagnostics=diagnostics,
         dense_layout=dense_layout,
+        out_dtype=out_dtype,
         high_precision=not half_precision,
         half_precision=half_precision,
         route_name="spmm_csr_alg2_accuracy_hp",
@@ -2622,13 +2638,14 @@ def _run_spmm_csr_alg2_accuracy_impl(
     high_precision=False,
     half_precision=False,
     route_name="spmm_csr_alg2_accuracy",
+    out_dtype=None,
 ):
     B = _validate_spmm_route_runtime_inputs(prepared, B)
     dense_layout = _normalize_dense_layout(dense_layout)
     B = _materialize_dense_layout(B, dense_layout)
     C_out = _empty_dense_layout(
         (prepared.n_rows, int(B.shape[1])),
-        prepared.data.dtype,
+        prepared.data.dtype if out_dtype is None else out_dtype,
         prepared.data.device,
         dense_layout,
     )
@@ -2858,7 +2875,8 @@ def list_spmm_csr_algorithms(op=None, dtype=None, backend=None, layout=None, *,
             raise ValueError("dtype is required for type-combination filtering")
         try:
             types = _mixed_spmx.resolve_registered_types(
-                dtype, dtype if rhs_dtype is None else rhs_dtype, out_dtype=out_dtype
+                dtype, dtype if rhs_dtype is None else rhs_dtype, out_dtype=out_dtype,
+                allow_fp64_output=True,
             )
         except TypeError:
             return ()
@@ -2866,7 +2884,8 @@ def list_spmm_csr_algorithms(op=None, dtype=None, backend=None, layout=None, *,
     op_name = None if op is None else _spmm_op_to_name(op)
     names = []
     for name, algorithm in SPMM_CSR_ALGORITHMS.items():
-        if wide_output and name.startswith("alpha_alg1_tle_"):
+        if (wide_output and name.startswith("alpha_alg1_tle_")
+                and not (dtype == torch.float32 and backend in (None, "cuda"))):
             continue
         spec = get_spmm_csr_algorithm_spec(name)
         if backend is not None and backend not in spec.get("backends", _csr_extension_config.BACKENDS):
@@ -2992,10 +3011,13 @@ def _flagsparse_spmm_csr_run_impl(
         raise ValueError("B must be a 2D dense tensor")
     B = _mixed_spmx.apply_registered_op_b(B, op_b)
     types = _mixed_spmx.resolve_registered_types(
-        prepared.data.dtype, B.dtype, out=out, out_dtype=out_dtype
+        prepared.data.dtype, B.dtype, out=out, out_dtype=out_dtype,
+        allow_fp64_output=True,
     )
     output_dtype = types["output_dtype"]
-    if output_dtype != B.dtype and algorithm.name.startswith("alpha_alg1_tle_"):
+    fp64_output = B.dtype == torch.float32 and output_dtype == torch.float64
+    if (output_dtype != B.dtype and algorithm.name.startswith("alpha_alg1_tle_")
+            and not (fp64_output and _backend_name() == "cuda")):
         raise NotImplementedError(
             f"{algorithm.name} does not yet support {B.dtype} -> {output_dtype}"
         )
@@ -3052,11 +3074,14 @@ def _flagsparse_spmm_csr_run_impl(
         resolved_config, config_meta = _csr_extension_config.resolve_config(
             algorithm.name, str(B.dtype).removeprefix("torch."), int(B.shape[1]),
             input_layout if caps.backend == "rocm" else dense_layout, caps, overrides, op=op_name,
+            compute_dtype="float64" if fp64_output else None,
         )
         route_kwargs.update(config=resolved_config, config_meta=config_meta, out=out,
                             out_dtype=output_dtype)
     elif config is not None:
         raise ValueError("config is not supported by this legacy CSR algorithm")
+    elif fp64_output:
+        route_kwargs["out_dtype"] = output_dtype
 
     start = (
         _ACCEL.Event(enable_timing=True) if (return_time or return_meta) else None
@@ -3152,6 +3177,9 @@ def _flagsparse_spmm_csr_run_impl(
         }
         if half_legacy:
             meta["compute_dtype"] = "torch.float32"
+        if fp64_output:
+            meta["compute_dtype"] = "torch.float64"
+            meta["conversion_mode"] = "load"
         if auto_selection is not None:
             meta["auto_selection"] = auto_selection
         if extension:
@@ -3888,9 +3916,11 @@ def _triton_spmm_csr_impl(
 ):
     device = data.device
     dtype = data.dtype
+    output_dtype = dtype if out is None else out.dtype
     dense_layout = _normalize_dense_layout(dense_layout)
     if out is not None:
-        if out.shape != (int(n_rows), int(n_dense_cols)) or out.dtype != dtype:
+        wide_output = dtype == torch.float32 and output_dtype == torch.float64
+        if out.shape != (int(n_rows), int(n_dense_cols)) or (out.dtype != dtype and not wide_output):
             raise ValueError("out shape/dtype must match result")
         if out.device != device:
             raise ValueError("out must be on the same CUDA device as data")
@@ -3898,10 +3928,10 @@ def _triton_spmm_csr_impl(
         if out is not None:
             out.zero_()
             return out
-        return _zeros_dense_layout((n_rows, n_dense_cols), dtype, device, dense_layout)
+        return _zeros_dense_layout((n_rows, n_dense_cols), output_dtype, device, dense_layout)
 
     if not _is_complex_dtype(dtype):
-        compute_dtype = dtype
+        compute_dtype = output_dtype
         data_in = data
         B_in = B
         if dtype in (torch.float16, torch.bfloat16):
@@ -3911,7 +3941,7 @@ def _triton_spmm_csr_impl(
 
         C_compute = (
             out
-            if out is not None and compute_dtype == dtype
+            if out is not None and compute_dtype == output_dtype
             else _empty_dense_layout(
                 (n_rows, n_dense_cols), compute_dtype, device, dense_layout
             )
@@ -3943,14 +3973,14 @@ def _triton_spmm_csr_impl(
             num_warps=num_warps,
             num_stages=num_stages,
         )
-        if compute_dtype != dtype:
-            C_cast = C_compute.to(dtype)
+        if compute_dtype != output_dtype:
+            C_cast = C_compute.to(output_dtype)
             if out is not None:
                 out.copy_(C_cast)
                 return out
             if dense_layout == "col":
                 C_out = _empty_dense_layout(
-                    (n_rows, n_dense_cols), dtype, device, dense_layout
+                    (n_rows, n_dense_cols), output_dtype, device, dense_layout
                 )
                 C_out.copy_(C_cast)
                 return C_out
@@ -4061,7 +4091,7 @@ def _spmm_csr_batched_rows_f64_kernel(
                     mask=mask_n & valid,
                     other=0.0,
                 )
-                acc = acc + a_val * b_vals
+                acc = acc + a_val.to(tl.float64) * b_vals.to(tl.float64)
         tl.store(
             c_ptr + row * stride_cm + offs_n * stride_cn, acc, mask=mask_n & active
         )
@@ -4271,7 +4301,7 @@ def _spmm_csr_vector_rows_f64_kernel(
                 mask=mask_n & valid,
                 other=0.0,
             )
-            acc = acc + a_val * b_vals
+            acc = acc + a_val.to(tl.float64) * b_vals.to(tl.float64)
     tl.store(c_ptr + row * stride_cm + offs_n * stride_cn, acc, mask=mask_n)
 
 
@@ -4347,7 +4377,7 @@ def _spmm_csr_split_part_f64_kernel(
             mask=mask_n,
             other=0.0,
         )
-        acc = acc + a_val * b_vals
+        acc = acc + a_val.to(tl.float64) * b_vals.to(tl.float64)
     tl.store(
         workspace_ptr + pid_part * stride_wm + offs_n * stride_wn, acc, mask=mask_n
     )
@@ -4703,14 +4733,18 @@ def flagsparse_spmm_csr(
     op_b: 'non' (B is K x N), 'trans' (B is N x K, uses B.T) or 'conj' (B.T.conj()),
     as cusparseSpMM's opB. B may be row- or column-major.
     out_dtype (or out.dtype): float16 / bfloat16 -> float32 and int8 -> int32 /
-    float32 run in ``mixed_spmx``.
+    float32 run in ``mixed_spmx``. FP32 inputs with FP64 output use the registered
+    routes, promoting loaded inputs before FP64 multiplication and reduction.
     """
     from .mixed_spmx import validate_registered_output_alias
     validate_registered_output_alias(prepared, B, out, (data, indices, indptr))
     hip_native_default = (_is_rocm_runtime() and torch.is_tensor(data)
                           and data.dtype in (torch.float16, torch.bfloat16)
                           and all(value is None for value in (block_n, block_nnz, max_segments)))
-    if alg is not None or prepared is not None or config is not None or hip_native_default:
+    fp64_output = (torch.is_tensor(data) and data.dtype == torch.float32
+                   and (out_dtype == torch.float64
+                        or (torch.is_tensor(out) and out.dtype == torch.float64)))
+    if alg is not None or prepared is not None or config is not None or hip_native_default or fp64_output:
         if any(value is not None for value in (block_n, block_nnz, max_segments)):
             raise ValueError("legacy launch parameters cannot be combined with a registered route")
         op_code = _normalize_spmm_op(op, transpose=False if transpose is None else bool(transpose))
