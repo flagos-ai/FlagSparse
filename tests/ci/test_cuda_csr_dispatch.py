@@ -112,6 +112,51 @@ def test_overview_retains_warnings_without_averaging_missing_kernels():
     assert study._overview([key], [dict(row, accuracy="FAIL")])[0]["trace_usable"] == 0
 
 
+def test_sync_and_header_copy_attribution_per_nvtx_run(tmp_path):
+    path = tmp_path / "nsys.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE StringIds (id, value);
+            INSERT INTO StringIds VALUES (1, 'cudaStreamSynchronize_v3020'),
+                (2, 'cudaMemcpyAsync_v3020'), (3, 'cudaEventSynchronize_v3020');
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start, end, globalTid, correlationId, nameId);
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES
+                (10, 20, 7, 10, 2), (20, 1020, 7, 11, 1), (1020, 1520, 7, 12, 3),
+                (30, 1030, 8, 13, 1), (60, 80, 7, 14, 2), (70, 90, 7, 15, 2),
+                (1600, 1700, 7, 16, 1);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (globalPid, correlationId, bytes, copyKind, start);
+            INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES
+                (0, 10, 16, 1, 5000), (16777216, 10, 16, 1, 5100),
+                (0, 14, 16, 2, 5200), (0, 15, 32, 1, 5300);
+        """)
+    key = dict(matrix="x", precision="f32", algorithm="foo", mode="public", accuracy="PASS")
+    common = dict(key, kernel_count=1, status="ATTRIBUTED", issues="[]", trace_issues="[]", global_tid=7)
+    rows = [dict(common, host_start_ns=10, host_end_ns=1520),
+            dict(common, host_start_ns=1800, host_end_ns=3000)]
+    study._runtime_metrics(path, rows)
+    assert [(r["host_sync_count"], r["host_sync_us"], r["h2d_16b_count"]) for r in rows] == [
+        (2, 1.5, 1), (0, 0.0, 0)]
+    overview, = study._overview([key], rows)
+    assert overview["trace_median_host_sync_count"] == 1
+    assert overview["trace_median_host_sync_us"] == .75
+    assert overview["trace_median_h2d_16b_count"] == .5
+
+
+def test_missing_optional_trace_tables_remain_blank(tmp_path):
+    path = tmp_path / "nsys.sqlite"
+    row = dict(global_tid=7, host_start_ns=0, host_end_ns=100)
+    with sqlite3.connect(path) as db:
+        study._runtime_metrics(path, [row])
+        assert row["host_sync_count"] is row["host_sync_us"] is row["h2d_16b_count"] is None
+        db.executescript("""
+            CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start, end, globalTid, correlationId, name);
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (10, 40, 7, 10, 'cudaDeviceSynchronize');
+        """)
+    study._runtime_metrics(path, [row])
+    assert row["host_sync_count"] == 1 and row["host_sync_us"] == .03
+    assert row["h2d_16b_count"] is None
+
+
 def test_full_coverage_and_repeated_trace_labels():
     rows = [dict(algorithm="foo", mode="public", accuracy="PASS"),
             dict(algorithm="bar", mode="route", accuracy="FAIL")] * 12
@@ -178,3 +223,146 @@ def test_cli_all_enables_phase_diagnostics(monkeypatch, tmp_path):
     args = study.main()
     assert args.details and args.alg == names and args.matrices == ["neos3", "wiki-Talk"]
     assert set(args.precisions) == set(study.PRECISIONS) and not args.eager_only
+    assert not args.compare_launches
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--compare-launches"])
+    assert study.main().compare_launches
+
+
+def test_launch_rotation_preserves_independent_plans_and_multistage_selection():
+    def configure(plan, mode):
+        plan.mode = mode
+        plan.cache = []
+        return plan
+
+    plan = configure(SimpleNamespace(alg="csr_three_tier_fused_static_reduce", data=object()), "jit")
+    launch = SimpleNamespace(supports_algorithm=lambda alg: alg == plan.alg, set_launch_mode=configure)
+    cases = study._public_routes(plan, launch, True, 1)
+    assert [m for m, _ in cases] == ["public_v1", "public_v2", "public"]
+    assert [p.mode for _, p in cases] == ["v1", "v2", "jit"]
+    assert len({id(p.cache) for _, p in cases}) == 3
+    assert all(p.data is plan.data for _, p in cases)
+    assert study._public_routes(plan, launch, False, 2) == [("public", plan)]
+    launch.supports_algorithm = lambda _: False
+    assert study._public_routes(plan, launch, True, 2) == [("public", plan)]
+
+
+def test_vendor_timer_controls_reverse_same_c_api_at_end():
+    events = []
+    out = object()
+
+    def fn():
+        events.append("run")
+        return out
+
+    def timer(call, warmup, iters):
+        assert (call, warmup, iters) == (fn, 10, 50)
+        return call(), 0.07
+
+    cuda = SimpleNamespace(synchronize=lambda: events.append("sync"))
+    before = list(study._vendor_timers("before", fn, cuda, timer, timer))
+    after = list(study._vendor_timers("after", fn, cuda, timer, timer))
+    assert before == [("device_sync", out, 0.07), ("end_event_sync", out, 0.07)]
+    assert after == before[::-1]
+    assert events == ["run", "sync", "run", "run", "run", "run", "sync", "run"]
+
+
+def test_mixed_controls_separate_output_allocation_and_event_boundary():
+    plan, rhs, out = SimpleNamespace(alg="row_tile"), object(), SimpleNamespace(dtype="float64")
+
+    def run(given, vector, **kwargs):
+        assert given is plan and vector is rhs
+        if "out" not in kwargs:
+            assert kwargs["out_dtype"] == out.dtype
+        value = kwargs.get("out", object())
+        if kwargs.get("return_meta"):
+            assert kwargs["return_time"]
+            return value, 2.0, dict(alg_resolved="row_tile")
+        return value
+
+    def inner(fn, warmup, iters):
+        value, ms, meta = fn()
+        return value, {"ms": ms}, meta
+
+    controls = list(study._mixed_timers(run, plan, rhs, out, inner, lambda fn, *_: (fn(), 3.0)))
+    assert [c[0] for c in controls] == ["inner_allocating", "inner_reused", "outer_allocating"]
+    assert [c[1] is out for c in controls] == [False, True, False]
+    assert [c[2] for c in controls] == [2.0, 2.0, 3.0]
+
+
+def test_comparison_coverage_distinguishes_fallback_and_missing():
+    key = dict(algorithm="foo", accuracy="PASS")
+    rows = [dict(key, mode="public"), dict(key, mode="public_v1", cuda_launch_hits="0"),
+            dict(key, mode="public_v2", cuda_stage_hits="36")]
+    status = study._coverage(rows * 12, ["foo"], ["foo"])
+    assert status["missing_launch_modes"] == 0 and status["modes_without_hits"] == 1
+    assert study._coverage(rows[:2], ["foo"], ["foo"])["missing_launch_modes"] == 1
+
+
+def test_trace_and_eager_launch_counters_remain_independent():
+    key = dict(matrix="x", precision="f64", algorithm="foo", mode="public_v2", accuracy="PASS")
+    trace = dict(key, kernel_count=4, issues="[]", trace_issues="[]", status="PARTIAL", cuda_stage_hits=48)
+    entry, = study._overview([dict(key, cuda_stage_hits=248)], [trace])
+    assert entry["trace_cuda_stage_hits"] == 48 and entry["cuda_stage_hits"] == 248
+
+
+def test_comparison_worker_keeps_deferred_plans_and_timer_controls_separate(tmp_path, monkeypatch):
+    """Exercise both worker stages with a simulated stream and two distinct multi-stage plans."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from tests import cusparse_generic_baseline as vendor, hcu_dispatch, utils
+    from flagsparse.sparse_operations import _spmv_csr_benchmark as bench, _spmv_cuda_launch as launch
+    csr = importlib.import_module("flagsparse.sparse_operations.spmv_csr")
+    algorithms = ["csr_three_tier_fused_static_reduce", "csr_longrow_grid_atomic"]
+    study._save(tmp_path / "job.json", dict(precision="bf16-f32", path="matrix", algorithms=algorithms,
+                                          compare_launches=True, iters=3, rotation=1))
+    x, y = torch.ones(1, dtype=torch.bfloat16), torch.ones(1)
+    out, idx = torch.zeros(1), torch.zeros(1, dtype=torch.int32)
+    monkeypatch.setattr(study, "_inputs", lambda *a, **k: ((x, idx, idx), (1, 1), x, y))
+    monkeypatch.setattr(torch, "empty_like", lambda a, device: out)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "mock")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "profiler", SimpleNamespace(start=lambda: None, stop=lambda: None))
+    monkeypatch.setattr(torch.cuda, "nvtx", SimpleNamespace(range=lambda _: nullcontext()))
+    monkeypatch.setattr(csr, "prepare_spmv_csr", lambda *args, alg, **kw: SimpleNamespace(alg=alg))
+    monkeypatch.setattr(csr, "_execute_spmv_route_with_fallback", lambda *args: (out.copy_(y),))
+
+    def configure(plan, mode):
+        plan.mode, plan.calls = mode, 0
+        return plan
+
+    def run(plan, vector, **kwargs):
+        plan.calls += 1
+        result = kwargs.get("out", torch.zeros(1)).copy_(y)
+        if kwargs.get("return_time"):
+            return result, 0.01, dict(alg_resolved=plan.alg)
+        return result
+
+    def timer(fn, warmup, iters, *, samples_out=None):
+        if samples_out is not None:
+            samples_out.extend([0.01] * iters)
+        return fn(), 0.01
+
+    monkeypatch.setattr(launch, "set_launch_mode", configure)
+    monkeypatch.setattr(launch, "launch_stats", lambda p: dict(cuda_launch_mode=p.mode, cuda_stage_hits=p.calls))
+    monkeypatch.setattr(csr, "flagsparse_spmv_csr_run", run)
+    monkeypatch.setattr(bench, "event_benchmark", timer)
+    monkeypatch.setattr(utils, "cuda_event_benchmark_filtered", timer)
+    monkeypatch.setattr(vendor, "prepare_spmv", lambda *a, **k: SimpleNamespace(
+        run=lambda: out.copy_(y), metadata={}, close=lambda: None))
+    monkeypatch.setattr(hcu_dispatch, "_sample", lambda *a, **k: dict(submit_us=1, event_us=2, wall_us=3, samples=[]))
+    monkeypatch.setattr(hcu_dispatch, "_host_profile", lambda fn: dict(functions=[]))
+
+    study._worker(tmp_path, False)
+    study._worker(tmp_path, True)
+    for name in ("errors", "trace_errors"):
+        assert json.loads((tmp_path / (name + ".json")).read_text()) == []
+    with (tmp_path / "timer_controls.csv").open() as stream:
+        controls = list(study.csv.DictReader(stream))
+    assert len(controls) == 4 + 3 * len(algorithms)
+    labels = json.loads((tmp_path / "nsys_worker.json").read_text())["labels"]
+    assert len(labels) == 3 * (3 * len(algorithms) + 1)
+    for row in labels:
+        assert row["accuracy"] == "PASS"
+        if row["algorithm"] != "cuSPARSE":
+            assert row["cuda_launch_mode"] == {"public": "jit", "public_v1": "v1", "public_v2": "v2"}[row["mode"]]
+            assert row["cuda_stage_hits"] == 2 + 10 + 3

@@ -771,6 +771,7 @@ def runtime_namespace():
     env = {
         "__package__": package.__name__,
         "_csr_config": policy,
+        "_CUDA_CSR_ENABLED": False,
         "_mixed_spmx": mixed,
         "copy": copy,
         "deepcopy": deepcopy,
@@ -2096,16 +2097,32 @@ def test_abc_launch_arguments_match_jit_signatures():
     bundled = len(assignments["args"].elts)
     launch_keys = {k.arg for k in assignments["launch"].keywords}
     options = {"num_warps", "num_stages", "enable_fp_fusion"}
+    # An invoke local is reused across mutually exclusive algorithms. Pair
+    # each assignment with its own call rather than the last assignment.
+    bindings = {}
+    for branch in (n for n in ast.walk(runtime) if isinstance(n, ast.If)):
+        for binding, call in zip(branch.body, branch.body[1:]):
+            if isinstance(binding, ast.Assign) and ast.unparse(binding.targets[0]) == "invoke":
+                assert isinstance(binding.value, ast.IfExp)
+                assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
+                assert ast.unparse(call.value.func) == "invoke"
+                bindings[call.value] = binding.value
     visited = set()
     for node in ast.walk(runtime):
         if not isinstance(node, ast.Call):
             continue
-        launch = node.func.orelse if isinstance(node.func, ast.IfExp) else node.func
+        target = bindings[node] if ast.unparse(node.func) == "invoke" else node.func
+        launch = target.orelse if isinstance(target, ast.IfExp) else target
         if not (isinstance(launch, ast.Subscript) and isinstance(launch.value, ast.Name)):
             continue
         name = launch.value.id
-        if isinstance(node.func, ast.IfExp):
-            assert ast.unparse(node.func.body) == f"cache.bind({name}, grid)"
+        if isinstance(target, ast.IfExp):
+            cache = ast.unparse(target.test)
+            assert cache == ("cache" if name.startswith(("abc_hcu_", "hcu_")) else "cuda_launch")
+            stage = {"abc_flat_smem_kernel": "flat", "abc_merge_smem_kernel": "merge",
+                     "abc_merge_classified_kernel": "classified"}.get(name)
+            method = f"bind_stage({stage!r}, " if stage else "bind("
+            assert ast.unparse(target.body) == f"{cache}.{method}{name}, {ast.unparse(launch.slice)})"
         if name == "kernel":
             selection = assignments[name]
             assert isinstance(selection, ast.IfExp)
@@ -2116,16 +2133,23 @@ def test_abc_launch_arguments_match_jit_signatures():
         assert sum(isinstance(arg, ast.Starred) for arg in node.args) == 1
         positional = bundled + len(node.args) - 1
         explicit = {k.arg for k in node.keywords if k.arg is not None}
-        assert not explicit & launch_keys
         unpacked = [k.value for k in node.keywords if k.arg is None]
-        assert len(unpacked) == 1 and isinstance(unpacked[0], ast.Name) and unpacked[0].id == "launch"
+        if name == "hcu_row_register_kernel":
+            assert not unpacked and options <= explicit
+            constexpr = explicit - options
+        else:
+            assert not explicit & launch_keys
+            assert len(unpacked) == 1 and isinstance(unpacked[0], ast.Name) and unpacked[0].id == "launch"
+            constexpr = explicit | (launch_keys - options)
         for candidate in names:
             params = [arg.arg for arg in functions[candidate].args.args]
             assert not functions[candidate].args.defaults
-            assert set(params[positional:]) == explicit | (launch_keys - options), candidate
+            assert set(params[positional:]) == constexpr, candidate
             assert not set(params[:positional]) & explicit, candidate
             visited.add(candidate)
-    assert visited == {name for name in functions if name.startswith("abc_") and name.endswith("_kernel")}
+    assert visited == {"hcu_row_register_kernel"} | {
+        name for name in functions if name.startswith("abc_") and name.endswith("_kernel")
+    }
 
 
 def test_abc_shared_allocation_has_no_mixed_type_fallthrough():
@@ -2373,9 +2397,18 @@ def test_portfolio_raw_wrapper_launch_and_dialect_contract():
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     kernel = functions["portfolio_raw_kernel"]
     parameters = [arg.arg for arg in kernel.args.args]
-    launch = next(n for n in ast.walk(functions["launch_w1_raw"]) if isinstance(n, ast.Call)
-                  and isinstance(n.func, ast.Subscript)
-                  and isinstance(n.func.value, ast.Name) and n.func.value.id == kernel.name)
+    stage = next(n for n in functions["launch_w1_raw"].body if isinstance(n, ast.With))
+    dispatch, call = stage.body
+    assert isinstance(dispatch, ast.If) and ast.unparse(dispatch.test) == "cuda_launch and (not diagnostics)"
+    cached, direct = dispatch.body[0], dispatch.orelse[0]
+    assert ast.unparse(cached.targets[0]) == ast.unparse(direct.targets[0]) == "invoke"
+    assert isinstance(direct.value, ast.Subscript) and ast.unparse(direct.value.value) == kernel.name
+    assert ast.unparse(direct.value.slice) == "(grid,)"
+    assert ast.unparse(cached.value.test) == "mode == 'csr_warp'"
+    assert ast.unparse(cached.value.body) == f"cuda_launch.bind({kernel.name}, (grid,))"
+    assert ast.unparse(cached.value.orelse) == f"cuda_launch.bind_stage('cursor', {kernel.name}, (grid,))"
+    launch = call.value
+    assert isinstance(launch, ast.Call) and ast.unparse(launch.func) == "invoke"
     launch_options = {"num_warps", "num_stages", "enable_fp_fusion"}
     explicit = {key.arg for key in launch.keywords} - launch_options
     assert set(parameters[len(launch.args):]) == explicit

@@ -1,6 +1,7 @@
 """CSR NNZ execution: per-call mixed tiles and the existing gfx936 prepared path."""
 
 import time
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -130,7 +131,42 @@ def _mixed_compute_bytes(compute_dtype):
     return 8 if compute_dtype == torch.float64 else 4
 
 
-def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32):
+def _tile_stage(cache, stage, kernel, grid):
+    if cache is None:
+        return kernel[grid]
+    submit = cache.bind_stage(stage, kernel, grid)
+    if kernel is not _mixed_nnz_panel:
+        return submit
+
+    def panel(*args, Bounds=None, FIXED=False, **kwargs):
+        # Supply both defaults to the compiled ABI. A live bounds buffer
+        # must be positional, never retained in a cached keyword dictionary.
+        if FIXED:
+            return submit(*args, Bounds, True, **kwargs)
+        return submit(*args, Bounds=None, FIXED=False, **kwargs)
+
+    return panel
+
+
+class _UntimedTile:
+    @staticmethod
+    def measure(name):
+        return nullcontext()
+
+
+def run_cuda_tile(prepared, x, out, timing, phase, *, cuda_output_only=False):
+    """Validated CUDA V2 SpMV call with a caller-owned contiguous output."""
+    from . import _spmv_csr_config as policy
+
+    if timing or not cuda_output_only or getattr(prepared, "_cuda_launch", None) is None:
+        raise ValueError("run_cuda_tile requires a validated CUDA output-only launch")
+    compute = getattr(torch, policy.compute_dtype(prepared.alg, prepared.data.dtype))
+    run_mixed(prepared, x[:, None], out[:, None], prepared.config, _UntimedTile,
+              compute_dtype=compute, cuda_output_only=True)
+    return out
+
+
+def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32, cuda_output_only=False):
     """Fixed-capacity boundary tree; all execution data is local to this run."""
     block, panel = config["block_nnz"], config.get("block_n", 1)
     limit, reduction = config["workspace_bytes"], config["reduce_block_size"]
@@ -140,9 +176,11 @@ def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.
         raise ValueError(f"fixed plan requires reduction >= 4 and {minimum_workspace} workspace bytes")
     m, n = out.shape
     nnz = prepared.data.numel()
-    stats = dict(plan_mode="fixed", boundary_slot_capacity=0, reduction_levels=0,
-                 tile_batches=0, workspace_peak_bytes=0, descriptor_peak_bytes=0,
-                 nnz_tile_count=triton.cdiv(nnz, block), plan_builds=1)
+    cache = getattr(prepared, "_cuda_launch", None)
+    stats = None if cuda_output_only else dict(
+        plan_mode="fixed", boundary_slot_capacity=0, reduction_levels=0,
+        tile_batches=0, workspace_peak_bytes=0, descriptor_peak_bytes=0,
+        nnz_tile_count=triton.cdiv(nnz, block), plan_builds=1)
     if not m or not n:
         return stats
     panels_per_wave = min(4, triton.cdiv(n, panel), max(1, limit // minimum_workspace))
@@ -152,8 +190,11 @@ def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.
     for row_first in range(0, m, row_wave):
         row_end = min(m, row_first + row_wave)
         rows = row_end - row_first
-        with phases.measure("process_gpu_ms"):
-            begin, end = prepared.kernel_indptr[[row_first, row_end]].tolist()
+        if cuda_output_only and rows == m:
+            begin, end = 0, nnz
+        else:
+            with phases.measure("process_gpu_ms"):
+                begin, end = prepared.kernel_indptr[[row_first, row_end]].tolist()
         first, last = begin // block, triton.cdiv(end, block)
         for column_first in range(0, n, panels_per_wave * panel):
             panels = min(panels_per_wave, triton.cdiv(n - column_first, panel))
@@ -161,14 +202,15 @@ def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.
             batch_tiles = max(1, (limit - accumulator_bytes) // (8 * compute_bytes * panel))
             with phases.measure("compute_ms"):
                 accumulators = torch.zeros((panels, rows, panel), device=out.device, dtype=compute_dtype)
-            stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"], accumulator_bytes)
+            if stats is not None:
+                stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"], accumulator_bytes)
             for tile_first in range(first, last, batch_tiles):
                 count = min(batch_tiles, last - tile_first)
                 slots = 2 * count
                 with phases.measure("process_gpu_ms"):
                     bounds = torch.empty((slots,), device=out.device, dtype=torch.int64)
-                    _mixed_tile_bounds[(count,)](prepared.kernel_indptr, bounds, m, nnz,
-                                                tile_first, block, **launch)
+                    _tile_stage(cache, "tile_bounds", _mixed_tile_bounds, (count,))(
+                        prepared.kernel_indptr, bounds, m, nnz, tile_first, block, **launch)
                 for pi in range(panels):
                     column = column_first + pi * panel
                     width = min(panel, n - column)
@@ -176,13 +218,14 @@ def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.
                     with phases.measure("compute_ms"):
                         current = torch.zeros((slots, panel), device=out.device, dtype=compute_dtype)
                         owners = bounds.clone()
-                        _mixed_nnz_panel[(count,)](
+                        _tile_stage(cache, "fixed_panel", _mixed_nnz_panel, (count,))(
                             prepared.data, prepared.kernel_indices, prepared.kernel_indptr,
                             rhs, accumulator, current, owners, out, m, nnz, tile_first,
                             row_first, row_end, column, width, *rhs.stride(), *accumulator.stride(),
                             *out.stride(), block, panel, Bounds=bounds, FIXED=True, **launch)
-                    stats["tile_batches"] += 1
-                    stats["boundary_slot_capacity"] = max(stats["boundary_slot_capacity"], slots)
+                    if stats is not None:
+                        stats["tile_batches"] += 1
+                        stats["boundary_slot_capacity"] = max(stats["boundary_slot_capacity"], slots)
                     level, capacity = 0, slots
                     while capacity:
                         groups = triton.cdiv(capacity, reduction)
@@ -191,24 +234,26 @@ def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.
                         with phases.measure("compute_ms"):
                             target = torch.empty((next_capacity, panel), device=out.device, dtype=compute_dtype)
                             target_rows = torch.empty((next_capacity,), device=out.device, dtype=torch.int64)
-                            _fixed_boundary_reduce[(groups,)](
+                            _tile_stage(cache, ("fixed_reduce", level), _fixed_boundary_reduce, (groups,))(
                                 current, owners, target, target_rows, prepared.kernel_indptr,
                                 accumulator, capacity, m, row_first, row_end, block, panel,
                                 reduction, final, **launch)
-                        stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"],
-                            accumulator_bytes + (capacity + next_capacity) * panel * compute_bytes)
-                        stats["descriptor_peak_bytes"] = max(stats["descriptor_peak_bytes"],
-                            (slots + capacity + next_capacity) * 8)
+                        if stats is not None:
+                            stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"],
+                                accumulator_bytes + (capacity + next_capacity) * panel * compute_bytes)
+                            stats["descriptor_peak_bytes"] = max(stats["descriptor_peak_bytes"],
+                                (slots + capacity + next_capacity) * 8)
                         current, owners = target, target_rows
                         capacity = next_capacity
                         level += 1
                     del current, owners, target, target_rows, accumulator
-                    stats["reduction_levels"] = max(stats["reduction_levels"], level)
+                    if stats is not None:
+                        stats["reduction_levels"] = max(stats["reduction_levels"], level)
                 del bounds
             with phases.measure("compute_ms"):
                 for pi in range(panels):
                     column = column_first + pi * panel
-                    _mixed_nnz_output[(rows,)](
+                    _tile_stage(cache, "fixed_output", _mixed_nnz_output, (rows,))(
                         accumulators[pi], prepared.kernel_indptr, out, row_first, row_end,
                         column, min(panel, n - column), *out.stride(), block, panel, **launch)
             del accumulators
@@ -258,7 +303,7 @@ def _mixed_boundary_finish(Input, Rows, C, ROW_FIRST, WIDTH: tl.constexpr):
     tl.store(address, tl.load(address) + tl.load(Input + group * WIDTH + col))
 
 
-def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32):
+def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32, cuda_output_only=False):
     """Per-call native CSR NNZ tiles with explicit boundary-reduction precision.
 
     Numeric workspace includes the row-wave accumulator and simultaneous partial,
@@ -269,7 +314,8 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
     """
     compute_bytes = _mixed_compute_bytes(compute_dtype)
     if config.get("plan_mode", "compact") == "fixed":
-        return _run_mixed_fixed(prepared, rhs, out, config, phases, compute_dtype=compute_dtype)
+        return _run_mixed_fixed(prepared, rhs, out, config, phases, compute_dtype=compute_dtype,
+                                cuda_output_only=cuda_output_only)
     block = config["block_nnz"]
     panel = config.get("block_n", 1)
     limit = config["workspace_bytes"]
@@ -278,9 +324,11 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
         raise ValueError("workspace_bytes cannot hold one row and one NNZ tile")
     m, n = out.shape
     nnz = prepared.data.numel()
-    stats = dict(plan_mode="compact", boundary_record_count=0, reduction_levels=0,
-                 tile_batches=0, workspace_peak_bytes=0, descriptor_peak_bytes=0,
-                 nnz_tile_count=triton.cdiv(nnz, block), plan_builds=1)
+    cache = getattr(prepared, "_cuda_launch", None)
+    stats = None if cuda_output_only else dict(
+        plan_mode="compact", boundary_record_count=0, reduction_levels=0,
+        tile_batches=0, workspace_peak_bytes=0, descriptor_peak_bytes=0,
+        nnz_tile_count=triton.cdiv(nnz, block), plan_builds=1)
     row_wave = max(1, min(m, limit // (4 * compute_bytes * panel),
                           (limit - 8 * compute_bytes * panel) // (compute_bytes * panel)))
     for column in range(0, n, panel):
@@ -289,11 +337,15 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
             row_end = min(m, row_first + row_wave)
             rows = row_end - row_first
             accumulator_bytes = rows * panel * compute_bytes
-            stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"], accumulator_bytes)
+            if stats is not None:
+                stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"], accumulator_bytes)
             # At most 2 records/tile, with four simultaneous numeric buffers.
             batch_tiles = max(1, (limit - accumulator_bytes) // (8 * compute_bytes * panel))
-            with phases.measure("process_gpu_ms"):
-                begin, end = prepared.kernel_indptr[[row_first, row_end]].tolist()
+            if cuda_output_only and rows == m:
+                begin, end = 0, nnz
+            else:
+                with phases.measure("process_gpu_ms"):
+                    begin, end = prepared.kernel_indptr[[row_first, row_end]].tolist()
             with phases.measure("compute_ms"):
                 accumulator = torch.zeros((rows, panel), device=out.device, dtype=compute_dtype)
             first, last = begin // block, triton.cdiv(end, block)
@@ -304,7 +356,7 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
                     owners = torch.full((slots,), -1, device=out.device, dtype=torch.int64)
                 with phases.measure("compute_ms"):
                     partial = torch.empty((slots, panel), device=out.device, dtype=compute_dtype)
-                    _mixed_nnz_panel[(count,)](
+                    _tile_stage(cache, "compact_panel", _mixed_nnz_panel, (count,))(
                         prepared.data, prepared.kernel_indices, prepared.kernel_indptr,
                         rhs, accumulator, partial, owners, out, m, nnz, tile_first,
                         row_first, row_end, column, width, *rhs.stride(), *accumulator.stride(), *out.stride(),
@@ -315,13 +367,14 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
                     records = int(offsets[-1].item())
                     selected = torch.empty(records, device=out.device, dtype=torch.int64)
                     active_rows = torch.empty_like(selected)
-                    _compact_boundaries[(triton.cdiv(slots, 256),)](
+                    _tile_stage(cache, "compact_boundaries", _compact_boundaries, (triton.cdiv(slots, 256),))(
                         owners, offsets, selected, active_rows, slots, 256,
                         num_warps=config["num_warps"])
-                stats["boundary_record_count"] += records
-                stats["tile_batches"] += 1
-                stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"], accumulator_bytes + 4 * slots * panel * compute_bytes)
-                stats["descriptor_peak_bytes"] = max(stats["descriptor_peak_bytes"], slots * 128)
+                if stats is not None:
+                    stats["boundary_record_count"] += records
+                    stats["tile_batches"] += 1
+                    stats["workspace_peak_bytes"] = max(stats["workspace_peak_bytes"], accumulator_bytes + 4 * slots * panel * compute_bytes)
+                    stats["descriptor_peak_bytes"] = max(stats["descriptor_peak_bytes"], slots * 128)
                 with phases.measure("compute_ms"):
                     current = partial[selected]
                     del partial
@@ -343,7 +396,7 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
                         next_rows = unique[mapping]
                     with phases.measure("compute_ms"):
                         reduced = torch.empty((mapping.numel(), panel), device=out.device, dtype=compute_dtype)
-                        _mixed_boundary_reduce[(mapping.numel(),)](
+                        _tile_stage(cache, ("compact_reduce", level), _mixed_boundary_reduce, (mapping.numel(),))(
                             current, reduced, starts, ends, panel, reduce_block,
                             num_warps=config["num_warps"])
                         current = reduced
@@ -353,13 +406,14 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
                     level += 1
                 with phases.measure("compute_ms"):
                     if records:
-                        _mixed_boundary_finish[(records,)](
+                        _tile_stage(cache, "compact_finish", _mixed_boundary_finish, (records,))(
                             current, active_rows, accumulator, row_first, panel,
                             num_warps=config["num_warps"])
                     del current
-                stats["reduction_levels"] = max(stats["reduction_levels"], level)
+                if stats is not None:
+                    stats["reduction_levels"] = max(stats["reduction_levels"], level)
             with phases.measure("compute_ms"):
-                _mixed_nnz_output[(rows,)](
+                _tile_stage(cache, "compact_output", _mixed_nnz_output, (rows,))(
                     accumulator, prepared.kernel_indptr, out, row_first, row_end,
                     column, width, *out.stride(), block, panel,
                     num_warps=config["num_warps"])

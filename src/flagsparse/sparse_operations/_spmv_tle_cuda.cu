@@ -508,7 +508,7 @@ static __device__ __forceinline__ T alpha_storage(const unsigned char *ptr, long
 template <typename T,bool C>
 static __device__ __forceinline__ void alpha_merge(GConst A,GConst I,GConst P,GConst X,
     GMutable Y,GMutable Aux,long long m,long long z,long long xs,long long ys,
-    int type,int ib,int pb,int yt,int ipt,bool boundary) {
+    int type,int ib,int pb,int yt,int ipt,bool boundary,bool implicit_header) {
 
   // Bounded CTA staging of ORIGINAL storage bits and both index streams.
   // Payload is packed by storage dtype; allocation is a conservative fixed
@@ -516,7 +516,9 @@ static __device__ __forceinline__ void alpha_merge(GConst A,GConst I,GConst P,GC
   unsigned char *values=alpha_scratch();
   long long *columns=(long long*)(values+16*ALPHA_TILE);
   long long *pointers=columns+ALPHA_TILE;
-  long long offset=boundary?((GCP<long long>)Aux)[0]:0;
+  // The first batch starts at zero and writes exactly two records per CTA.
+  // Retain the 16-byte prefix so later batches can pass a 64-bit offset.
+  long long offset=(boundary && !implicit_header)?((GCP<long long>)Aux)[0]:0;
   long long block_begin=(offset+(long long)blockIdx.x*blockDim.x)*ipt;
   long long block_end=alpha_min(block_begin+(long long)blockDim.x*ipt,m+z);
   block_begin=alpha_min(block_begin,m+z);
@@ -532,7 +534,7 @@ static __device__ __forceinline__ void alpha_merge(GConst A,GConst I,GConst P,GC
   __syncthreads();
 
   long long tid=(long long)blockIdx.x*blockDim.x+threadIdx.x;
-  long long slots=boundary?((GCP<long long>)Aux)[1]:0;
+  long long slots=implicit_header?2LL*gridDim.x:(boundary?((GCP<long long>)Aux)[1]:0);
   long long begin=(offset+tid)*ipt, end=alpha_min(begin+ipt,m+z);
   long long row=row_lo, right=row_hi;
   while(row<right) { long long mid=row+(right-row+1)/2;
@@ -667,7 +669,7 @@ static __device__ __forceinline__ void alpha_execute(GConst A,GConst I,GConst P,
   else if(mode==17 || mode==18 || mode==25 || mode==26)
     alpha_vector<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,mode,q,option!=0,conj);
   else if(mode==19) alpha_selective<T,C>(A,I,P,X,Y,m,z,xs,ys,type,ib,pb,q,option!=0,flags!=0);
-  else if(mode==20 || mode==21) alpha_merge<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,q,mode==21);
+  else if(mode==20 || mode==21) alpha_merge<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,q,mode==21,mode==21 && option!=0);
   else if(mode==28 || mode==29) alpha_long<T,C>(A,I,P,X,Y,Aux,xs,ys,type,ib,yt,q,mode==28);
   else {
     int width=flags&255; bool coalesced=(flags&256)!=0;

@@ -796,6 +796,24 @@ def benchmark_isolated(payload, *, log_prefix, timeout=180):
         return dict(result, **logs, vendor_exit_code=child.returncode)
 
 
+def _cuda_cupy_fp64_control(payload, arrays, rhs):
+    """Reproduce the historical matrix @ vector path in its own disposable worker."""
+    from flagsparse.sparse_operations._spmv_csr_benchmark import check_result, measure_vendor
+
+    if (payload["backend"] != "cuda" or payload["fmt"] != "csr" or payload["matrix"]
+            or payload["op_a"] != "non" or arrays[0].dtype != torch.float64
+            or rhs.dtype != torch.float64 or payload["output_dtype"] != torch.float64):
+        raise ValueError("the CuPy control requires CUDA FP64 CSR SpMV non")
+    control = measure_vendor(*arrays, rhs, payload["shape"], "non", payload["warmup"], payload["iters"])
+    actual = control.pop("values", None)
+    if control.get("vendor_backend") != "cupy_cusparse" or actual is None:
+        return dict(vendor_status="SKIP", vendor_reason=control.get("vendor_reason") or "CuPy CSR unavailable")
+    passed, error = check_result(actual, payload["golden"], payload["rtol"], payload["atol"])
+    control.update(vendor_status="PASS" if passed else "FAIL", vendor_max_error=error,
+                   vendor_reason="" if passed else "CuPy FP64 accuracy check failed")
+    return control
+
+
 def _isolated_benchmark_worker(request, response):
     import json
     from pathlib import Path
@@ -827,6 +845,11 @@ def _isolated_benchmark_worker(request, response):
         device = torch.device("cuda", payload["device_index"])
         arrays = tuple(t.to(device) for t in payload["arrays"])
         rhs = payload["rhs"].to(device)
+        if payload.get("cuda_cupy_fp64_control"):
+            stage = "cupy_fp64_control"
+            control = _cuda_cupy_fp64_control(payload, arrays, rhs)
+            Path(response).write_text(json.dumps(control), encoding="utf-8")
+            return
         out = torch.empty_strided(payload["output_shape"], payload["output_stride"],
                                   dtype=payload["output_dtype"], device=device)
         print(f"vendor prepare: {payload['fmt']} {arrays[0].dtype}/{rhs.dtype}/{out.dtype} "
@@ -895,6 +918,8 @@ def _isolated_benchmark_worker(request, response):
             samples = []
             actual, elapsed = event_benchmark(plan.run, payload["warmup"], payload["iters"], samples_out=samples)
             result.update({"vendor_" + key: value for key, value in benchmark_sample_summary(samples).items()})
+            if payload.get("cuda_csr_public"):
+                result["vendor_cuda_samples_ms"] = json.dumps(samples, separators=(",", ":"))
             if payload.get("hcu_csr_event") and payload.get("hcu_record_samples"):
                 result["vendor_hcu_samples_ms"] = json.dumps(samples, separators=(",", ":"))
         else:
@@ -915,7 +940,9 @@ def _isolated_benchmark_worker(request, response):
         if payload.get("cuda_csr_public"):
             from flagsparse.sparse_operations._spmv_csr_benchmark import cuda_submission_ms
             stage = "vendor_host_submission"
-            result["vendor_host_submit_ms"] = cuda_submission_ms(plan.run, payload["iters"])
+            host_samples = []
+            result["vendor_host_submit_ms"] = cuda_submission_ms(plan.run, payload["iters"], samples_out=host_samples)
+            result["vendor_host_submit_samples_ms"] = json.dumps(host_samples, separators=(",", ":"))
     except NotImplementedError as exc:
         result.update(getattr(exc, "vendor_metadata", {}))
         result.update(vendor_status="SKIP", vendor_reason=str(exc), vendor_error_stage=stage)

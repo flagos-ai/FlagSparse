@@ -134,6 +134,12 @@ fi
 
 # --cleanenv must not discard Slurm's GPU selection. Do not hard-code GPU 0.
 gpu_env=()
+if [[ -n ${FLAGSPARSE_CUDA_CSR_LAUNCH:-} ]]; then
+    case "$FLAGSPARSE_CUDA_CSR_LAUNCH" in
+        jit|v1|v2) gpu_env+=(--env "FLAGSPARSE_CUDA_CSR_LAUNCH=$FLAGSPARSE_CUDA_CSR_LAUNCH") ;;
+        *) die "FLAGSPARSE_CUDA_CSR_LAUNCH must be jit, v1 or v2" ;;
+    esac
+fi
 if [[ ${CUDA_VISIBLE_DEVICES+x} ]]; then
     gpu_env+=(--env "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES")
 fi

@@ -180,7 +180,7 @@ def portfolio_raw_kernel(A, I, P, X, Y, COUNTERS, M, Z, XS, YS,
 
 
 def launch_w1_raw(raw_function, data, indices, indptr_or_rows, x, out, *,
-                  mode, n_rows, nnz, config, conjugate=False):
+                  mode, n_rows, nnz, config, conjugate=False, cuda_launch=None):
     modes = {"csr_warp": 0, "csr_stream": 1, "coo_stream": 2}
     if mode not in modes:
         raise ValueError(f"unknown native Raw mode: {mode}")
@@ -199,7 +199,12 @@ def launch_w1_raw(raw_function, data, indices, indptr_or_rows, x, out, *,
     diagnostics = _portfolio_counter_hook is not None and mode != "csr_warp"
     counters = torch.zeros(6, dtype=torch.int64, device=out.device) if diagnostics else view(out)
     with _portfolio_stage("launch"):
-        kernel = portfolio_raw_kernel[(grid,)](
+        if cuda_launch and not diagnostics:
+            invoke = (cuda_launch.bind(portfolio_raw_kernel, (grid,)) if mode == "csr_warp"
+                      else cuda_launch.bind_stage("cursor", portfolio_raw_kernel, (grid,)))
+        else:
+            invoke = portfolio_raw_kernel[(grid,)]
+        kernel = invoke(
             view(data), indices, indptr_or_rows, view(x), view(out), counters,
             n_rows, nnz, x.stride(0), out.stride(0),
             FUNCTION=raw_function, FAMILY=int(raw_function._flagsparse_raw_family.split(".")[1]),
@@ -365,8 +370,9 @@ def merge_event_atomic_kernel(A, I, P, X, Y, M, Z, XS, YS,
     _nnz_local_write(Y, owner, sr, si, emit, (row_begin >= pb) & (row_end <= pe), YS, COMPLEX, True)
 
 
-def run_window_or_merge(prepared, x, out, timing, phase):
+def run_window_or_merge(prepared, x, out, timing, phase, *, cuda_output_only=False):
     """Independent window ordering / event-merge routes; no reusable plans."""
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     cfg = prepared.config
     merge = prepared.alg == "csr_merge_event_atomic"
     component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
@@ -389,17 +395,24 @@ def run_window_or_merge(prepared, x, out, timing, phase):
             target.zero_()
             if data.numel():
                 q = cfg["strips_per_program"] * cfg["events_per_strip"]
-                merge_event_atomic_kernel[(triton.cdiv(prepared.n_rows + data.numel(), q),)](
+                grid = (triton.cdiv(prepared.n_rows + data.numel(), q),)
+                invoke = cache.bind_stage("merge", merge_event_atomic_kernel, grid) if cache else merge_event_atomic_kernel[grid]
+                invoke(
                     *args, prepared.n_rows, data.numel(), vector.stride(0), target.stride(0),
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], **launch)
         elif prepared.n_rows:
             w = cfg["window_rows"]
-            window_grouped_reduce_kernel[(triton.cdiv(prepared.n_rows, w),)](
+            grid = (triton.cdiv(prepared.n_rows, w),)
+            invoke = cache.bind(window_grouped_reduce_kernel, grid) if cache else window_grouped_reduce_kernel[grid]
+            invoke(
                 *args, prepared.n_rows, vector.stride(0), target.stride(0), W=w,
                 LOG_W=w.bit_length() - 1, R=cfg["rows_per_group"], V=cfg["lanes_per_row"],
                 SORT=cfg["row_order"] == "length_desc", **launch)
         if target is not y:
             y.copy_(target)
+    if cuda_output_only:
+        compute()
+        return y
     _, compute_ms = phase(compute, timing)
     meta = dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
                 execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
@@ -651,7 +664,7 @@ def rowboundary_stream_kernel(A, I, P, X, Y, COUNTERS, M, XS, YS,
         tl.store(COUNTERS + pid * 6 + slot, counts, slot < 6)
 
 
-def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
+def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_output_only=False):
     """Independent native state/head kernels; diagnostics never allocate in normal runs."""
     alg, cfg = prepared.alg, prepared.config
     atomic = alg == "csr_owner_state_stream_atomic"
@@ -666,6 +679,7 @@ def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
     programs = (triton.cdiv(prepared.data.numel(), cfg["block_nnz"] * cfg["blocks_per_program"])
                 if atomic else triton.cdiv(prepared.n_rows, cfg["rows_per_program"]))
     diagnostics = _portfolio_counter_hook is not None
+    cache = None if timing or diagnostics else getattr(prepared, "_cuda_launch", None)
 
     def compute():
         data, vector = prepared.data.resolve_conj().resolve_neg(), x.resolve_conj().resolve_neg()
@@ -681,12 +695,16 @@ def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                            T=cfg["block_nnz"], DIAGNOSTICS=diagnostics,
                            num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
             if atomic:
-                compiled = owner_state_stream_kernel[(programs,)](
+                invoke = (cache.bind_stage("owner", owner_state_stream_kernel, (programs,)) if cache
+                          else owner_state_stream_kernel[(programs,)])
+                compiled = invoke(
                     *args, data.numel(), vector.stride(0), target.stride(0),
                     BLOCKS=cfg["blocks_per_program"], REUSE=cfg["owner_reuse"],
                     FLUSH_CHUNK=cfg["flush_mode"] == "chunk", **options)
             else:
-                compiled = rowboundary_stream_kernel[(programs,)](
+                invoke = (cache.bind_stage("boundary", rowboundary_stream_kernel, (programs,)) if cache
+                          else rowboundary_stream_kernel[(programs,)])
+                compiled = invoke(
                     *args, vector.stride(0), target.stride(0), R=cfg["rows_per_program"], **options)
             _portfolio_compiled(compiled, alg)
         if diagnostics:
@@ -694,7 +712,7 @@ def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         if target is not y:
             y.copy_(target)
 
-    if hcu_output_only:
+    if hcu_output_only or cuda_output_only:
         compute()
         return y
     _, compute_ms = phase(compute, timing)
@@ -714,7 +732,8 @@ def run_nonraw_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         uses_tle=False, uses_tle_raw=False, validation="hardware_unverified")
 
 
-def run_nnz_local_reduce(prepared, x, out, timing, phase):
+def run_nnz_local_reduce(prepared, x, out, timing, phase, *, cuda_output_only=False):
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     cfg = prepared.config
     complex_input = prepared.data.is_complex()
     component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
@@ -726,7 +745,10 @@ def run_nnz_local_reduce(prepared, x, out, timing, phase):
         data, vector = prepared.data.resolve_conj().resolve_neg(), x.resolve_conj().resolve_neg()
         view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
         if data.numel():
-            nnz_local_reduce_atomic_kernel[(triton.cdiv(data.numel(), cfg["block_nnz"]),)](
+            grid = (triton.cdiv(data.numel(), cfg["block_nnz"]),)
+            invoke = (cache.bind_stage("local", nnz_local_reduce_atomic_kernel, grid) if cache
+                      else nnz_local_reduce_atomic_kernel[grid])
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
                 prepared.n_rows, data.numel(), vector.stride(0), target.stride(0),
                 T=cfg["block_nnz"], ACC=tl.float64 if component == torch.float64 else tl.float32,
@@ -736,6 +758,9 @@ def run_nnz_local_reduce(prepared, x, out, timing, phase):
         if target is not y:
             y.copy_(target)
         return target is y
+    if cuda_output_only:
+        compute()
+        return y
     direct, compute_ms = phase(compute, timing)
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
                    execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
@@ -808,7 +833,9 @@ def short_rowqueue_vector_kernel(A, I, P, X, Y, COUNT, ROWS, XS, YS,
             tl.store(Y + target, tl.sum(re, 0))
 
 
-def run_short_rowqueue(prepared, x, out, timing, phase):
+# CUDA may cache the per-stage launcher. Counters, queue entries and partials
+# are still allocated and populated by this invocation, in stream order.
+def run_short_rowqueue(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import short_rowqueue_capacity
 
     cfg = prepared.config
@@ -823,11 +850,15 @@ def run_short_rowqueue(prepared, x, out, timing, phase):
                 torch.empty(capacity, dtype=torch.int64, device=x.device))
     (data, vector, count, rows), init_ms = phase(initialize, timing)
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            short_rowqueue_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (short_rowqueue_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", short_rowqueue_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 count, rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], S=cfg["short_row_threshold"],
@@ -835,11 +866,15 @@ def run_short_rowqueue(prepared, x, out, timing, phase):
     _, producer_ms = phase(produce, timing)
     def consume():
         if capacity:
-            short_rowqueue_vector_kernel[(capacity,)](
+            invoke = (short_rowqueue_vector_kernel[(capacity,)] if cache is None else
+                      cache.bind_stage("consumer", short_rowqueue_vector_kernel, (capacity,)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 count, rows, vector.stride(0), y.stride(0),
                 K=cfg["block_nnz"], num_warps=cfg["num_warps"], **common)
     _, consumer_ms = phase(consume, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + consumer_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms, consumer_ms=consumer_ms,
@@ -884,7 +919,7 @@ def short_rowqueue_strided_vector_kernel(A, I, P, X, Y, COUNT, ROWS, XS, YS,
         slot += grid_stride
 
 
-def run_short_rowqueue_strided(prepared, x, out, timing, phase):
+def run_short_rowqueue_strided(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import short_rowqueue_capacity
 
     cfg = prepared.config
@@ -900,11 +935,15 @@ def run_short_rowqueue_strided(prepared, x, out, timing, phase):
                 torch.empty(capacity, dtype=torch.int64, device=x.device))
     (data, vector, count, rows), init_ms = phase(initialize, timing)
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            short_rowqueue_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (short_rowqueue_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", short_rowqueue_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 count, rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], S=cfg["short_row_threshold"],
@@ -912,11 +951,15 @@ def run_short_rowqueue_strided(prepared, x, out, timing, phase):
     _, producer_ms = phase(produce, timing)
     def consume():
         if grid:
-            short_rowqueue_strided_vector_kernel[(grid,)](
+            invoke = (short_rowqueue_strided_vector_kernel[(grid,)] if cache is None else
+                      cache.bind_stage("consumer", short_rowqueue_strided_vector_kernel, (grid,)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 count, rows, vector.stride(0), y.stride(0),
                 K=cfg["block_nnz"], num_warps=cfg["num_warps"], **common)
     _, consumer_ms = phase(consume, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + consumer_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms, consumer_ms=consumer_ms,
@@ -1024,7 +1067,7 @@ def cooperative_row_finish_kernel(COUNT, ROWS, PARTIAL, Y, YS,
         slot += stride
 
 
-def run_longrow_cooperative(prepared, x, out, timing, phase):
+def run_longrow_cooperative(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import cooperative_queue_capacity
 
     cfg = prepared.config
@@ -1042,11 +1085,15 @@ def run_longrow_cooperative(prepared, x, out, timing, phase):
                 torch.empty(capacity * parts * (2 if complex_input else 1), dtype=component, device=x.device))
     (data, vector, count, rows, partial), init_ms = phase(initialize, timing)
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            cooperative_row_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (cooperative_row_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", cooperative_row_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 count, rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], V=cfg["lanes_per_row"], L=cfg["long_row_threshold"],
@@ -1054,17 +1101,23 @@ def run_longrow_cooperative(prepared, x, out, timing, phase):
     _, producer_ms = phase(produce, timing)
     def consume():
         if grid:
-            cooperative_row_consumer_kernel[(grid, parts)](
+            invoke = (cooperative_row_consumer_kernel[(grid, parts)] if cache is None else
+                      cache.bind_stage("consumer", cooperative_row_consumer_kernel, (grid, parts)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), count, rows,
                 partial, vector.stride(0), K=cfg["block_nnz"], PARTS=parts,
                 num_warps=cfg["num_warps"], **common)
     _, consumer_ms = phase(consume, timing)
     def finish():
         if grid:
-            cooperative_row_finish_kernel[(grid,)](
+            invoke = (cooperative_row_finish_kernel[(grid,)] if cache is None else
+                      cache.bind_stage("finish", cooperative_row_finish_kernel, (grid,)))
+            invoke(
                 count, rows, partial, view(y), y.stride(0), PARTS=parts,
                 num_warps=cfg["producer_num_warps"], **common)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + consumer_ms + finish_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms, consumer_ms=consumer_ms, finish_ms=finish_ms,
@@ -1121,7 +1174,7 @@ def three_tier_producer_kernel(A, I, P, X, Y, COUNTS, MEDIUM, LONG, M, XS, YS,
         tl.store(Y + target, re, short)
 
 
-def run_three_tier_queue(prepared, x, out, timing, phase):
+def run_three_tier_queue(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import three_tier_queue_capacity
 
     cfg = prepared.config
@@ -1142,11 +1195,15 @@ def run_three_tier_queue(prepared, x, out, timing, phase):
     (data, vector, counts, medium_rows, long_rows, partial), init_ms = phase(initialize, timing)
     long_count = counts[1:]
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            three_tier_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (three_tier_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", three_tier_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, long_rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], S=cfg["short_row_threshold"], L=cfg["long_row_threshold"],
@@ -1156,24 +1213,32 @@ def run_three_tier_queue(prepared, x, out, timing, phase):
     # route never invokes an old run function or inherits another route's plan.
     def medium_compute():
         if medium_capacity:
-            short_rowqueue_vector_kernel[(medium_capacity,)](
+            invoke = (short_rowqueue_vector_kernel[(medium_capacity,)] if cache is None else
+                      cache.bind_stage("medium_consumer", short_rowqueue_vector_kernel, (medium_capacity,)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, vector.stride(0), y.stride(0), K=cfg["block_nnz"],
                 num_warps=cfg["num_warps"], **common)
     _, medium_ms = phase(medium_compute, timing)
     def long_compute():
         if long_grid:
-            cooperative_row_consumer_kernel[(long_grid, parts)](
+            invoke = (cooperative_row_consumer_kernel[(long_grid, parts)] if cache is None else
+                      cache.bind_stage("long_consumer", cooperative_row_consumer_kernel, (long_grid, parts)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), long_count,
                 long_rows, partial, vector.stride(0), K=cfg["block_nnz"], PARTS=parts,
                 num_warps=cfg["num_warps"], **common)
     _, long_ms = phase(long_compute, timing)
     def finish():
         if long_grid:
-            cooperative_row_finish_kernel[(long_grid,)](
+            invoke = (cooperative_row_finish_kernel[(long_grid,)] if cache is None else
+                      cache.bind_stage("finish", cooperative_row_finish_kernel, (long_grid,)))
+            invoke(
                 long_count, long_rows, partial, view(y), y.stride(0), PARTS=parts,
                 num_warps=cfg["producer_num_warps"], **common)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + medium_ms + long_ms + finish_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms,
@@ -1191,7 +1256,7 @@ def run_three_tier_queue(prepared, x, out, timing, phase):
                    output_buffer_identity="out" if out is not None else "allocated")
 
 
-def run_three_tier_bounded(prepared, x, out, timing, phase):
+def run_three_tier_bounded(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import three_tier_queue_capacity
 
     # Independent schedule: only medium rows use a bounded grid; long rows
@@ -1215,11 +1280,15 @@ def run_three_tier_bounded(prepared, x, out, timing, phase):
     (data, vector, counts, medium_rows, long_rows, partial), init_ms = phase(initialize, timing)
     long_count = counts[1:]
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            three_tier_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (three_tier_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", three_tier_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, long_rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], S=cfg["short_row_threshold"], L=cfg["long_row_threshold"],
@@ -1229,24 +1298,32 @@ def run_three_tier_bounded(prepared, x, out, timing, phase):
     # route never invokes an old run function or inherits another route's plan.
     def medium_compute():
         if medium_grid:
-            short_rowqueue_strided_vector_kernel[(medium_grid,)](
+            invoke = (short_rowqueue_strided_vector_kernel[(medium_grid,)] if cache is None else
+                      cache.bind_stage("medium_consumer", short_rowqueue_strided_vector_kernel, (medium_grid,)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, vector.stride(0), y.stride(0), K=cfg["block_nnz"],
                 num_warps=cfg["num_warps"], **common)
     _, medium_ms = phase(medium_compute, timing)
     def long_compute():
         if long_grid:
-            cooperative_row_consumer_kernel[(long_grid, parts)](
+            invoke = (cooperative_row_consumer_kernel[(long_grid, parts)] if cache is None else
+                      cache.bind_stage("long_consumer", cooperative_row_consumer_kernel, (long_grid, parts)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), long_count,
                 long_rows, partial, vector.stride(0), K=cfg["block_nnz"], PARTS=parts,
                 num_warps=cfg["num_warps"], **common)
     _, long_ms = phase(long_compute, timing)
     def finish():
         if long_grid:
-            cooperative_row_finish_kernel[(long_grid,)](
+            invoke = (cooperative_row_finish_kernel[(long_grid,)] if cache is None else
+                      cache.bind_stage("finish", cooperative_row_finish_kernel, (long_grid,)))
+            invoke(
                 long_count, long_rows, partial, view(y), y.stride(0), PARTS=parts,
                 num_warps=cfg["producer_num_warps"], **common)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + medium_ms + long_ms + finish_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms,
@@ -1359,7 +1436,7 @@ def three_tier_fused_static_consumer_kernel(A, I, P, X, Y, COUNTS, MEDIUM, LONG,
             task += WORKERS
 
 
-def run_three_tier_fused_static(prepared, x, out, timing, phase):
+def run_three_tier_fused_static(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import fused_static_queue_capacity
 
     cfg = prepared.config
@@ -1382,11 +1459,15 @@ def run_three_tier_fused_static(prepared, x, out, timing, phase):
     (data, vector, counts, medium_rows, long_rows, partial), init_ms = phase(initialize, timing)
     long_count = counts[1:2]
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            three_tier_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (three_tier_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", three_tier_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, long_rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], S=cfg["short_row_threshold"], L=cfg["long_row_threshold"],
@@ -1394,7 +1475,10 @@ def run_three_tier_fused_static(prepared, x, out, timing, phase):
     _, producer_ms = phase(produce, timing)
     def consume():
         if medium_grid + workers:
-            three_tier_fused_static_consumer_kernel[(medium_grid + workers,)](
+            launch_grid = (medium_grid + workers,)
+            invoke = (three_tier_fused_static_consumer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("consumer", three_tier_fused_static_consumer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, long_rows, partial, vector.stride(0), y.stride(0),
                 GM=medium_grid, WORKERS=workers, K=cfg["block_nnz"], PARTS=parts,
@@ -1402,10 +1486,14 @@ def run_three_tier_fused_static(prepared, x, out, timing, phase):
     _, consumer_ms = phase(consume, timing)
     def finish():
         if long_grid:
-            cooperative_row_finish_kernel[(long_grid,)](
+            invoke = (cooperative_row_finish_kernel[(long_grid,)] if cache is None else
+                      cache.bind_stage("finish", cooperative_row_finish_kernel, (long_grid,)))
+            invoke(
                 long_count, long_rows, partial, view(y), y.stride(0), PARTS=parts,
                 num_warps=cfg["producer_num_warps"], **common)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + consumer_ms + finish_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms, consumer_ms=consumer_ms,
@@ -1487,7 +1575,7 @@ def three_tier_ticket_trace_kernel(A, I, P, X, COUNTS, ROWS, PARTIAL, XS, TRACE,
     tl.store(TRACE + 6 * pid + 5, work - first_work)
 
 
-def run_three_tier_ticket(prepared, x, out, timing, phase):
+def run_three_tier_ticket(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import ticket_queue_capacity
 
     cfg = prepared.config
@@ -1510,11 +1598,15 @@ def run_three_tier_ticket(prepared, x, out, timing, phase):
     (data, vector, counts, medium_rows, long_rows, partial), init_ms = phase(initialize, timing)
     long_count = counts[1:2]
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if fp64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            three_tier_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (three_tier_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", three_tier_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, long_rows, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], S=cfg["short_row_threshold"], L=cfg["long_row_threshold"],
@@ -1522,14 +1614,18 @@ def run_three_tier_ticket(prepared, x, out, timing, phase):
     _, producer_ms = phase(produce, timing)
     def medium_compute():
         if medium_grid:
-            short_rowqueue_strided_vector_kernel[(medium_grid,)](
+            invoke = (short_rowqueue_strided_vector_kernel[(medium_grid,)] if cache is None else
+                      cache.bind_stage("medium_consumer", short_rowqueue_strided_vector_kernel, (medium_grid,)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counts, medium_rows, vector.stride(0), y.stride(0), K=cfg["block_nnz"],
                 num_warps=cfg["num_warps"], **common)
     _, medium_ms = phase(medium_compute, timing)
     def long_compute():
         if workers:
-            three_tier_ticket_consumer_kernel[(workers,)](
+            invoke = (three_tier_ticket_consumer_kernel[(workers,)] if cache is None else
+                      cache.bind_stage("long_consumer", three_tier_ticket_consumer_kernel, (workers,)))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), counts,
                 long_rows, partial, vector.stride(0), WORKERS=workers, BATCH=cfg["ticket_batch"],
                 STATIC=cfg["long_schedule"] == "static", K=cfg["block_nnz"], PARTS=parts,
@@ -1537,10 +1633,14 @@ def run_three_tier_ticket(prepared, x, out, timing, phase):
     _, long_ms = phase(long_compute, timing)
     def finish():
         if long_grid:
-            cooperative_row_finish_kernel[(long_grid,)](
+            invoke = (cooperative_row_finish_kernel[(long_grid,)] if cache is None else
+                      cache.bind_stage("finish", cooperative_row_finish_kernel, (long_grid,)))
+            invoke(
                 long_count, long_rows, partial, view(y), y.stride(0), PARTS=parts,
                 num_warps=cfg["producer_num_warps"], **common)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + medium_ms + long_ms + finish_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms,
@@ -1584,7 +1684,7 @@ def longrow_grid_consumer_kernel(A, I, X, COUNTERS, JOB_SLOT, JOB_START, JOB_END
             tl.atomic_add(PARTIAL + slot, tl.sum(re, 0), sem="relaxed")
 
 
-def run_longrow_grid(prepared, x, out, timing, phase):
+def run_longrow_grid(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import longrow_queue_capacity
 
     cfg = prepared.config
@@ -1604,11 +1704,15 @@ def run_longrow_grid(prepared, x, out, timing, phase):
         return prepared.data.resolve_conj().resolve_neg(), x.resolve_conj().resolve_neg(), counters, owners, descriptors, partial
     (data, vector, counters, owners, descriptors, partial), init_ms = phase(initialize, timing)
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if dtype == torch.float64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            longrow_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (longrow_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", longrow_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counters, owners, *descriptors, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], K=cfg["short_block_nnz"], L=cfg["long_row_threshold"],
@@ -1616,16 +1720,23 @@ def run_longrow_grid(prepared, x, out, timing, phase):
     _, producer_ms = phase(produce, timing)
     def consume():
         if jobs:
-            longrow_grid_consumer_kernel[(jobs,)](
+            invoke = (longrow_grid_consumer_kernel[(jobs,)] if cache is None else
+                      cache.bind_stage("consumer", longrow_grid_consumer_kernel, (jobs,)))
+            invoke(
                 view(data), prepared.kernel_indices, view(vector), counters, *descriptors, partial,
                 vector.stride(0), K=cfg["block_nnz"], num_warps=cfg["num_warps"], **common)
     _, consumer_ms = phase(consume, timing)
     def finish():
         if capacity:
-            longrow_finish_kernel[(triton.cdiv(capacity, 128),)](
+            launch_grid = (triton.cdiv(capacity, 128),)
+            invoke = (longrow_finish_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("finish", longrow_finish_kernel, launch_grid))
+            invoke(
                 counters, owners, partial, view(y), y.stride(0), B=128, COMPLEX=complex_input,
                 num_warps=cfg["num_warps"], num_stages=1)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=init_ms,
                    compute_ms=producer_ms + consumer_ms + finish_ms if timing else None,
                    init_ms=init_ms, producer_ms=producer_ms, consumer_ms=consumer_ms, finish_ms=finish_ms,
@@ -1795,7 +1906,7 @@ def longrow_finish_kernel(COUNTERS, OWNERS, PARTIAL, Y, YS,
         tl.store(Y + yp, tl.load(PARTIAL + slot, valid, 0), valid)
 
 
-def run_longrow_queue(prepared, x, out, timing, phase):
+def run_longrow_queue(prepared, x, out, timing, phase, *, cuda_output_only=False):
     from ._spmv_csr_config import longrow_queue_capacity
 
     cfg = prepared.config
@@ -1816,11 +1927,15 @@ def run_longrow_queue(prepared, x, out, timing, phase):
         return data, vector, counters, owners, descriptors, partial
     (data, vector, counters, owners, descriptors, partial), process_ms = phase(initialize, timing)
     view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
+    cache = None if timing else getattr(prepared, "_cuda_launch", None)
     common = dict(COMPLEX=complex_input, ACC=tl.float64 if dtype == torch.float64 else tl.float32,
                   num_stages=cfg["num_stages"], enable_fp_fusion=False)
     def produce():
         if prepared.n_rows:
-            longrow_producer_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)](
+            launch_grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_program"]),)
+            invoke = (longrow_producer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("producer", longrow_producer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(y),
                 counters, owners, *descriptors, prepared.n_rows, vector.stride(0), y.stride(0),
                 R=cfg["rows_per_program"], K=cfg["short_block_nnz"],
@@ -1829,16 +1944,24 @@ def run_longrow_queue(prepared, x, out, timing, phase):
     _, fused_ms = phase(produce, timing)
     def consume():
         if capacity:
-            longrow_consumer_kernel[(cfg["worker_programs"],)](
+            launch_grid = (cfg["worker_programs"],)
+            invoke = (longrow_consumer_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("consumer", longrow_consumer_kernel, launch_grid))
+            invoke(
                 view(data), prepared.kernel_indices, view(vector), counters, *descriptors,
                 partial, vector.stride(0), K=cfg["block_nnz"], num_warps=cfg["num_warps"], **common)
     def finish():
         if capacity:
-            longrow_finish_kernel[(triton.cdiv(capacity, 128),)](
+            launch_grid = (triton.cdiv(capacity, 128),)
+            invoke = (longrow_finish_kernel[launch_grid] if cache is None else
+                      cache.bind_stage("finish", longrow_finish_kernel, launch_grid))
+            invoke(
                 counters, owners, partial, view(y), y.stride(0), B=128, COMPLEX=complex_input,
                 num_warps=cfg["num_warps"], num_stages=1)
     _, consumer_ms = phase(consume, timing)
     _, finish_ms = phase(finish, timing)
+    if cuda_output_only:
+        return y
     return y, dict(stats, process_cpu_ms=0.0, process_gpu_ms=process_ms,
                    compute_ms=(fused_ms + consumer_ms + finish_ms) if timing else None,
                    init_ms=process_ms, producer_ms=fused_ms, consumer_ms=consumer_ms, finish_ms=finish_ms,
@@ -2455,12 +2578,15 @@ def finish_kernel(
 def build_plan(prepared, config, adaptive):
     """GPU membership/segment construction; no Python row classification or cache."""
     m, device = prepared.n_rows, prepared.data.device
+    cache = getattr(prepared, "_cuda_launch", None)
     alloc = lambda n: torch.empty(n, dtype=torch.int64, device=device)
     short, mid, counts = alloc(m), alloc(m), alloc(m)
     split = config["row_split_reduce"]
     process = config["process"]
     block = process["block_size"]
-    classify_kernel[(triton.cdiv(m, block),)](
+    grid = (triton.cdiv(m, block),)
+    invoke = cache.bind_stage("classify", classify_kernel, grid) if cache else classify_kernel[grid]
+    invoke(
         prepared.kernel_indptr,
         short,
         mid,
@@ -2480,7 +2606,8 @@ def build_plan(prepared, config, adaptive):
             (sp[-1], mp[-1], prefix[-1], counts.max())
         ).tolist()
         sr, mr = alloc(ns), alloc(nm)
-        compact_rows_kernel[(triton.cdiv(m, block),)](
+        invoke = cache.bind_stage("compact", compact_rows_kernel, grid) if cache else compact_rows_kernel[grid]
+        invoke(
             short, mid, sp, mp, sr, mr, m, B=block, num_warps=process["num_warps"]
         )
     else:
@@ -2488,7 +2615,9 @@ def build_plan(prepared, config, adaptive):
         sr = mr = None
     rows, starts, lengths = alloc(total), alloc(total), alloc(total)
     if total:
-        descriptors_kernel[(triton.cdiv(total, block),)](
+        grid = (triton.cdiv(total, block),)
+        invoke = cache.bind_stage("descriptors", descriptors_kernel, grid) if cache else descriptors_kernel[grid]
+        invoke(
             prefix,
             prepared.kernel_indptr,
             rows,
@@ -2522,8 +2651,19 @@ def build_plan(prepared, config, adaptive):
     }
 
 
+def run_cuda_split(prepared, x, out, timing, phase, *, cuda_output_only=False):
+    """V2 fast path for a validated CUDA Non input. Rebuild the split plan on every call."""
+    if timing or not cuda_output_only:
+        from .spmv_csr import _execute_spmv_route
+        return _execute_spmv_route(prepared, x, out, timing)
+    plan = (build_plan(prepared, prepared.config, prepared.alg == "row_adaptive_split")
+            if prepared.n_rows else None)
+    return compute(prepared, x.resolve_conj().contiguous(), out, prepared.alg, prepared.config, plan)
+
+
 def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
     from . import _spmv_csr_config as _csr_config
+    cuda_launch = getattr(prepared, "_cuda_launch", None)
     m = prepared.n_rows
     if not m:
         return y
@@ -2537,7 +2677,9 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
         extra = {"K": config["block_nnz"]} if alg == "csr_row_static_tile" else {}
         if alg == "csr_row_scalar_tail_reduce":
             extra = dict(K=config["block_nnz"], S=config["scalar_steps"])
-        kernel[(triton.cdiv(m, config["rows_per_program"]),)](
+        grid = (triton.cdiv(m, config["rows_per_program"]),)
+        invoke = cuda_launch.bind(kernel, grid) if cuda_launch else kernel[grid]
+        invoke(
             view(prepared.data), prepared.kernel_indices, prepared.kernel_indptr,
             view(x), view(y), m, x.stride(0), y.stride(0),
             R=config["rows_per_program"], COMPLEX=complex_input, ACC=acc, **extra,
@@ -2547,11 +2689,13 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
         complex_input = prepared.data.is_complex()
         view = lambda t: torch.view_as_real(t) if complex_input else t
         acc = tl.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else tl.float32
-        row_refill_kernel[(triton.cdiv(m, config["window_rows"]),)](
+        grid = (triton.cdiv(m, config["window_rows"]),)
+        invoke = cuda_launch.bind(row_refill_kernel, grid) if cuda_launch else row_refill_kernel[grid]
+        invoke(
             view(prepared.data), prepared.kernel_indices, prepared.kernel_indptr,
             view(x), view(y), m, x.stride(0), y.stride(0),
-            config["rows_per_program"], config["lanes_per_row"], config["window_rows"],
-            complex_input, acc, num_warps=config["num_warps"],
+            R=config["rows_per_program"], V=config["lanes_per_row"], W=config["window_rows"],
+            COMPLEX=complex_input, ACC=acc, num_warps=config["num_warps"],
             num_stages=config["num_stages"], enable_fp_fusion=False)
         return y
     if alg == "csr_rowgroup_stream_reduce":
@@ -2559,10 +2703,13 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
         # Preserve component strides; reshape(-1) could copy a strided out.
         view = lambda t: torch.view_as_real(t) if complex_input else t
         acc = tl.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else tl.float32
-        rowgroup_stream_reduce_kernel[(triton.cdiv(m, config["rows_per_program"]),)](
+        grid = (triton.cdiv(m, config["rows_per_program"]),)
+        invoke = (cuda_launch.bind(rowgroup_stream_reduce_kernel, grid) if cuda_launch
+                  else rowgroup_stream_reduce_kernel[grid])
+        invoke(
             view(prepared.data), prepared.kernel_indices, prepared.kernel_indptr,
             view(x), view(y), m, x.stride(0), y.stride(0),
-            config["rows_per_program"], config["block_nnz"], complex_input, acc,
+            R=config["rows_per_program"], T=config["block_nnz"], COMPLEX=complex_input, ACC=acc,
             num_warps=config["num_warps"], num_stages=config["num_stages"], enable_fp_fusion=False)
         return y
     if _common._is_rocm_runtime() and alg == "row_tile" and prepared.rocm_nnz_plan is not None:
@@ -2593,7 +2740,9 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
     channels = 2 if complex_input else 1
     if alg == "csr_subgroup_pair_mixed":
         c = config[alg]
-        subgroup_pair_mixed_kernel[(triton.cdiv(m, c["rows_per_program"] * c["row_tiles_per_program"]),)](
+        grid = (triton.cdiv(m, c["rows_per_program"] * c["row_tiles_per_program"]),)
+        invoke = cuda_launch.bind(subgroup_pair_mixed_kernel, grid) if cuda_launch else subgroup_pair_mixed_kernel[grid]
+        invoke(
             *args, m, x.stride(0), y.stride(0), R=c["rows_per_program"], V=c["lanes_per_row"],
             GROUPS=c["row_tiles_per_program"], CHUNKS=c["prefetch_chunks"], ACC=acc,
             num_warps=c["num_warps"], num_stages=1, enable_fp_fusion=False)
@@ -2610,7 +2759,8 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
     if alg == "row_subgroup_stream":
         c = config[alg]
         grid = (triton.cdiv(m, c["rows_per_program"] * c["row_tiles_per_program"]),)
-        invoke = (hcu_launch.bind(row_subgroup_stream_kernel, grid) if hcu_launch
+        cache = hcu_launch or cuda_launch
+        invoke = (cache.bind(row_subgroup_stream_kernel, grid) if cache
                   else row_subgroup_stream_kernel[grid])
         invoke(
             *args, m, R=c["rows_per_program"], V=c["lanes_per_row"],
@@ -2632,7 +2782,11 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
             if not _common._is_rocm_runtime():
                 # Keep the pre-existing kernel for non-ROCm backends.  The
                 # real-only specialization below is tuned for DCU wavefronts.
-                row_tile_kernel[grid](
+                if cuda_launch and plan is not None:
+                    invoke = cuda_launch.bind_stage("short_rows", row_tile_kernel, grid)
+                else:
+                    invoke = cuda_launch.bind(row_tile_kernel, grid) if cuda_launch else row_tile_kernel[grid]
+                invoke(
                     *launch_args,
                     INDEXED=rows is not None,
                     R=c["rows_per_program"],
@@ -2688,7 +2842,11 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
         n = m if rows is None else rows.numel()
         c = config["row_vector"]
         if n:
-            invoke = hcu_launch.bind(row_vector_kernel, (n,)) if hcu_launch else row_vector_kernel[(n,)]
+            cache = hcu_launch or cuda_launch
+            if cuda_launch and plan is not None:
+                invoke = cuda_launch.bind_stage("mid_rows", row_vector_kernel, (n,))
+            else:
+                invoke = cache.bind(row_vector_kernel, (n,)) if cache else row_vector_kernel[(n,)]
             invoke(
                 *args,
                 prepared.kernel_indptr if rows is None else rows,
@@ -2708,7 +2866,9 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
         )
         prefix = plan["prefix"]
         if plan["total"]:
-            segment_kernel[(plan["total"],)](
+            grid = (plan["total"],)
+            invoke = cuda_launch.bind_stage("segments", segment_kernel, grid) if cuda_launch else segment_kernel[grid]
+            invoke(
                 data,
                 prepared.kernel_indices,
                 vector,
@@ -2722,9 +2882,12 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
                 num_warps=c["num_warps"],
                 enable_fp_fusion=False,
             )
-            for next_prefix, total in plan["levels"]:
+            for level, (next_prefix, total) in enumerate(plan["levels"]):
                 output = torch.empty(total * channels, dtype=acc_dtype, device=y.device)
-                reduce_level_kernel[(total,)](
+                grid = (total,)
+                invoke = (cuda_launch.bind_stage(("reduce", level), reduce_level_kernel, grid)
+                          if cuda_launch else reduce_level_kernel[grid])
+                invoke(
                     partial,
                     prefix,
                     next_prefix,
@@ -2736,7 +2899,9 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
                 )
                 partial, prefix = output, next_prefix
         finish_block = config["process"]["block_size"]
-        finish_kernel[(triton.cdiv(m, finish_block),)](
+        grid = (triton.cdiv(m, finish_block),)
+        invoke = cuda_launch.bind_stage("finish", finish_kernel, grid) if cuda_launch else finish_kernel[grid]
+        invoke(
             partial,
             prefix,
             plan["counts"],
@@ -3541,9 +3706,10 @@ def alpha_boundary_fixup(OWNER, PART, Y, M, SLOTS, YS,
         tl.store(Y + 2 * offset + 1, old_im + tl.sum(im, 0))
 
 
-def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
+def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_output_only=False):
     """AlphaSparse task families, invocation-local plans, unchanged Raw ABI."""
     from . import _spmv_csr_config as policy
+    cuda_launch = getattr(prepared, "_cuda_launch", None) if not timing else None
     cfg, alg = prepared.config, policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
     mode = policy.ALPHA_MODES.get(alg, 19)
     nnz_wave = prepared.alg == "csr_alpha_nnz_wave_raw"
@@ -3637,7 +3803,13 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
             cache = prepared._hcu_launch if hcu_output_only and which in (16, 17, 18, 22) else None
             if hcu_output_only and which == 21:
                 cache = getattr(prepared._hcu_launch, "merge_main", None)
-            invoke = cache.bind(portfolio_raw_kernel, (grid,)) if cache else portfolio_raw_kernel[(grid,)]
+            if cuda_launch:
+                if which in (16, 17, 18, 22):
+                    invoke = cuda_launch.bind(portfolio_raw_kernel, (grid,))
+                else:
+                    invoke = cuda_launch.bind_stage(("alpha", which, q), portfolio_raw_kernel, (grid,))
+            else:
+                invoke = cache.bind(portfolio_raw_kernel, (grid,)) if cache else portfolio_raw_kernel[(grid,)]
             compiled = invoke(
                 view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), target_arg,
                 target_arg if aux is None else aux, m if count is None else count, z,
@@ -3653,7 +3825,10 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
 
         if not raw:
             if z:
-                compiled = alpha_selective_tle_kernel[(triton.cdiv(z, cfg["nnz_per_warp"] * warps),)](
+                grid = (triton.cdiv(z, cfg["nnz_per_warp"] * warps),)
+                invoke = (cuda_launch.bind_stage("selective", alpha_selective_tle_kernel, grid) if cuda_launch
+                          else alpha_selective_tle_kernel[grid])
+                compiled = invoke(
                     view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
                     m, z, vector.stride(0), target.stride(0), W=warps, V=wave, Q=cfg["nnz_per_warp"],
                     STEPS=max(1, m.bit_length()), PREDICT=cfg["search_mode"] == "predictive",
@@ -3689,10 +3864,11 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                     count = min(capacity, triton.cdiv(total - first, threads) * threads)
                     slots = records * (count // threads)
                     aux = torch.empty(16 + slots * (8 + width), dtype=torch.uint8, device=x.device)
-                    # For the HCU grid variant the first batch needs no CPU
-                    # tensor creation or synchronous host-to-device header copy.
+                    # CUDA V2 and the HCU grid variants infer the first header
+                    # from gridDim.x instead of copying two integers from host.
                     # Later batches still carry their 64-bit event offset.
-                    implicit = (nnz_wave or prepared.alg == "csr_alpha_merge_grid_raw") and first == 0
+                    implicit = first == 0 and (nnz_wave or prepared.alg == "csr_alpha_merge_grid_raw"
+                                                or (cuda_output_only and cuda_launch is not None))
                     if not implicit:
                         aux[:16].view(torch.int64).copy_(torch.tensor([first, slots], dtype=torch.int64, device=x.device))
                     launch(mode, count // threads, ipt, option=int(implicit), aux=aux)
@@ -3712,7 +3888,9 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                             COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
                             B=128, num_warps=2, num_stages=1, enable_fp_fusion=False)
                     elif m:
-                        alpha_boundary_fixup[(m,)](owner, partial, view(target), m, slots, target.stride(0),
+                        invoke_fixup = (cuda_launch.bind_stage("fixup", alpha_boundary_fixup, (m,))
+                                        if cuda_launch else alpha_boundary_fixup[(m,)])
+                        invoke_fixup(owner, partial, view(target), m, slots, target.stride(0),
                             COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
                             B=128 if policy.is_hcu_caps(prepared.backend_caps) else 256,
                             num_warps=2 if policy.is_hcu_caps(prepared.backend_caps) else 4,
@@ -3737,7 +3915,7 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         if target is not y:
             y.copy_(target)
 
-    if hcu_output_only:
+    if hcu_output_only or cuda_output_only:
         compute()
         return y
     _, compute_ms = phase(compute, timing)
@@ -3771,7 +3949,8 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         validation="hardware_unverified")
 
 
-def run_portfolio(prepared, x, out, timing, phase):
+def run_portfolio(prepared, x, out, timing, phase, *, cuda_output_only=False):
+    cuda_launch = getattr(prepared, "_cuda_launch", None) if not timing else None
     alg, cfg = prepared.alg, prepared.config
     atomic = alg == "csr_cursor_stream_atomic"
     complex_input = prepared.data.is_complex()
@@ -3796,7 +3975,9 @@ def run_portfolio(prepared, x, out, timing, phase):
             if prepared.n_rows:
                 view = lambda tensor: torch.view_as_real(tensor) if complex_input else tensor
                 with _portfolio_stage("launch"):
-                    kernel = portfolio_storage_layout_kernel[(triton.cdiv(prepared.n_rows, cfg["rows_per_group"]),)](
+                    grid = (triton.cdiv(prepared.n_rows, cfg["rows_per_group"]),)
+                    invoke = cuda_launch.bind(portfolio_storage_layout_kernel, grid) if cuda_launch else portfolio_storage_layout_kernel[grid]
+                    kernel = invoke(
                         view(data), prepared.kernel_indices, prepared.kernel_indptr, view(vector), view(target),
                         prepared.n_rows, vector.stride(0), target.stride(0),
                         R=cfg["rows_per_group"], V=cfg["lanes_per_row"], E=cfg["elements_per_lane"],
@@ -3807,13 +3988,16 @@ def run_portfolio(prepared, x, out, timing, phase):
         elif alg in ("csr_warp_private_reduce", "csr_cursor_stream_atomic"):
             launch_w1_raw(prepared.raw_function, data, prepared.kernel_indices, prepared.kernel_indptr,
                 vector, target, mode="csr_stream" if atomic else "csr_warp",
-                n_rows=prepared.n_rows, nnz=data.numel(), config=cfg)
+                n_rows=prepared.n_rows, nnz=data.numel(), config=cfg, cuda_launch=cuda_launch)
         else:
             raise ValueError(f"unrouted portfolio algorithm {alg}")
         if target is not y:
             with _portfolio_stage("output_conversion"):
                 y.copy_(target)
 
+    if cuda_output_only:
+        compute()
+        return y
     _, compute_ms = phase(compute, timing)
     return y, dict(process_cpu_ms=0.0, process_gpu_ms=0.0 if timing else None, compute_ms=compute_ms,
         execution_indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
@@ -3831,8 +4015,9 @@ def run_portfolio(prepared, x, out, timing, phase):
         flush_mode=cfg.get("flush_mode"), kernel_boundary="prepared_run_compute")
 
 
-def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
+def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_output_only=False):
     from . import _spmv_csr_config as policy
+    cuda_launch = getattr(prepared, "_cuda_launch", None) if not timing else None
     alg, cfg = policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg), prepared.config
     atomic = alg in policy.ABC_ATOMIC_ALGORITHMS
     complex_input = prepared.data.is_complex()
@@ -3859,7 +4044,9 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
             target.zero_()
         if m and (z or not atomic):
             if alg == "csr_aligned_vector_reduce":
-                abc_aligned_vector_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"], D=cfg["alignment_nnz"], **launch)
+                invoke = (cuda_launch.bind(abc_aligned_vector_kernel, (m,)) if cuda_launch
+                          else abc_aligned_vector_kernel[(m,)])
+                invoke(*args, m, xs, ys, K=cfg["block_nnz"], D=cfg["alignment_nnz"], **launch)
             elif (alg == "csr_rowwindow_smem_reduce" and policy.is_hcu_caps(prepared.backend_caps)
                   and prepared.compiler_environment.get("hcu_single_window")):
                 rows = prepared.compiler_environment.get("hcu_wave_rows", cfg["rows_per_group"])
@@ -3870,25 +4057,37 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
                 (cache.bind(abc_hcu_rowwindow_single_kernel, grid) if cache else abc_hcu_rowwindow_single_kernel[grid])(
                     *args, m, xs, ys, T=cfg["block_nnz"], R=rows, V=cfg["lanes_per_row"], **launch)
             elif alg == "csr_rowwindow_smem_reduce":
-                abc_rowwindow_smem_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
+                grid = (triton.cdiv(m, cfg["rows_per_group"]),)
+                invoke = cuda_launch.bind(abc_rowwindow_smem_kernel, grid) if cuda_launch else abc_rowwindow_smem_kernel[grid]
+                invoke(
                     *args, m, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
             elif alg == "csr_flat_smem_atomic":
-                abc_flat_smem_kernel[(triton.cdiv(z, cfg["block_nnz"]),)](
+                grid = (triton.cdiv(z, cfg["block_nnz"]),)
+                invoke = cuda_launch.bind_stage("flat", abc_flat_smem_kernel, grid) if cuda_launch else abc_flat_smem_kernel[grid]
+                invoke(
                     *args, m, z, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
             elif alg == "csr_merge_classified_atomic":
                 q = cfg["strips_per_program"] * cfg["events_per_strip"]
-                abc_merge_classified_kernel[(triton.cdiv(m + z, q),)](*args, m, z, xs, ys,
+                grid = (triton.cdiv(m + z, q),)
+                invoke = (cuda_launch.bind_stage("classified", abc_merge_classified_kernel, grid) if cuda_launch
+                          else abc_merge_classified_kernel[grid])
+                invoke(*args, m, z, xs, ys,
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"],
                     HCU_FRAGMENT_ATOMICS=(policy.is_hcu_caps(prepared.backend_caps)
                                           and cfg["hcu_fragment_merge"] == "strip_atomics"),
                     ATOMIC_SCOPE=cfg.get("hcu_atomic_scope", "gpu"), **launch)
             elif alg == "csr_merge_smem_atomic":
                 q = cfg["strips_per_program"] * cfg["events_per_strip"]
-                abc_merge_smem_kernel[(triton.cdiv(m + z, q),)](*args, m, z, xs, ys,
+                grid = (triton.cdiv(m + z, q),)
+                invoke = (cuda_launch.bind_stage("merge", abc_merge_smem_kernel, grid) if cuda_launch
+                          else abc_merge_smem_kernel[grid])
+                invoke(*args, m, z, xs, ys,
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"],
                     ATOMIC_SCOPE=cfg.get("hcu_atomic_scope", "gpu"), **launch)
             elif alg == "csr_vector_layout_reduce":
-                abc_vector_layout_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"],
+                invoke = (cuda_launch.bind(abc_vector_layout_kernel, (m,)) if cuda_launch
+                          else abc_vector_layout_kernel[(m,)])
+                invoke(*args, m, xs, ys, K=cfg["block_nnz"],
                     EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout, **launch)
             elif (prepared.alg == "csr_row_register_tle"
                   and prepared.compiler_environment.get("hcu_register_tile")):
@@ -3900,7 +4099,9 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
                        LAYOUT=prepared.thread_layout, ACC=tl.float64 if component == torch.float64 else tl.float32,
                        num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
             elif alg == "csr_static_layout_reduce":
-                abc_static_layout_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
+                grid = (triton.cdiv(m, cfg["rows_per_group"]),)
+                invoke = cuda_launch.bind(abc_static_layout_kernel, grid) if cuda_launch else abc_static_layout_kernel[grid]
+                invoke(
                     *args, m, xs, ys, R=cfg["rows_per_group"], V=cfg["lanes_per_row"],
                     EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout, **launch)
             else:
@@ -3908,7 +4109,7 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
         if target is not y:
             y.copy_(target)
 
-    if hcu_output_only:
+    if hcu_output_only or cuda_output_only:
         compute()
         return y
     _, compute_ms = phase(compute, timing)

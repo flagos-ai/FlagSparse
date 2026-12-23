@@ -75,6 +75,7 @@ SPMV_CSR_NEW_ALGORITHMS = (
 )
 SPMV_CSR_SUPPORTED_ALGORITHMS = _csr_config.ALGORITHMS
 _HCU_CSR_ENABLED = False
+_CUDA_CSR_ENABLED = not _is_rocm_runtime() and _backend_name() == "cuda"
 if _is_rocm_runtime():
     from ._hcu import is_hcu_runtime as _is_hcu_runtime
     _HCU_CSR_ENABLED = _is_hcu_runtime()
@@ -177,7 +178,9 @@ class PreparedCsrSpmv:
         "compiler_environment",
         "thread_layout",
         "raw_function",
-    ) + (("rocm_nnz_plan",) if _is_rocm_runtime() else ()) + (("_hcu_launch",) if _HCU_CSR_ENABLED else ())
+    ) + (("rocm_nnz_plan",) if _is_rocm_runtime() else ()) + (("_hcu_launch",) if _HCU_CSR_ENABLED else ()) + (
+        ("_cuda_launch", "_cuda_launch_status") if _CUDA_CSR_ENABLED else ()
+    )
 
     def __init__(
         self,
@@ -234,6 +237,9 @@ class PreparedCsrSpmv:
         self.compiler_environment = {}
         self.thread_layout = None
         self.raw_function = None
+        if _CUDA_CSR_ENABLED:
+            self._cuda_launch = None
+            self._cuda_launch_status = ("jit", "")
         if _HCU_CSR_ENABLED:
             from ._spmv_hcu_launch import new_launcher
             self._hcu_launch = new_launcher()
@@ -860,6 +866,7 @@ def _build_spmv_opt_runtime_buckets(prepared):
 
 def _triton_spmv_csr_impl_opt_prepared(prepared, x, opt_buckets=None, out=None):
     # First bucket includes nnz==0 rows; every row gets exactly one store.
+    cache = getattr(prepared, "_cuda_launch", None)
     dtype = prepared.data.dtype
     y = (
         out
@@ -879,10 +886,12 @@ def _triton_spmv_csr_impl_opt_prepared(prepared, x, opt_buckets=None, out=None):
         )
         acc = tl.float64 if dtype == torch.complex128 else tl.float32
         data_in, x_in, y_out = view(prepared.data), view(x), view(y)
-        for bucket in opt_buckets:
+        for index, bucket in enumerate(opt_buckets):
             rows = bucket["rows"]
             batch = max(1, int(bucket.get("batch_rows", 1)))
-            bucket_rows_kernel[(triton.cdiv(rows.numel(), batch),)](
+            grid = (triton.cdiv(rows.numel(), batch),)
+            invoke = cache.bind_stage(("bucket", index), bucket_rows_kernel, grid) if cache else bucket_rows_kernel[grid]
+            invoke(
                 data_in,
                 prepared.kernel_indices,
                 prepared.kernel_indptr,
@@ -904,14 +913,15 @@ def _triton_spmv_csr_impl_opt_prepared(prepared, x, opt_buckets=None, out=None):
     vec_f64 = _spmv_csr_vector_rows_f64
     bat_f32 = _spmv_csr_batched_short_f32
     bat_f64 = _spmv_csr_batched_short_f64
-    for bucket in opt_buckets:
+    for index, bucket in enumerate(opt_buckets):
         rows = bucket["rows"]
         br = max(1, int(bucket.get("batch_rows", 1)))
         n_r = rows.numel()
         if br > 1:
             kernel = bat_f64 if y.dtype == torch.float64 else bat_f32
             grid = (triton.cdiv(n_r, br),)
-            kernel[grid](
+            invoke = cache.bind_stage(("bucket", index), kernel, grid) if cache else kernel[grid]
+            invoke(
                 prepared.data,
                 prepared.kernel_indices,
                 prepared.kernel_indptr,
@@ -928,7 +938,8 @@ def _triton_spmv_csr_impl_opt_prepared(prepared, x, opt_buckets=None, out=None):
         else:
             kernel = vec_f64 if y.dtype == torch.float64 else vec_f32
             grid = (n_r,)
-            kernel[grid](
+            invoke = cache.bind_stage(("bucket", index), kernel, grid) if cache else kernel[grid]
+            invoke(
                 prepared.data,
                 prepared.kernel_indices,
                 prepared.kernel_indptr,
@@ -1156,6 +1167,11 @@ def prepare_spmv_csr(
             from . import _spmv_csr_transpose
             prepared.non_gather_plan = _spmv_csr_transpose.make_plan(
                 kernel_indices, kernel_indptr, None, n_rows)
+        if _CUDA_CSR_ENABLED and prepared.backend_caps.backend == "cuda":
+            mode = os.environ.get("FLAGSPARSE_CUDA_CSR_LAUNCH", "jit")
+            if mode != "jit":
+                from ._spmv_cuda_launch import set_launch_mode
+                set_launch_mode(prepared, mode)
     return remember_registered_inputs(prepared, original_inputs)
 
 
@@ -1277,7 +1293,9 @@ def _triton_spmv_csr_impl_rowpar(prepared, x, compute_dtype, out=None):
     grid = (prepared.n_rows,)
     if not _is_complex_dtype(compute_dtype):
         y_out = y
-        _spmv_csr_real_kernel[grid](
+        cache = getattr(prepared, "_cuda_launch", None)
+        invoke = cache.bind_stage("rowpar", _spmv_csr_real_kernel, grid) if cache else _spmv_csr_real_kernel[grid]
+        invoke(
             data_in,
             kernel_indices,
             kernel_indptr,
@@ -1393,8 +1411,12 @@ def _triton_spmv_csr_impl_prepared(prepared, x, out=None, *, hcu_launch=None):
             steps = max(1, (prepared.n_rows + 1).bit_length())
             BLOCK = 256
             grid = ((nnz + BLOCK - 1) // BLOCK,)
-            invoke = (hcu_launch.bind(_spmv_csr_segbin_kernel, grid) if hcu_launch is not None
-                      else _spmv_csr_segbin_kernel[grid])
+            cache = getattr(prepared, "_cuda_launch", None)
+            if cache:
+                invoke = cache.bind_stage("segbin", _spmv_csr_segbin_kernel, grid)
+            else:
+                invoke = (hcu_launch.bind(_spmv_csr_segbin_kernel, grid) if hcu_launch is not None
+                          else _spmv_csr_segbin_kernel[grid])
             invoke(
                 prepared.data,
                 prepared.kernel_indices,
@@ -2253,6 +2275,14 @@ def flagsparse_spmv_csr_run(
     timing adds diagnostics from a separate run. It never changes ms = cpu + gpu.
     No segmented execution plan is retained between calls.
     """
+    if (_CUDA_CSR_ENABLED and type(prepared) is PreparedCsrSpmv
+            and getattr(prepared, "_cuda_launch", None) is not None and prepared._cuda_launch.mode == "v2"
+            and not (timing or return_time or return_meta)
+            and alg is None and config is None and op is None and out_dtype is None and out is not None):
+        from . import _spmv_csr_kernels
+        result = prepared._cuda_launch.run(prepared, x, out, _spmv_csr_kernels)
+        if result is not None:
+            return result
     from .mixed_spmx import validate_registered_output_alias
     validate_registered_output_alias(prepared, x, out)
     if not isinstance(prepared, PreparedCsrSpmv):

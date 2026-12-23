@@ -128,7 +128,7 @@ def event_benchmark(fn, warmup, iters, *, samples_out=None):
     return value, _filtered_avg_ms(samples)
 
 
-def cuda_submission_ms(fn, iters):
+def cuda_submission_ms(fn, iters, *, samples_out=None):
     """Warm host call latency, including any blocking inside fn, outside formal events.
 
     Start each call on a drained device. The final wait is deliberately outside
@@ -143,6 +143,8 @@ def cuda_submission_ms(fn, iters):
         fn()
         samples.append((perf_counter_ns() - start) / 1e6)
     common._ACCEL.synchronize()
+    if samples_out is not None:
+        samples_out.extend(samples)
     return _filtered_avg_ms(samples)
 
 
@@ -199,6 +201,15 @@ def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out
         value, gpu_ms = event_benchmark(
             timed_op, warmup, iters, samples_out=samples_out
         )
+        if cuda_public:
+            # Counts include first call and warmup. Neither the independent
+            # diagnostic call nor host sampling should affect this snapshot.
+            from ._spmv_cuda_launch import launch_stats
+            counts = launch_stats(prepared)
+            if (counts["cuda_launch_mode"] != "jit" and not counts["cuda_launch_hits"]
+                    and not counts["cuda_stage_hits"] and not counts["cuda_prebound_hits"]
+                    and not counts["cuda_launch_reason"]):
+                counts["cuda_launch_reason"] = "no cached launches observed"
         # HCU diagnostics use the generic path. Don't let that path overwrite
         # the public fast-path result before the caller checks correctness.
         diagnostics_out = out
@@ -211,8 +222,18 @@ def measure_route(prepared, x, warmup=10, iters=50, timing=False, *, samples_out
         meta["ms"] = meta["process_cpu_ms"] + gpu_ms
         meta["op_total_ms"] = meta["ms"]
         if cuda_public:
-            meta["host_submit_ms"] = cuda_submission_ms(
-                lambda: flagsparse_spmv_csr_run(prepared, x, out=diagnostics_out), iters)
+            meta.update(counts)
+
+            def submit():
+                return flagsparse_spmv_csr_run(prepared, x, out=diagnostics_out)
+
+            if counts["cuda_launch_mode"] != "jit":
+                # The diagnostics output has a different address, so warm its
+                # cached binding before sampling steady-state host latency.
+                submit()
+            host_samples = []
+            meta["host_submit_ms"] = cuda_submission_ms(submit, iters, samples_out=host_samples)
+            meta["host_submit_samples_ms"] = host_samples
         return value, meta
 
 

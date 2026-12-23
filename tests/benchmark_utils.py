@@ -1059,6 +1059,52 @@ HCU_CSR_SAMPLE_FIELDS = ("sample_count", "sample_kept", "sample_min_ms", "sample
                          "sample_max_ms", "sample_cv")
 
 
+CUDA_CSR_LAUNCH_FIELDS = ("cuda_launch_mode", "cuda_launch_hits", "cuda_launch_misses",
+                          "cuda_prebound_hits", "cuda_stage_hits", "cuda_launch_fallbacks", "cuda_launch_reason")
+CUDA_CSR_PUBLIC_FIELDS = CUDA_CSR_LAUNCH_FIELDS + (
+    "raw_speedup_vs_vendor", "strict_speedup_vs_vendor", "comparison_reason",
+    "vendor_cuda_samples_ms", "host_submit_samples_ms", "vendor_host_submit_samples_ms",
+    "input_seed", "rhs_source_dtype", "rhs_fingerprint",
+)
+
+
+def cuda_csr_comparison(row):
+    """Separate timed pairs, validated input/output pairs, and matching accumulators."""
+    from tests.utils import finite_speedup
+
+    raw = finite_speedup(row.get("vendor_ms"), row.get("ms"))
+    verified = row.get("status") == row.get("vendor_status") == "PASS" and raw is not None
+    strict = verified and row.get("compute_dtype") and row["compute_dtype"] == row.get("vendor_compute_dtype")
+    return dict(raw_speedup_vs_vendor=raw, speedup_vs_vendor=raw if verified else None,
+                strict_speedup_vs_vendor=raw if strict else None,
+                comparison_reason="" if strict else ("compute dtype mismatch" if verified else "missing validated pair"))
+
+
+def _cuda_csr_internal_control(run, prepared, rhs, target_dtype, golden, tolerances, warmup, iters):
+    """The pre-12.23 mixed API allocated out per call and measured after public validation."""
+    from tests.utils import paired_timing_summary, tensor_accuracy_metrics
+
+    diagnostic = dict(legacy_internal_boundary="internal_event_after_public_validation",
+                      legacy_internal_output_reused=False)
+    try:
+        kwargs = dict(out_dtype=target_dtype, return_time=True, return_meta=True)
+        for _ in range(1 + warmup):
+            run(prepared, rhs, **kwargs)
+        gpu, cpu = [], []
+        for _ in range(iters):
+            value, elapsed, meta = run(prepared, rhs, **kwargs)
+            gpu.append(float(meta.get("gpu_ms", elapsed)))
+            cpu.append(float(meta.get("process_cpu_ms", 0.0)))
+        metrics = tensor_accuracy_metrics(value, golden, *tolerances)
+        diagnostic.update(legacy_internal_ms=paired_timing_summary(cpu, gpu)["ms"],
+                          legacy_internal_samples_ms=dict(cpu_ms=cpu, gpu_ms=gpu),
+                          legacy_internal_status="PASS" if metrics["passed"] else "FAIL",
+                          legacy_internal_max_error=metrics["max_error"])
+    except Exception as exc:
+        diagnostic.update(legacy_internal_status="ERROR", legacy_internal_reason=str(exc))
+    return diagnostic
+
+
 HCU_CSR_LAUNCH_FIELDS = ("hcu_compiled_enabled", "hcu_compiled_hits", "hcu_jit_misses",
                          "hcu_prebound_enabled", "hcu_prebound_hits", "hcu_merge_main_hits",
                          "hcu_merge_fixup_hits", "hcu_merge_main_misses", "hcu_merge_fixup_misses",
@@ -1223,6 +1269,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     run = getattr(module, "flagsparse_" + operator + "_run")
     backend, device = _backend_name(), accelerator_device()
     cuda_public = getattr(args, "cuda_csr_public", False)
+    cuda_rhs_seed = getattr(args, "cuda_csr_rhs_seed", None)
     if cuda_public:
         if operator != "spmv_csr" or backend != "cuda":
             parser.error("--cuda-csr-public requires CUDA CSR SpMV")
@@ -1286,6 +1333,11 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
         fields += CSR_EXPERIMENT_FIELDS
         if cuda_public:
             fields += ["host_submit_ms", "vendor_host_submit_ms", "vendor_binding"]
+            fields.extend(CUDA_CSR_PUBLIC_FIELDS)
+            if metrics_enabled:
+                fields += ["legacy_internal_ms", "legacy_internal_boundary", "legacy_internal_output_reused",
+                           "legacy_internal_samples_ms", "legacy_internal_status", "legacy_internal_reason",
+                           "legacy_internal_max_error"]
             fields.extend("vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS)
         if hcu_csr:
             fields += ["raw_speedup_vs_vendor", "comparison_reason"]
@@ -1432,14 +1484,19 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                 context.update(op_a=op, op_b=op_b, layout=layout, dense_cols=ncols)
                 progress("reference_and_rhs", context)
                 inner = shape[1] if op == "non" else shape[0]
-                generator = torch.Generator().manual_seed(2026)
-                effective = torch.randn((inner, ncols) if matrix else (inner,), generator=generator).to(rhs_dtype)
+                if cuda_public and cuda_rhs_seed is not None:
+                    generator = torch.Generator(device="cpu").manual_seed(cuda_rhs_seed)
+                    effective = torch.randn(inner, generator=generator, dtype=torch.float64).to(rhs_dtype)
+                else:
+                    generator = torch.Generator().manual_seed(2026)
+                    effective = torch.randn((inner, ncols) if matrix else (inner,), generator=generator).to(rhs_dtype)
                 if diagnostic == "ones_fanin":
                     effective = torch.ones((inner, ncols), dtype=rhs_dtype)
                 elif diagnostic == "rectangular":
                     effective = ((torch.arange(inner * ncols).reshape(inner, ncols) % 17 - 8) / 8).to(rhs_dtype)
                 rhs_fingerprint = None
-                if metrics_enabled:
+                if metrics_enabled or cuda_public:
+                    import hashlib
                     rhs_fingerprint = hashlib.sha256(effective.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
                 golden = (host if op == "non" else host.T) @ effective.double().numpy()
                 rhs = (effective.T if matrix and op_b != "non" else effective).to(device)
@@ -1486,6 +1543,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 row["coo_structure"] = coo_structure
                             if csc_structure is not None:
                                 row["csc_structure"] = csc_structure
+                        if cuda_public:
+                            row.update(input_seed=cuda_rhs_seed if cuda_rhs_seed is not None else 2026,
+                                       rhs_source_dtype="float64" if cuda_rhs_seed is not None else str(torch.get_default_dtype()).removeprefix("torch."),
+                                       rhs_fingerprint=rhs_fingerprint)
                         try:
                             if operator == "spmv_csr" and alg != "auto":
                                 spec = module.get_spmv_csr_algorithm_spec(alg)
@@ -1520,7 +1581,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 cpu = [meta["process_cpu_ms"]] * len(gpu)
                                 row.update(gpu_ms=meta["gpu_ms"], process_cpu_ms=meta["process_cpu_ms"],
                                            sample_rule="median +/-10% filtered mean", compute_dtype=meta["compute_dtype"],
-                                           host_submit_ms=meta["host_submit_ms"])
+                                           host_submit_ms=meta["host_submit_ms"],
+                                           host_submit_samples_ms=meta.pop("host_submit_samples_ms", []))
+                                row.update({key: meta.get(key) for key in CUDA_CSR_LAUNCH_FIELDS})
                             elif hcu_csr:
                                 size = prepared.n_cols if prepared.transpose else prepared.n_rows
                                 public_out = torch.empty(size, dtype=output_dtype, device=rhs.device)
@@ -1553,7 +1616,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                            sample_rule="median +/-10% filtered mean", compute_dtype=meta["compute_dtype"])
                                 row.update({k: meta.get(k) for k in module._csr_config.HCU_VARIANT_FIELDS})
                                 row.update(hcu_csr_launch_counts(prepared))
-                            if getattr(args, "task_diagnostics", False):
+                            if cuda_public:
+                                # The separate diagnostic CPU value is not a CPU sample per event.
+                                row["timing_samples"] = dict(gpu_ms=gpu)
+                            elif getattr(args, "task_diagnostics", False):
                                 row["timing_samples"] = dict(cpu_ms=cpu, gpu_ms=gpu)
                             row["ms"] = row["gpu_ms"] + row["process_cpu_ms"]
                             if metrics_enabled:
@@ -1588,7 +1654,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                     wall_samples.append((time.perf_counter() - started) * 1000.0)
                                     del wall_result
                                 row["prepared_run_ms"] = filtered_avg_ms(wall_samples)
-                                if getattr(args, "task_diagnostics", False):
+                                if cuda_public or getattr(args, "task_diagnostics", False):
                                     row["wall_samples"] = wall_samples
                                 row["prepared_run_time_basis"] = "synchronized_wall_run_without_internal_timing"
                                 wall_ms = row["prepared_run_ms"]
@@ -1607,6 +1673,10 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                        output_nonfinite=int((~torch.isfinite(result)).sum()))
                             if any(row[key] for key in ("input_nonfinite", "rhs_nonfinite", "reference_nonfinite", "output_nonfinite")):
                                 row.update(status="FAIL", reason="non-finite input/reference/output; see finite-count columns")
+                            if cuda_public and metrics_enabled and row.get("cuda_launch_mode") == "jit":
+                                row.update(_cuda_csr_internal_control(
+                                    run, prepared, rhs, output_dtype, torch.as_tensor(golden).to(output_dtype),
+                                    close_tolerances(output_dtype), args.warmup, args.iters))
                             if args.timing:
                                 progress("phase_diagnostics", row)
                                 if cuda_public:
@@ -1685,13 +1755,13 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                             timeout=args.vendor_timeout)
                                         vendor_results[vendor_key] = vendor_result
                                     row.update({key: value for key, value in vendor_result.items() if key.startswith("vendor_")})
-                                    row["speedup_vs_vendor"] = finite_speedup(row.get("vendor_ms"), row.get("ms"))
                                     if cuda_public:
                                         row["vendor_binding"] = "isolated_c_api"
-                                        if row.get("vendor_status") != "PASS":
-                                            row["speedup_vs_vendor"] = None
-                                    if hcu_csr:
+                                        row.update(cuda_csr_comparison(row))
+                                    elif hcu_csr:
                                         row.update(hcu_csr_comparison(row))
+                                    else:
+                                        row["speedup_vs_vendor"] = finite_speedup(row.get("vendor_ms"), row.get("ms"))
                                     _write_benchmark_state(checkpoint, dict(row, checkpoint_state="vendor_completed"))
                                     emit(row)
                                     emitted = True

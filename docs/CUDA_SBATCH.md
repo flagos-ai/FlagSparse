@@ -2,6 +2,48 @@
 
 ## 已分配 A800 计算节点上的 CSR SpMV non 全测
 
+在计算节点宿主机的项目根目录执行以下命令。脚本自动加载容器、LLVM 和 vpy。
+
+```bash
+bash tools/run_cuda_csr_non.sh full
+```
+
+本轮使用实数 CSR、non 和 int32 索引。结果集中保存在
+`slurm_results/csr-non-*-full.*/`。查看顶层 `status.tsv` 可确认各阶段的退出码，
+子目录保留 `launch.log` 和 `data/`。任一阶段失败时仍继续收集后续对照和轨迹，
+最后返回非零。具体原因以各阶段的日志、数值状态和覆盖率为准。
+
+1. `check` 检查 731 个用例。新增的 357 个用例覆盖 51 个算法 × 7 种精度。
+   每个用例检查 V1 和 V2 的重复调用、缓存命中、输入输出地址更换和跨流执行。
+2. `regular` 顺序为 JIT、V1、V2，`mixed` 顺序相反。所有模式都运行全部算法，
+   包括 12 个 TLE Raw。以种子 2026 在 CPU 上生成 FP64 向量，再转成所需精度。
+   每种模式在相同计时范围内单独测试 FlagSparse 和 cuSPARSE C API。
+3. `dispatch` 对 ecology1、neos3、pkustk13、Stanford、wiki-Talk、mip1、
+   filter3D、wave、cage12、net150 逐一执行 7 种精度。先在同一进程中轮换三种
+   启动模式，再用独立进程执行 Nsight Systems，每组记录 12 次调用。
+   `--timeout 3600` 限制每个子进程的运行时间。容器需要可执行的 `nsys`。
+
+### 启动模式和结果解读
+
+- 默认启用原始 JIT。单独测试时可在命令前设置
+  `FLAGSPARSE_CUDA_CSR_LAUNCH=v1` 或 `FLAGSPARSE_CUDA_CSR_LAUNCH=v2`。
+  V1 缓存各阶段编译后的启动器。V2 在复用输出的公开调用中进一步减少分派，
+  为 21 个固定单核路径预绑定参数，其余 30 个按阶段复用。涉及工作队列、部分和、
+  分桶等临时数据的路径仍逐次分配和计算。只在 CUDA Triton 3.6 的适用路径启用。
+- `results.csv` 中的 `cuda_launch_mode` 记录请求模式。查看 `cuda_prebound_hits`、
+  `cuda_stage_hits`、`cuda_launch_hits`、`cuda_launch_fallbacks` 和 `cuda_launch_reason`
+  确认实际执行路径。统计包含首次调用、预热和正式 Event 采样，排除独立的诊断过程。
+- `speedup_vs_vendor` 要求双方数值均通过，`strict_speedup_vs_vendor` 还要求计算精度一致。
+  `raw_speedup_vs_vendor` 可包含数值失败的计时，仅供诊断。原生不支持的组合保留 SKIP。
+  `cupy_fp64_ms` 和 `legacy_internal_ms` 分别给出旧版 CuPy FP64 和 mixed JIT 内层计时对照。
+- `dispatch` 的 `data/timer_controls.csv` 记录同一 cuSPARSE 计划在两种同步方式下的前后对照，
+  以及 mixed JIT 的内外层计时与输出分配对照。`timings.csv` 是未开启 profiler 的耗时，
+  `dispatch.csv` 是逐次轨迹，`overview.csv` 汇总两者。用 `host_sync_count`、
+  `host_sync_us` 和 `h2d_16b_count` 检查同步及 16 字节主机到设备复制。
+  轨迹可能改变时序，正式加速比使用未开启 profiler 的样本。
+
+### 单独运行
+
 在项目根目录用 Bash 依次执行。每条命令直接使用当前计算节点的 GPU，
 自动进入容器并检查 FlagTree。各阶段在 `slurm_results/csr-non-*` 下使用独立目录，
 保留 `launch.log` 和 `data/`。同一张卡上请串行运行。

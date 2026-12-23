@@ -127,6 +127,8 @@ def parser():
     p.add_argument("--cuda-csr-public", action="store_true",
                    help="CUDA only: time public prepared launches with reusable outputs and "
                         "the cuSPARSE Generic API, and separately sample host call latency")
+    p.add_argument("--cuda-csr-rhs-seed", type=int,
+                   help="CUDA public CSR only: draw a common CPU FP64 RHS before rounding to the input dtype")
     p.add_argument(
         "--no-vendor", "--no-cusparse", dest="no_vendor", action="store_true"
     )
@@ -221,6 +223,18 @@ def _csr_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, ato
     vendor.update(vendor_backend="cusparse" if cuda else "hipsparse", vendor_binding="isolated_c_api")
     if vendor.get("vendor_status") not in ("PASS", "FAIL"):
         vendor["vendor_ms"] = None
+    if cuda and op == "non" and data.dtype == torch.float64:
+        # The CuPy reference is deliberately isolated from both timed implementations.
+        # Its unavailability or failure must not replace the native cuSPARSE result.
+        try:
+            control = benchmark_isolated(dict(payload, cuda_cupy_fp64_control=True),
+                                         log_prefix=logs / f"case_{case_id:06d}_cupy", timeout=args.vendor_timeout)
+            if control.get("vendor_status") in ("PASS", "FAIL") and control.get("vendor_backend") != "cupy_cusparse":
+                control = dict(vendor_status="SKIP", vendor_reason="CuPy control unavailable")
+        except Exception as exc:
+            control = dict(vendor_status="ERROR", vendor_reason=str(exc))
+        for key in ("ms", "status", "reason", "max_error", "alg", "stdout", "stderr"):
+            vendor["cupy_fp64_" + key] = control.get("vendor_" + key)
     return vendor
 
 
@@ -229,6 +243,8 @@ def main(argv=None):
     from benchmark_utils import add_type_combo_arguments, run_type_combo_benchmark
     add_type_combo_arguments(p)
     args = p.parse_args(argv)
+    if args.cuda_csr_rhs_seed is not None and not args.cuda_csr_public:
+        p.error("--cuda-csr-rhs-seed requires --cuda-csr-public")
     if run_type_combo_benchmark("spmv_csr", args, p, argv):
         return
     args.alg = args.alg.strip()
@@ -310,6 +326,8 @@ def main(argv=None):
     print(json.dumps(environment, ensure_ascii=False))
     if args.cuda_csr_public:
         print("Public prepared run, reused output, outer events. host_submit_ms is a separate, overlapping measurement.")
+        if not args.no_vendor:
+            print("FP64 non also records a separate historical CuPy CSR matvec when available.")
     print(
         "Native CSR SpMV; Ref=CPU FP64/complex128 (correctness only). ms=process_cpu_ms+gpu_ms; phase diagnostics run separately. Vendor=N/A when native same-device CSR is unavailable."
     )
@@ -367,9 +385,12 @@ def main(argv=None):
     hcu_samples = False
     if args.cuda_csr_public:
         from tests.utils import benchmark_sample_summary
-        from benchmark_utils import HCU_CSR_SAMPLE_FIELDS
+        from benchmark_utils import HCU_CSR_SAMPLE_FIELDS, CUDA_CSR_PUBLIC_FIELDS, cuda_csr_comparison
         fields += ["host_submit_ms", "vendor_host_submit_ms", "vendor_binding", "vendor_version",
-                   "vendor_compute_dtype", "vendor_error_stage", "vendor_stdout", "vendor_stderr"]
+                   "vendor_compute_dtype", "vendor_error_stage", "vendor_stdout", "vendor_stderr",
+                   "cupy_fp64_ms", "cupy_fp64_status", "cupy_fp64_reason", "cupy_fp64_max_error",
+                   "cupy_fp64_alg", "cupy_fp64_stdout", "cupy_fp64_stderr"]
+        fields.extend(CUDA_CSR_PUBLIC_FIELDS)
         fields.extend(HCU_CSR_SAMPLE_FIELDS)
         fields.extend("vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS)
     if common._is_rocm_runtime():
@@ -488,8 +509,16 @@ def main(argv=None):
                                 inner = shape[1] if op == "non" else shape[0]
                                 identity = f"{Path(str(name)).name}:{shape}:{dtype_name}:{op}"
                                 seed = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "little") % (2**63 - 1)
+                                source_dtype = dtype
+                                if args.cuda_csr_rhs_seed is not None:
+                                    seed, source_dtype = args.cuda_csr_rhs_seed, torch.float64
                                 generator = torch.Generator(device="cpu").manual_seed(seed)
-                                x = torch.randn(inner, dtype=dtype, generator=generator).to(device)
+                                x = torch.randn(inner, dtype=source_dtype, generator=generator)
+                                if args.cuda_csr_public:
+                                    x = x.to(dtype)
+                                    base.update(input_seed=seed, rhs_source_dtype=str(source_dtype).removeprefix("torch."),
+                                                rhs_fingerprint=hashlib.sha256(x.view(torch.uint8).numpy().tobytes()).hexdigest())
+                                x = x.to(device)
                                 ref = golden_csr(data, ci, rp, x, shape, op)
                                 rtol, atol = close_tolerances(dtype)
                                 base.update(m=shape[0], n=shape[1], nnz=data.numel())
@@ -587,7 +616,7 @@ def main(argv=None):
                                     if hcu_samples:
                                         row.update(hcu_csr_launch_counts(prepared))
                                         row["hcu_samples_ms"] = json.dumps(timing_samples, separators=(",", ":"))
-                                    if args.task_diagnostics:
+                                    if args.task_diagnostics or args.cuda_csr_public:
                                         row["timing_samples"] = dict(gpu_ms=timing_samples)
                                     ok, error = check_result(value, ref, rtol, atol)
                                     row.update(
@@ -634,7 +663,7 @@ def main(argv=None):
                                             wall_samples.append((time.perf_counter() - start) * 1000)
                                             del wall_result
                                         wall = filtered_avg_ms(wall_samples)
-                                        if args.task_diagnostics:
+                                        if args.task_diagnostics or args.cuda_csr_public:
                                             row["wall_samples"] = wall_samples
                                         row.update(prepared_run_ms=wall,
                                                    prepared_run_time_basis="synchronized_wall_run_without_internal_timing",
@@ -647,18 +676,20 @@ def main(argv=None):
                                     if args.task_diagnostics:
                                         from benchmark_utils import write_csr_task_diagnostics
                                         row.update(write_csr_task_diagnostics(args.csv_csr, row, prepared, x, value, args.task_diagnostic_repeats))
-                                    row["speedup_vs_vendor"] = (
-                                        row["vendor_ms"] / row["ms"]
-                                        if (not args.cuda_csr_public or row.get("vendor_status") == "PASS")
-                                        and isinstance(row.get("vendor_ms"), (int, float))
-                                        and math.isfinite(row["vendor_ms"])
-                                        and row["vendor_ms"] > 0
-                                        and math.isfinite(row["ms"])
-                                        and row["ms"] > 0
-                                        else None
-                                    )
-                                    if hcu_c_api:
+                                    if args.cuda_csr_public:
+                                        row.update(cuda_csr_comparison(row))
+                                    elif hcu_c_api:
                                         row.update(hcu_csr_comparison(row))
+                                    else:
+                                        row["speedup_vs_vendor"] = (
+                                            row["vendor_ms"] / row["ms"]
+                                            if isinstance(row.get("vendor_ms"), (int, float))
+                                            and math.isfinite(row["vendor_ms"])
+                                            and row["vendor_ms"] > 0
+                                            and math.isfinite(row["ms"])
+                                            and row["ms"] > 0
+                                            else None
+                                        )
                                     failures += not ok
                                 except NotImplementedError as exc:
                                     # New native routes use a precise capability error.

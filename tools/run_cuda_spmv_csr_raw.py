@@ -37,13 +37,14 @@ def select(policy, op, raw_only=False, *, all_algorithms=False):
     return names
 
 
-def command(paths, op, names, group, types, output, *, cuda_public=False):
+def command(paths, op, names, group, types, output, *, cuda_public=False, rhs_seed=None):
     return [sys.executable, "tests/test_spmv_csr.py", *map(str, paths),
             "--ops", op, "--alg", ",".join(names),
             "--dtypes" if group == "regular" else "--type-combos", ",".join(types),
             "--index-dtypes", "int32", "--indptr-dtypes", "int32",
             "--warmup", "10", "--iters", "50", "--timing", "--perf-metrics",
-            "--csv-csr", str(output)] + (["--cuda-csr-public"] if cuda_public else [])
+            "--csv-csr", str(output)] + (["--cuda-csr-public"] if cuda_public else []) + (
+                ["--cuda-csr-rhs-seed", str(rhs_seed)] if rhs_seed is not None else [])
 
 
 def positive(value):
@@ -53,7 +54,8 @@ def positive(value):
         return False
 
 
-def audit(output, paths, op, names, types, *, cuda_public=False, raw_names=(), require_fp64=False):
+def audit(output, paths, op, names, types, *, cuda_public=False, raw_names=(), require_fp64=False,
+          launch_mode=None):
     # The benchmark can exit zero with FAIL, SKIP or ERROR rows.
     pending = set(itertools.product((p.name for p in paths), types, names))
     stats = Counter(expected=len(pending))
@@ -61,6 +63,7 @@ def audit(output, paths, op, names, types, *, cuda_public=False, raw_names=(), r
     stats["raw_expected"] = len(paths) * len(types) * len(raw_names)
     stats["raw_pass"] = 0
     fp64 = set()
+    cupy_fp64 = set()
     with output.open(encoding="utf-8-sig", newline="") as stream:
         for r in csv.DictReader(stream):
             if None in r or None in r.values():
@@ -72,6 +75,20 @@ def audit(output, paths, op, names, types, *, cuda_public=False, raw_names=(), r
                 continue
             pending.remove(key)
             stats[r["status"]] += 1
+            if cuda_public:
+                if r["status"] == r.get("vendor_status") == "PASS" and positive(r.get("speedup_vs_vendor")):
+                    stats["verified_vendor_pairs"] += 1
+                elif positive(r.get("speedup_vs_vendor")):
+                    stats["unverified_speedup"] += 1
+                if key[1] == "float64" and r.get("cupy_fp64_status") == "PASS" and positive(r.get("cupy_fp64_ms")):
+                    cupy_fp64.add(key[0])
+                if r.get("legacy_internal_status") in ("PASS", "FAIL", "ERROR"):
+                    stats["legacy_internal_" + r["legacy_internal_status"]] += 1
+                if launch_mode is not None and r["status"] in ("PASS", "FAIL") and r.get("cuda_launch_mode") != launch_mode:
+                    stats["wrong_launch_mode"] += 1
+                for field in ("cuda_launch_hits", "cuda_prebound_hits", "cuda_stage_hits", "cuda_launch_fallbacks"):
+                    if positive(r.get(field)):
+                        stats[field + "_rows"] += 1
             wrong_precision = key[1] == FP32_FP64 and (
                 r["a_dtype"], r["rhs_dtype"], r["compute_dtype"], r["output_dtype"]
             ) != ("float32", "float32", "float64", "float64")
@@ -94,9 +111,12 @@ def audit(output, paths, op, names, types, *, cuda_public=False, raw_names=(), r
                 fp64.add(key[0])
     stats["missing"] = len(pending)
     report = dict(stats, all_pass=(stats["PASS"] == stats["expected"] and not any(
-        stats[k] for k in ("invalid_pass", "truncated", "duplicate_or_unexpected"))))
+        stats[k] for k in ("invalid_pass", "truncated", "duplicate_or_unexpected",
+                           "unverified_speedup", "wrong_launch_mode"))))
     if "float64" in types and op == "non":
         report["cusparse_fp64_valid_matrices"] = len(fp64)
+        if cuda_public:
+            report["cupy_fp64_valid_matrices"] = len(cupy_fp64)
         if require_fp64 and len(fp64) != len(paths):
             report["missing_cusparse_fp64"] = sorted({p.name for p in paths} - fp64)
             report["all_pass"] = False
@@ -113,8 +133,11 @@ def main():
     modes.add_argument("--raw-only", action="store_true", help="Omit the non-Raw owner-selective TLE route")
     modes.add_argument("--all-algorithms", action="store_true", help="Require every real CUDA algorithm for each op")
     parser.add_argument("--cuda-csr-public", action="store_true", help="Align public event windows and use native cuSPARSE")
+    parser.add_argument("--cuda-csr-rhs-seed", type=int, help="Round a shared CPU FP64 random RHS to each input dtype")
     parser.add_argument("--output-dir", type=Path, help="New directory for this invocation")
     args = parser.parse_args()
+    if args.cuda_csr_rhs_seed is not None and not args.cuda_csr_public:
+        parser.error("--cuda-csr-rhs-seed requires --cuda-csr-public")
     paths = sorted(args.matrix_dir.resolve().rglob("*.mtx"))
     if not paths or len({p.name for p in paths}) != len(paths):
         parser.error("need .mtx files with unique basenames")
@@ -130,6 +153,11 @@ def main():
         groups = {args.suite: groups[args.suite]}
     manifest = dict(matrices=list(map(str, paths)), algorithms=plan, raw_algorithms=raw_plan,
                     groups=groups, cuda_csr_public=args.cuda_csr_public)
+    if args.cuda_csr_public:
+        manifest.update(cuda_launch_mode=os.environ.get("FLAGSPARSE_CUDA_CSR_LAUNCH", "jit"),
+                        cuda_rhs_seed=args.cuda_csr_rhs_seed, warmup=10, iters=50,
+                        cuda_launch_count_scope="first_run_warmup_and_event_samples",
+                        comparison="speedup_vs_vendor requires both PASS; strict_speedup_vs_vendor also matches compute dtype")
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print("Results", out, "matrices", len(paths), "algorithms", plan, flush=True)
     raw, info = prepare_w1_raw(alpha=True)
@@ -142,12 +170,14 @@ def main():
         for group, types in groups.items():
             output = out / group / op / "results.csv"
             output.parent.mkdir(parents=True)
-            cmd = command(paths, op, names, group, types, output, cuda_public=args.cuda_csr_public)
+            cmd = command(paths, op, names, group, types, output, cuda_public=args.cuda_csr_public,
+                          rhs_seed=args.cuda_csr_rhs_seed)
             print("+", shlex.join(cmd), flush=True)
             rc = subprocess.run(cmd).returncode
             try:
                 report = audit(output, paths, op, names, types, cuda_public=args.cuda_csr_public,
-                               raw_names=raw_plan[op], require_fp64=args.cuda_csr_public)
+                               raw_names=raw_plan[op], require_fp64=args.cuda_csr_public,
+                               launch_mode=manifest.get("cuda_launch_mode"))
             except (OSError, csv.Error, KeyError, ValueError) as exc:
                 report = dict(all_pass=False, audit_error=str(exc))
             report["exit_code"] = rc
