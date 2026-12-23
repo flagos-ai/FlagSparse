@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import importlib.metadata
 import json
@@ -25,6 +26,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +67,59 @@ def _parse_args() -> argparse.Namespace:
         help="Optional JSON path for environment metadata.",
     )
     return parser.parse_args()
+
+
+def cuda_csr_sources() -> Dict[str, Any]:
+    """Check imports in the actual runner, before any measured work."""
+    src = Path(os.environ["FLAGSPARSE_CUDA_CSR_REPO"]).resolve(strict=True) / "src"
+    files = {}
+    digest = hashlib.sha256()
+    for name in ("__init__", "spmv_csr", "_spmv_csr_config", "_spmv_csr_kernels",
+                 "_spmv_csr_nnz", "_spmv_cuda_launch", "_spmv_csr_benchmark", "_spmv_tle_cuda"):
+        package = "flagsparse" if name == "__init__" else "flagsparse.sparse_operations"
+        suffix = ".cu" if name == "_spmv_tle_cuda" else ".py"
+        path = src.joinpath(*package.split("."), name + suffix)
+        if suffix == ".py":
+            module = importlib.import_module(package if name == "__init__" else f"{package}.{name}")
+            if Path(module.__file__).resolve() != path.resolve(strict=True):
+                raise RuntimeError(f"Unexpected FlagSparse import: {module.__file__}, expected {path}")
+        files[name] = str(path)
+        digest.update(path.relative_to(src).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
+    return {"csr_source_sha256": digest.hexdigest(), "sources": files}
+
+
+def _cuda_csr_environment() -> Dict[str, Any]:
+    # Probe the configured paths explicitly. tempfile can silently fall back
+    # to another filesystem if its preferred directory is full.
+    dirs = {}
+    for key in ("TMPDIR", "XDG_CACHE_HOME", "CUDA_CACHE_PATH", "CUPY_CACHE_DIR",
+                "TRITON_HOME", "TRITON_CACHE_DIR"):
+        if key not in os.environ:  # Hand-activated sessions may omit optional caches.
+            continue
+        path = Path(os.environ[key])
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path) as probe:
+            probe.write(b"x" * 4096)
+            probe.flush()
+            os.fsync(probe.fileno())
+        dirs[key] = {"path": str(path), "filesystem_free_bytes": shutil.disk_usage(path).free}
+    profilers = {}
+    for name in ("nsys", "ncu"):
+        program = shutil.which(name)
+        if not program:
+            profilers[name] = {"error": "not found on PATH"}
+            continue
+        try:
+            result = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=10)
+            profilers[name] = {"path": program, "version": (result.stdout + result.stderr).strip(),
+                               "exit_code": result.returncode}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            profilers[name] = {"path": program, "error": str(exc)}
+    if profilers["nsys"].get("exit_code") != 0:
+        print("WARNING: nsys --version failed or was unavailable. Check Nsight Systems before tracing.",
+              file=sys.stderr)
+    return {"directories": dirs, "profilers": profilers, **cuda_csr_sources()}
 
 
 def _nvidia_smi() -> Dict[str, Any]:
@@ -290,6 +345,8 @@ def main() -> int:
         "visible_devices": {key: os.environ.get(key) for key in
                             ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")},
     }
+    if os.environ.get("FLAGSPARSE_CUDA_CSR_REPO"):
+        metadata["cuda_csr"] = _cuda_csr_environment()
     metadata.update(_torch_cuda_metadata())
     metadata["triton"] = _triton_metadata(bool(metadata.get("cuda_available")))
     flagtree_required = getattr(args, "require_flagtree", False) or bool(getattr(args, "expected_triton_version", None))

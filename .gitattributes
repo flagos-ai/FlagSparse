@@ -5,3 +5,4 @@ tools/check_hcu_pagerank_products.sh text eol=lf
 tools/check_hcu_spmv_raw.sh text eol=lf
 tools/check_hcu_dual.sh text eol=lf
 tools/submit_cuda_spmx.sh text eol=lf
+tools/run_cuda_csr_non.sh text eol=lf

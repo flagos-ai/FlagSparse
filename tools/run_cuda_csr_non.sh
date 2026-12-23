@@ -10,11 +10,12 @@ export MATRIX_DIR=${MATRIX_DIR:-$FLAGSPARSE_RUN_ROOT/matrix}
 export FLAGSPARSE_IMAGE=${FLAGSPARSE_IMAGE:-$FLAGSPARSE_RUN_ROOT/images/flagtree.sif}
 export FLAGSPARSE_VENV=${FLAGSPARSE_VENV:-$FLAGSPARSE_RUN_ROOT/gcx/vpy}
 export FLAGSPARSE_LLVM_ENV=${FLAGSPARSE_LLVM_ENV:-$FLAGSPARSE_RUN_ROOT/soft/llvm/env.sh}
+export CLANG=${CLANG:-$(dirname "$FLAGSPARSE_LLVM_ENV")/bin/clang-20}
 [[ -f tools/run_cuda_tests.sbatch && -f run_flagsparse_pytest.py ]] || {
     echo "Run this script in the FlagSparse project root." >&2; exit 2;
 }
+export FLAGSPARSE_CUDA_CSR_REPO="$(pwd -P)"
 # A user who entered Singularity manually already has a container and vpy.
-# Leave the host wrapper unchanged when invoked outside this session.
 if [[ -n ${FLAGSPARSE_CUDA_SESSION_REPO:-} ]]; then
     [[ "$PWD" -ef "$FLAGSPARSE_CUDA_SESSION_REPO" && -n ${VIRTUAL_ENV:-} &&
        "$VIRTUAL_ENV" -ef "$FLAGSPARSE_VENV" && "$(dirname "$(command -v python)")" -ef "$FLAGSPARSE_VENV/bin" ]] || {
@@ -29,6 +30,9 @@ if [[ $stage != full && $mode != jit ]]; then tag="$stage-$mode"; fi
 out=$(mktemp -d "${FLAGSPARSE_CUDA_CSR_BUNDLE:-$PWD/slurm_results}/csr-non-${SLURM_JOB_ID:-manual}-$tag.XXXXXXXX")
 echo "Results: $out"
 if [[ $stage == full ]]; then
+    if command -v quota >/dev/null && command -v timeout >/dev/null; then
+        timeout 5s quota -s 2>&1 | tee "$out/quota.log" || echo "Unable to query user quota." >&2
+    fi
     # Each child has an independent output directory. Accuracy failures in a
     # sweep must not prevent collecting the remaining controls and traces.
     export FLAGSPARSE_CUDA_CSR_BUNDLE=$out
@@ -43,6 +47,8 @@ if [[ $stage == full ]]; then
         shift 2
         FLAGSPARSE_CUDA_CSR_LAUNCH=$kind bash tools/run_cuda_csr_non.sh "$next" "$@" || rc=$?
         printf '%s\t%s\t%s\n' "$next" "$kind" "$rc" | tee -a "$out/status.tsv"
+        # A failed environment preflight will affect every subsequent stage.
+        if ((rc == 73)); then exit 73; fi
         if ((rc)); then failed=1; fi
     }
     run_cuda_comparison_stage check v2

@@ -44,6 +44,11 @@ PRECISIONS = {"f64": ("float64", "float64"), "bf16-f32": ("bfloat16", "float32")
 
 
 def _save(path, data):
+    if path.name.endswith(".queues.json"):
+        # Per-row arrays can otherwise consume hundreds of MiB in indentation.
+        with path.open("w", encoding="utf-8") as stream:
+            json.dump(data, stream, separators=(",", ":"), default=str)
+        return
     path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
 
 
@@ -220,6 +225,9 @@ def _worker(folder, trace):
                 torch=torch.__version__, shape=shape, nnz=arrays[0].numel(), seed=2026, op="non",
                 rhs_source_dtype="float64" if compare or rhs.dtype == torch.float64 else "float32",
                 input_dtype=rhs.dtype, output_dtype=out.dtype, index_dtype=arrays[1].dtype)
+    if os.environ.get("FLAGSPARSE_CUDA_CSR_REPO"):
+        from tools.ci.check_gpu_environment import cuda_csr_sources
+        info.update(cuda_csr_sources())
     _save(folder / ("trace_env.json" if trace else "env.json"), info)
     timings, profiles, groups, errors, phases, controls = [], [], [], [], [], []
     samples_by_mode = []

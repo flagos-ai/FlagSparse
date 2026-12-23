@@ -5,6 +5,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import platform
 import subprocess
 import sys
@@ -245,6 +246,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.cuda_csr_rhs_seed is not None and not args.cuda_csr_public:
         p.error("--cuda-csr-rhs-seed requires --cuda-csr-public")
+    if os.environ.get("FLAGSPARSE_CUDA_CSR_REPO"):
+        from tools.ci.check_gpu_environment import cuda_csr_sources
+        print("csr_source_sha256", cuda_csr_sources()["csr_source_sha256"], flush=True)
     if run_type_combo_benchmark("spmv_csr", args, p, argv):
         return
     args.alg = args.alg.strip()

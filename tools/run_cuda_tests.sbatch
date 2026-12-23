@@ -119,6 +119,10 @@ else
 fi
 
 job_tag=${SLURM_JOB_ID:-manual-$(date +%Y%m%d-%H%M%S)-$$}
+if [[ -z ${SLURM_JOB_ID:-} && ${FLAGSPARSE_CUDA_CSR_BUNDLE:-} == */csr-non-manual-full.* ]]; then
+    # All children of one interactive full sweep reuse a single JIT cache.
+    job_tag=$(basename "$FLAGSPARSE_CUDA_CSR_BUNDLE")
+fi
 job_dir="$repo/slurm_results/$job_tag"
 mkdir -p "$job_dir"
 args=("$@")
@@ -134,6 +138,9 @@ fi
 
 # --cleanenv must not discard Slurm's GPU selection. Do not hard-code GPU 0.
 gpu_env=()
+if [[ -n ${FLAGSPARSE_CUDA_CSR_REPO:-} && -n "$run_root" ]]; then
+    gpu_env+=(--env "FLAGSPARSE_CUDA_CSR_REPO=$repo")
+fi
 if [[ -n ${FLAGSPARSE_CUDA_CSR_LAUNCH:-} ]]; then
     case "$FLAGSPARSE_CUDA_CSR_LAUNCH" in
         jit|v1|v2) gpu_env+=(--env "FLAGSPARSE_CUDA_CSR_LAUNCH=$FLAGSPARSE_CUDA_CSR_LAUNCH") ;;
@@ -195,6 +202,14 @@ exec "$container" exec --nv --cleanenv \
 set -eo pipefail
 repo=$1 venv=$2 libcuda=$3 entry=$4 job_dir=$5 llvm_env=$6 requested_clang=$7
 shift 7
+function preflight_failed {
+    if [[ -n ${FLAGSPARSE_CUDA_CSR_REPO:-} ]]; then exit 73; fi
+    exit "$1"
+}
+if [[ -n ${FLAGSPARSE_CUDA_CSR_REPO:-} ]]; then
+    [[ -r "$llvm_env" ]] || { echo "ERROR: Cannot read LLVM environment $llvm_env" >&2; exit 73; }
+    export FLAGSPARSE_VENV="$venv"
+fi
 # Load after --cleanenv, before venv activation and nounset. This also loads
 # LLVM's shared-library paths without replacing the selected Python environment.
 llvm_env_status=not_found
@@ -211,16 +226,24 @@ fi
 source "$venv/bin/activate"
 set -u
 cd "$repo"
+if [[ -n ${FLAGSPARSE_CUDA_CSR_REPO:-} ]]; then
+    export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+    export TMPDIR=/tmp TMP=/tmp TEMP=/tmp
+    export XDG_CACHE_HOME="$FLAGSPARSE_RUN_ROOT/zyq/.cache"
+    export TRITON_HOME="$FLAGSPARSE_RUN_ROOT/zyq/.triton"
+    export CUDA_CACHE_PATH="$XDG_CACHE_HOME/cuda" CUPY_CACHE_DIR="$XDG_CACHE_HOME/cupy"
+    export PATH="$PATH:/usr/local/cuda/bin:/usr/local/bin"
+fi
 if [[ -n ${CLANG:-} ]]; then
     if [[ "$CLANG" == */* ]]; then
         [[ -f "$CLANG" && -x "$CLANG" ]] || {
             printf 'ERROR: CLANG is not an executable file inside the container: %s\n' "$CLANG" >&2
-            exit 2
+            preflight_failed 2
         }
     else
         command -v "$CLANG" >/dev/null 2>&1 || {
             printf 'ERROR: CLANG is not on the container PATH: %s\n' "$CLANG" >&2
-            exit 2
+            preflight_failed 2
         }
     fi
 fi
@@ -238,7 +261,7 @@ if [[ ${CUDA_VISIBLE_DEVICES+x} ]]; then
 fi
 # Writable and isolated across jobs; compilation/warmup remain the runner's job.
 export TRITON_CACHE_DIR="$job_dir/triton_cache"
-mkdir -p "$TRITON_CACHE_DIR"
+mkdir -p "$TRITON_CACHE_DIR" || preflight_failed "$?"
 python_command=$(command -v python)
 # activate can retain the original /data/home/... spelling while the host
 # resolved --venv through a symlink to /data/run01/.... Compare directories,
@@ -247,18 +270,19 @@ if [[ -z "${VIRTUAL_ENV:-}" || ! "$VIRTUAL_ENV" -ef "$venv" ||
       ! "$(dirname "$python_command")" -ef "$venv/bin" ]]; then
     printf 'ERROR: venv mismatch: requested=%s activated=%s Python=%s\n' \
         "$venv" "${VIRTUAL_ENV-<unset>}" "$python_command" >&2
-    exit 2
+    preflight_failed 2
 fi
 {
     printf 'Python=%s\nTRITON_LIBCUDA_PATH=%s\nCUDA_VISIBLE_DEVICES=%s\n' \
         "$python_command" "$TRITON_LIBCUDA_PATH" "${CUDA_VISIBLE_DEVICES-<unset>}"
     printf 'LLVM_ENV=%s (%s)\n' "$llvm_env" "$llvm_env_status"
     if [[ -n ${CLANG:-} ]]; then printf 'CLANG=%s\n' "$CLANG"; fi
+    if [[ -n ${FLAGSPARSE_CUDA_CSR_REPO:-} ]]; then "$CLANG" --version || exit 73; fi
     "$python_command" --version
     printf 'Command:'; printf ' %q' "$python_command" "$entry" "$@"; printf '\n'
 } | tee "$job_dir/launch.txt"
 "$python_command" tools/ci/check_gpu_environment.py --require-cuda --require-flagtree \
-    --metadata "$job_dir/gpu_environment.json" 2>&1 | tee "$job_dir/environment.log"
+    --metadata "$job_dir/gpu_environment.json" 2>&1 | tee "$job_dir/environment.log" || preflight_failed "$?"
 # pipefail preserves the Python exit status while keeping a per-job log.
 # Accuracy statuses must still be read from the runner's JSON/CSV reports.
 "$python_command" "$entry" "$@" 2>&1 | tee "$job_dir/test.log"

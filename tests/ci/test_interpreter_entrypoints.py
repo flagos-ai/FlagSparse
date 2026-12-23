@@ -292,3 +292,65 @@ def test_cuda_wrapper_maps_migrated_storage(tmp_path, cuda_wrapper_shell, extern
     assert f"{root}/images/flagtree.sif" in args and f"{root}/gcx/vpy" in args
     assert args[-6:] == ["--benchmark-input", matrix, "--pytest-args", "-k 'a or b'",
                          "--results-dir", f"{repo}/slurm_results/123/results"]
+
+
+def test_cuda_csr_clean_container_environment(tmp_path, cuda_wrapper_shell):
+    bash, env = cuda_wrapper_shell
+    base = subprocess.run([bash, "-c", "pwd -P"], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, check=True).stdout.strip()
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    for script in ("run_cuda_tests.sbatch", "run_cuda_csr_non.sh"):
+        shutil.copy(ROOT / "tools" / script, repo / "tools")
+    for name in ("images/flagtree.sif", "matrix/a.mtx", "lib/libcuda.so",
+                 "repo/run_flagsparse_pytest.py", "repo/tools/run_cuda_spmv_csr_raw.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).touch()
+
+    def script(name, body):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+
+    script("helpers/apptainer", """
+unset FLAGSPARSE_CUDA_CSR_REPO FLAGSPARSE_RUN_ROOT FLAGSPARSE_VENV CLANG MATRIX_DIR
+while [[ $1 != /bin/bash ]]; do
+    if [[ $1 == --env ]]; then export "$2"; shift; fi
+    shift
+done
+exec "$@"
+""")
+    script("soft/llvm/env.sh", "export CLANG=stale LLVM_LOADED=1\n")
+    script("soft/llvm/bin/clang-20", '[[ $1 == --version ]]\n')
+    script("gcx/vpy/bin/activate", """
+[[ $LLVM_LOADED == 1 ]]
+export VIRTUAL_ENV="$FLAGSPARSE_VENV" PATH="$FLAGSPARSE_VENV/bin:$PATH"
+""")
+    script("gcx/vpy/bin/python", """
+set -eu
+r=$FLAGSPARSE_RUN_ROOT
+[[ $PWD == "$r/repo" && $FLAGSPARSE_CUDA_CSR_REPO == "$PWD" ]]
+[[ $PYTHONPATH == "$PWD/src:$PWD"* && $PATH == *:/usr/local/cuda/bin:/usr/local/bin ]]
+[[ $CLANG == "$r/soft/llvm/bin/clang-20" && $TRITON_LIBCUDA_PATH == "$r/lib" ]]
+[[ $TMPDIR == /tmp && $PIP_NO_CACHE_DIR == 1 && $XDG_CACHE_HOME == "$r/zyq/.cache" ]]
+[[ $CUDA_CACHE_PATH == "$XDG_CACHE_HOME/cuda" && $CUPY_CACHE_DIR == "$XDG_CACHE_HOME/cupy" ]]
+[[ $TRITON_HOME == "$r/zyq/.triton" && $TRITON_CACHE_DIR == "$PWD/slurm_results/123/triton_cache" ]]
+echo "verified $1"
+""")
+    env.pop("FLAGSPARSE_CUDA_SESSION_REPO", None)
+    env.update(FLAGSPARSE_RUN_ROOT=base, FLAGSPARSE_LIBCUDA=f"{base}/lib", SLURM_JOB_ID="123")
+    proc = subprocess.run([bash, "tools/run_cuda_csr_non.sh", "mixed"], cwd=repo, env=env,
+                          capture_output=True, text=True, timeout=40)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "verified tools/ci/check_gpu_environment.py" in proc.stdout
+    assert "verified tools/run_cuda_spmv_csr_raw.py" in proc.stdout
+
+
+def test_cuda_csr_rejects_installed_package(monkeypatch, tmp_path):
+    from tools.ci import check_gpu_environment as checker
+
+    monkeypatch.setenv("FLAGSPARSE_CUDA_CSR_REPO", str(ROOT))
+    monkeypatch.setitem(sys.modules, "flagsparse", SimpleNamespace(__file__=str(tmp_path / "old.py")))
+    with pytest.raises(RuntimeError, match="Unexpected FlagSparse import"):
+        checker.cuda_csr_sources()

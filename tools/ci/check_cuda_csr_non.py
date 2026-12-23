@@ -1,5 +1,6 @@
 """Strict CUDA CSR Non regression selection. Use with run_cuda_tests.sbatch."""
 import argparse
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,9 @@ class RealNon:
         from flagsparse.sparse_operations import _spmv_csr_config as policy
         from tools.run_cuda_spmv_csr_raw import MIXED, REGULAR, select
 
+        if os.environ.get("FLAGSPARSE_CUDA_CSR_REPO"):
+            from tools.ci.check_gpu_environment import cuda_csr_sources
+            cuda_csr_sources()
         raw = set(select(policy, "non", raw_only=True))
         types = {(s, s) for s in REGULAR} | {(s.split(":")[0], s.split(":")[2]) for s in MIXED}
         expected = {(name, a, y) for name in raw for a, y in types}
