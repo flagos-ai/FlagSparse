@@ -3927,6 +3927,10 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
             cases.append([3, 513] + [1] * 254 + [512, 514] + [2] * 255 + [1025])
         if alg in ("csr_row_tile_dual", "csr_row_subgroup_dual", "csr_row_vector_packed"):
             cases.append([0, 1, 4, 5, 7, 9, 12, 13] * 7 + [3])
+        if alg == "csr_alpha_nnz_wave_raw":
+            cases.extend(([17, 1] + [0] * 4096 + [238, 255, 256, 257, 19], [0] * 41))
+        if alg == "csr_row_register_tle":
+            cases.extend(([0, 8, 12, 16, 17, 24, 31, 32] * 5 + [1], [0, 33, 0]))
     for index, lengths in enumerate(cases):
         a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32,
                                              torch.int64 if index == 1 else torch.int32, n=127)
@@ -3939,6 +3943,8 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
         assert not {"hcu_variant_base", "hcu_non_mode", "hcu_tile_steps", "hcu_single_window"}.intersection(
             original.compiler_environment)
         env = prepared.compiler_environment
+        if alg == "csr_row_register_tle":
+            assert bool(env.get("hcu_register_tile")) == (max(lengths) <= 32)
         if base == "csr_rowwindow_smem_reduce":
             assert bool(env.get("hcu_single_window")) == (max(lengths) == 5)
         if base in spmv_mod._csr_config.ALPHA_MODES:
@@ -3963,7 +3969,8 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
                     assert cache.merge_fixup.misses > 0, (plan.alg, "Merge fixup was bypassed")
             if (cache is not None and index == 0 and
                     (base in ("row_tile", "row_vector", "row_subgroup_stream", "csr_alpha_vector_raw")
-                     or plan.compiler_environment.get("hcu_single_window"))):
+                     or plan.compiler_environment.get("hcu_single_window")
+                     or plan.compiler_environment.get("hcu_register_tile"))):
                 # A real hit must see updated values, current stream and the
                 # same output allocation. An offset view requires a new bind.
                 stream = torch.cuda.Stream(device=x.device)
@@ -3996,6 +4003,8 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
                         if sign < 0:
                             rhs.neg_()
                     assert cache.prebound_hits == before + 2, (plan.alg, cache.ineligible)
+                    if hasattr(cache, "fused_checks"):
+                        assert cache.fused_checks >= 2
                     if dtype == output_dtype:
                         with pytest.raises(ValueError, match="overlap"):
                             run(plan, x, out=a[:len(lengths)])
@@ -4005,15 +4014,16 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
             torch.testing.assert_close(check, -expected, rtol=0, atol=0)
         assert meta["hcu_variant_path"]
         if base == "csr_alpha_merge_boundary_raw":
-            assert meta["hcu_variant_path"] == ("grid_boundary_runs" if alg == "csr_alpha_merge_grid_raw"
-                                                 else "boundary_runs")
-            if alg == "csr_alpha_merge_grid_raw" and not QUICK_MODE and index == 0:
+            paths = {"csr_alpha_merge_grid_raw": "grid_boundary_runs",
+                     "csr_alpha_nnz_wave_raw": "nnz_wave_segments" if a.numel() else "empty_csr"}
+            assert meta["hcu_variant_path"] == paths.get(alg, "boundary_runs")
+            if alg in paths and not QUICK_MODE and index == 0:
                 # Exercise the implicit first header AND explicit later offsets.
                 component = torch.float64 if dtype in (torch.float32, torch.float64) else torch.float32
                 width = 8 if component == torch.float64 else 4
                 extra = len(lengths) * width if output_dtype != component else 0
                 limited = _new_prepared(a, col, ptr, shape, alg,
-                                        config={"workspace_limit_bytes": extra + 4 * width})
+                                        config={"workspace_limit_bytes": extra + max(4, 2 * prepared.config["num_warps"]) * width})
                 out.fill_(float("nan"))
                 value, info = run(limited, x, out=out, return_meta=True)
                 assert info["boundary_batches"] > 1

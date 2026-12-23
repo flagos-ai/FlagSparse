@@ -52,10 +52,13 @@ def main():
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     gate = RealNon()
-    code = pytest.main(["-o", "addopts=", "-q", "-ra", "--mode", "normal",
+    # Discover tests/pytest/conftest.py before parsing directory-specific options.
+    # It already defaults to normal mode. A separate "normal" token can be
+    # mistaken for a collection path during pytest's preliminary parse.
+    code = pytest.main(["tests/pytest/test_spmv_csr_accuracy.py", "tests/pytest/test_spmv_csr_fp32_fp64.py",
+                        "-o", "addopts=", "-q", "-ra",
                         "--collect-only" if args.collect_only else "--require-flagtree",
-                        "--junitxml", str(args.output_dir / "accuracy.xml"),
-                        "tests/pytest/test_spmv_csr_accuracy.py", "tests/pytest/test_spmv_csr_fp32_fp64.py"],
+                        f"--junitxml={args.output_dir / 'accuracy.xml'}"],
                        plugins=[gate])
     if gate.skipped:
         print("Required CUDA cases skipped:", *gate.skipped, sep="\n")

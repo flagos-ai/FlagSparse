@@ -1359,7 +1359,7 @@ def _triton_spmv_csr_impl_rowpar(prepared, x, compute_dtype, out=None):
     return y
 
 
-def _triton_spmv_csr_impl_prepared(prepared, x, out=None):
+def _triton_spmv_csr_impl_prepared(prepared, x, out=None, *, hcu_launch=None):
     device = prepared.data.device
     dtype = prepared.data.dtype
     if prepared.n_rows == 0:
@@ -1393,7 +1393,9 @@ def _triton_spmv_csr_impl_prepared(prepared, x, out=None):
             steps = max(1, (prepared.n_rows + 1).bit_length())
             BLOCK = 256
             grid = ((nnz + BLOCK - 1) // BLOCK,)
-            _spmv_csr_segbin_kernel[grid](
+            invoke = (hcu_launch.bind(_spmv_csr_segbin_kernel, grid) if hcu_launch is not None
+                      else _spmv_csr_segbin_kernel[grid])
+            invoke(
                 prepared.data,
                 prepared.kernel_indices,
                 prepared.kernel_indptr,
@@ -1686,6 +1688,8 @@ def _configure_spmv_route(prepared, alg, config=None):
                         resources["vector_wave"] = True
                     if route == "csr_alpha_merge_grid_raw":
                         resources["merge_grid"] = True
+                    if route == "csr_alpha_nnz_wave_raw":
+                        resources["nnz_wave"] = True
                 raw_function, compiler_environment = prepare_w1_raw(
                     caps=caps, alpha=True, hcu_resources=resources)
             else:
@@ -1815,6 +1819,16 @@ def _configure_spmv_route(prepared, alg, config=None):
             else:
                 compiler_environment["hcu_row_geometry"] = geometry
                 compiler_environment["hcu_variant_path"] = "rows_%dx%d_steps%d_w%d" % geometry
+        elif route == "csr_row_register_tle":
+            tile = _csr_config.hcu_register_tile(
+                actual, prepared.max_row_nnz, prepared.n_rows, prepared.data.numel(),
+                prepared.data.dtype in (torch.float16, torch.bfloat16))
+            if tile is None:
+                compiler_environment["hcu_variant_path"] = "baseline_static_layout"
+            else:
+                compiler_environment["hcu_register_tile"] = tile
+                r, v, steps, narrow = tile
+                compiler_environment["hcu_variant_path"] = f"register_{r}x{v}_steps{steps}_i{32 if narrow else 64}"
         elif resolved == "csr_rowwindow_smem_reduce":
             if (prepared.max_row_nnz <= actual["lanes_per_row"]
                     and prepared.max_row_nnz * actual["rows_per_group"] <= actual["block_nnz"]):
@@ -2474,6 +2488,7 @@ def _bind_hcu_csr_run(generic):
     algorithms = plain.union(alpha, _csr_config.NONRAW_ALGORITHMS, ("legacy_segbin",), windows)
     variants = _csr_config.HCU_NON_VARIANTS
     algorithms = algorithms.union(name for name, base in variants.items() if base in algorithms)
+    algorithms = algorithms.union(("csr_row_register_tle",))
     half = (torch.float16, torch.bfloat16)
     single = frozenset(("row_tile", "row_vector", "row_subgroup_stream",
                         "csr_alpha_scalar_raw", "csr_alpha_vector_raw",
@@ -2484,7 +2499,8 @@ def _bind_hcu_csr_run(generic):
         if family in plain:
             return kernels.compute(prepared, x, out, family, prepared.config,
                                    hcu_launch=prepared._hcu_launch)
-        launch = kernels.run_abc if family in windows else kernels.run_alpha_spmv
+        launch = (kernels.run_abc if family in windows or prepared.alg == "csr_row_register_tle"
+                  else kernels.run_alpha_spmv)
         return launch(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
 
     @wraps(generic)
@@ -2531,6 +2547,13 @@ def _bind_hcu_csr_run(generic):
             for src in prepared.original_inputs:
                 if torch.is_tensor(src) and overlaps(out, src):
                     raise ValueError("out must not overlap original input storage")
+            cache = prepared._hcu_launch
+            replay = (hasattr(cache, "run") and (family in single or
+                      (family in windows and prepared.compiler_environment.get("hcu_single_window")) or
+                      (prepared.alg == "csr_row_register_tle" and prepared.compiler_environment.get("hcu_register_tile")))
+                      and torch.cuda.current_device() == device.index)
+            if replay and prepared.n_rows and hasattr(cache, "checked_run"):
+                return cache.checked_run(prepared, x, out, kernels, cold)
             if prepared.n_rows:
                 address = out.untyped_storage().data_ptr()
                 for src in (data, prepared.kernel_indices, prepared.kernel_indptr, x):
@@ -2538,10 +2561,7 @@ def _bind_hcu_csr_run(generic):
                         raise ValueError("out must not overlap input storage")
             # Only the validated, single-launch path may bypass redispatch.
             # Keep the ordinary context manager for cross-device calls.
-            cache = prepared._hcu_launch
-            if (hasattr(cache, "run") and (family in single or
-                    (family in windows and prepared.compiler_environment.get("hcu_single_window")))
-                    and torch.cuda.current_device() == device.index):
+            if replay:
                 return cache.run(prepared, x, out, kernels, cold)
         with _spmv_device_context(device):
             if out is None and (target_dtype != dtype or family in plain):
@@ -2549,10 +2569,11 @@ def _bind_hcu_csr_run(generic):
             if family in plain:
                 return kernels.compute(prepared, x, out, family, prepared.config,
                                        hcu_launch=prepared._hcu_launch)
-            if family in windows:
+            if family in windows or prepared.alg == "csr_row_register_tle":
                 return kernels.run_abc(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
             if prepared.alg == "legacy_segbin":
-                return _triton_spmv_csr_impl_prepared(prepared, x, out=out)
+                return _triton_spmv_csr_impl_prepared(
+                    prepared, x, out=out, hcu_launch=getattr(prepared._hcu_launch, "segbin", None))
             launch = kernels.run_alpha_spmv if family in alpha else kernels.run_nonraw_spmv
             return launch(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
 

@@ -740,6 +740,85 @@ static __device__ __forceinline__ void alpha_long(GConst A,GConst I,GConst P,GCo
             e=((GCP<long long>)Aux)[3*task+2];
   alpha_row_segment<T,C>(A,I,X,Y,row,b,e,xs,ys,type,ib,yt,chunk,atomic);
 }
+#if defined(FLAGSPARSE_HCU_NNZ_WAVE)
+// One wave owns Q*64 consecutive products. Interior rows have a unique
+// writer. The two ordered boundary records per wave are merged by the
+// existing run fixup, including rows that span several batches.
+template <typename T>
+static __device__ __forceinline__ void alpha_nnz_wave(GConst A,GConst I,GConst P,GConst X,
+    GMutable Y,GMutable Aux,long long m,long long z,long long xs,long long ys,
+    int type,int ib,int pb,int yt,int q,bool implicit) {
+  const int lane=threadIdx.x%ALPHA_WAVE;
+  const long long wave=((long long)blockIdx.x*blockDim.x+threadIdx.x)/ALPHA_WAVE;
+  const long long slots=2LL*gridDim.x*blockDim.x/ALPHA_WAVE;
+  const long long first=implicit ? 0 : ((GCP<long long>)Aux)[0];
+  const long long begin=(first+wave*ALPHA_WAVE)*q;
+  const long long end=alpha_min(begin+ALPHA_WAVE*q,z);
+  GP<long long> owner=((GP<long long>)Aux)+2;
+  GP<T> partial=(GP<T>)(((GP<unsigned char>)Aux)+16+slots*8);
+  const long long slot=2*wave;
+  if(begin>=end) {
+    if(lane<2) { owner[slot+lane]=m; partial[slot+lane]=T(0); }
+    return;
+  }
+  // Only two lanes search the CSR pointers. Both bounds are inclusive.
+  long long bound=0;
+  if(lane<2) bound=hcu_owner(P,lane ? end-1 : begin,m,pb);
+  const long long lo=alpha_lane(bound,0), hi=alpha_lane(bound,1);
+  if(lane<2) owner[slot+lane]=lane ? hi : lo;
+  if(lo==hi) {
+    T sum=T(0);
+    for(long long pos=begin+lane;pos<end;pos+=ALPHA_WAVE) {
+      T re,im;
+      hcu_product<T,false>(A,X,pos,hcu_index(I,pos,ib),xs,type,false,re,im);
+      sum=hcu_add(sum,re);
+    }
+    for(int d=ALPHA_WAVE/2;d;d/=2) sum=hcu_add(sum,alpha_down(sum,d));
+    if(lane==0) { partial[slot]=sum; partial[slot+1]=T(0); }
+    return;
+  }
+  for(long long base=lo;base<=hi;) {
+    long long row=base+lane;
+    long long b=row<=hi ? hcu_index(P,row,pb) : end;
+    long long e=row<=hi ? hcu_index(P,row+1,pb) : end;
+    b=b<begin ? begin : b;
+    e=alpha_min(e,end);
+    T sum=T(0);
+    // Keep short rows independent. Redistribute the few long fragments
+    // instead of making 63 lanes wait behind one serial inner loop.
+    unsigned long long wide=__ballot(e-b>16);
+    if(e-b<=16) {
+      for(long long pos=b;pos<e;++pos) {
+        T re,im;
+        hcu_product<T,false>(A,X,pos,hcu_index(I,pos,ib),xs,type,false,re,im);
+        sum=hcu_add(sum,re);
+      }
+    }
+    while(wide) {
+      int src=__builtin_ctzll(wide);
+      long long left=alpha_lane(b,src),right=alpha_lane(e,src);
+      T part=T(0);
+      for(long long pos=left+lane;pos<right;pos+=ALPHA_WAVE) {
+        T re,im;
+        hcu_product<T,false>(A,X,pos,hcu_index(I,pos,ib),xs,type,false,re,im);
+        part=hcu_add(part,re);
+      }
+      for(int d=ALPHA_WAVE/2;d;d/=2) part=hcu_add(part,alpha_down(part,d));
+      T total=alpha_lane(part,0);
+      if(lane==src) sum=total;
+      wide&=wide-1;
+    }
+    if(row==lo) partial[slot]=sum;
+    else if(row==hi) partial[slot+1]=sum;
+    else if(row<hi && b<e) hcu_store(Y,row*ys,sum,yt);
+    base+=ALPHA_WAVE;
+    // Jump over long empty-row runs; the caller zeros the accumulator.
+    if(base<=hi && !alpha_any(b<e))
+      base=hcu_owner(P,hcu_index(P,base,pb),m,pb);
+  }
+}
+#endif
+
 template <typename T,bool C>
 static __device__ __forceinline__ void alpha_execute(GConst A,GConst I,GConst P,GConst X,
     GMutable Y,GMutable Aux,long long m,long long z,long long xs,long long ys,
@@ -749,12 +828,16 @@ static __device__ __forceinline__ void alpha_execute(GConst A,GConst I,GConst P,
     alpha_vector<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,mode,q,option!=0,conj);
   else if(mode==19) alpha_selective<T,C>(A,I,P,X,Y,m,z,xs,ys,type,ib,pb,q,option!=0,flags!=0);
   else if(mode==20 || mode==21) {
+#if defined(FLAGSPARSE_HCU_NNZ_WAVE)
+    alpha_nnz_wave<T>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,q,option!=0);
+#else
 #if defined(FLAGSPARSE_HCU_MERGE_GRID)
     bool implicit_header=mode==21 && option!=0;
 #else
     bool implicit_header=false;
 #endif
     alpha_merge<T,C>(A,I,P,X,Y,Aux,m,z,xs,ys,type,ib,pb,yt,q,mode==21,implicit_header);
+#endif
   }
   else if(mode==28 || mode==29) alpha_long<T,C>(A,I,P,X,Y,Aux,xs,ys,type,ib,yt,q,mode==28);
   else {

@@ -148,7 +148,7 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
     col.dtype = "int32"
     kernels.run_nonraw_spmv = lambda *args, **kwargs: pytest.fail("wrong Merge family")
     for p.alg in ("csr_alpha_merge_boundary_raw", "csr_alpha_merge_run_boundary_raw",
-                  "csr_alpha_merge_grid_raw"):
+                  "csr_alpha_merge_grid_raw", "csr_alpha_nnz_wave_raw"):
         for p._hcu_launch in (None, SimpleNamespace(entry=None)):
             assert run(p, x, out=out) == "generic"
         p._hcu_launch = SimpleNamespace(merge_main=object(), merge_fixup=object())
@@ -906,6 +906,43 @@ def test_hcu_single_window_tle_exact_tail_and_stride(complex_input):
     assert (y[1::2] == -19).all()
 
 
+@pytest.mark.parametrize("maximum", [0, 5, 8, 9, 17, 32, 33])
+@pytest.mark.parametrize("half", [True, False])
+def test_hcu_register_tile_strides_and_tail(maximum, half):
+    import numpy as np
+
+    cfg, _ = policy.resolve_config("csr_static_layout_reduce", hcu_caps())
+    tile = policy.hcu_register_tile(cfg, maximum, 67, 1024, half)
+    if maximum > 32:
+        assert tile is None
+        return
+    r, v, steps, narrow = tile
+    assert r == (32 if half else 16) and narrow and v == 8
+    assert not policy.hcu_register_tile(cfg, maximum, 67, 2**31 - 4, half)[3]
+    assert policy.hcu_register_tile(dict(cfg, layout_mode="compiler"), maximum, 67, 1024, half) is None
+    tl, ptr = _numpy_kernel_language()
+    gpu = SimpleNamespace(set_layout=lambda operand, layout: operand)
+    funcs = _merge_kernel_functions({"hcu_row_register_kernel", "_abc_layout_store"},
+                                    dict(tl=tl, _abc_tle=SimpleNamespace(gpu=gpu)))
+    lengths = [0, maximum, maximum // 2] * 22 + [maximum]
+    rp = np.cumsum([0, *lengths], dtype=np.int64)
+    ci = np.arange(rp[-1], dtype=np.int32) % 11
+    dtype = np.float16 if half else np.float64
+    a, x = (ci - 5).astype(dtype), np.arange(22, dtype=dtype)
+    values = a * x[2 * ci]
+    for narrow in (True, False):
+        tl.writes = []
+        y = np.full(2 * len(lengths), -1, dtype=dtype)
+        output = ptr(y)
+        output.dtype = SimpleNamespace(element_ty=dtype)
+        for tl.pid in range((len(lengths) + r - 1) // r):
+            funcs["hcu_row_register_kernel"](ptr(a), ptr(ci), ptr(rp), ptr(x), output, len(lengths),
+                                             2, 2, r, v, steps, narrow, (0, 1, 2),
+                                             np.float32 if half else np.float64)
+        np.testing.assert_array_equal(y[::2], [values[b:e].sum() for b, e in zip(rp, rp[1:])])
+        assert (y[1::2] == -1).all()
+
+
 @pytest.mark.parametrize("variant,base", policy.HCU_NON_VARIANTS.items())
 def test_hcu_variant_registration_and_parent_contract(variant, base):
     target = hcu_caps()
@@ -966,11 +1003,13 @@ def test_hcu_bounded_row_geometry_and_kernel(route, maximum):
     np.testing.assert_equal(out, [products[i:j].sum() for i, j in zip(rp, rp[1:])])
 
 
+@pytest.mark.parametrize("v3", [False, True])
 @pytest.mark.parametrize("name,extra", [
     ("portfolio_raw_kernel", "output"), ("row_tile_real_kernel", "indptr"),
     ("hcu_rows_kernel", None), ("abc_hcu_rowwindow_single_kernel", None),
+    ("hcu_row_register_kernel", None),
 ])
-def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra):
+def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra, v3):
     spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1023,7 +1062,8 @@ def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra):
         "row_subgroup_stream_kernel", "abc_hcu_rowwindow_single_kernel")})
     kernel = Kernel()
     setattr(kernels, name, kernel)
-    cache = module.PreboundLaunch()
+    cache = module.CheckedLaunch() if v3 else module.PreboundLaunch()
+    replay = cache.checked_run if v3 else cache.run
     p = SimpleNamespace(alg=name, n_rows=16, n_cols=16, max_row_nnz=1, backend_caps=caps(),
                         data=Tensor(), kernel_indices=Tensor(), kernel_indptr=Tensor(),
                         raw_function=object(), _hcu_launch=cache, config={"tile": {"width": 8}},
@@ -1038,26 +1078,32 @@ def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra):
         return out
 
     x, y = Tensor(), Tensor()
+    if v3:
+        for alias in (p.data, p.kernel_indices, p.kernel_indptr, x):
+            with pytest.raises(ValueError, match="overlap"):
+                replay(p, x, alias, kernels, cold)
+        assert not events
     for a, b in ((x, y), (y, x), (x, y), (y, x)):
-        assert cache.run(p, a, b, kernels, cold) is b
+        assert replay(p, a, b, kernels, cold) is b
     assert [e[0] for e in events] == ["jit", "jit", "hit", "hit"]
     assert events[0][1] == events[2][1] and events[1][1] == events[3][1]
     p.config["tile"]["width"] = 4
-    cache.run(p, x, y, kernels, cold)
+    replay(p, x, y, kernels, cold)
     p.compiler_environment["mode"] = 18
-    cache.run(p, x, y, kernels, cold)
+    replay(p, x, y, kernels, cold)
     x.extent = 100
-    cache.run(p, x, y, kernels, cold)
+    replay(p, x, y, kernels, cold)
     assert cache.misses == 5 and cache.prebound_hits == 2
     with pytest.raises(RuntimeError, match="submitted"):
-        cache.run(p, x, y, kernels, cold)
+        replay(p, x, y, kernels, cold)
     assert len(events) == 8  # A failing launch must never be retried.
     kernel.pre_run_hooks = [object()]
-    cache.run(p, x, y, kernels, cold)
+    replay(p, x, y, kernels, cold)
     assert events[-1][0] == "jit"
 
 
-def test_hcu_reuse_binds_current_arguments_and_invalidates_on_storage_or_config_change():
+@pytest.mark.parametrize("prefix", [False, True])
+def test_hcu_reuse_binds_current_arguments_and_invalidates_on_storage_or_config_change(prefix):
     spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1079,8 +1125,10 @@ def test_hcu_reuse_binds_current_arguments_and_invalidates_on_storage_or_config_
                 return Compiled()
             return run
 
-    cache = module.HcuLaunch()
-    launch = cache.bind(Kernel(), (5,))
+    cache = module.PrefixLaunch(1) if prefix else module.HcuLaunch()
+    kernel = Kernel()
+    def launch(*args, **kwargs):
+        return cache.bind(kernel, (5,))(*args, **kwargs)
     x = SimpleNamespace(value=2, dtype="fp32", device=0, data_ptr=lambda: 0x100, size=128)
     x.untyped_storage = lambda: SimpleNamespace(nbytes=lambda: x.size)
     launch(x, 8, B=32, num_warps=1)

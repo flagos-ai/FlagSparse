@@ -1061,7 +1061,8 @@ HCU_CSR_SAMPLE_FIELDS = ("sample_count", "sample_kept", "sample_min_ms", "sample
 
 HCU_CSR_LAUNCH_FIELDS = ("hcu_compiled_enabled", "hcu_compiled_hits", "hcu_jit_misses",
                          "hcu_prebound_enabled", "hcu_prebound_hits", "hcu_merge_main_hits",
-                         "hcu_merge_fixup_hits", "hcu_merge_main_misses", "hcu_merge_fixup_misses")
+                         "hcu_merge_fixup_hits", "hcu_merge_main_misses", "hcu_merge_fixup_misses",
+                         "hcu_v3_enabled", "hcu_fused_checks", "hcu_segbin_hits", "hcu_segbin_misses")
 
 
 def hcu_csr_launch_counts(prepared):
@@ -1069,7 +1070,12 @@ def hcu_csr_launch_counts(prepared):
     launch = getattr(prepared, "_hcu_launch", None)
     main = getattr(launch, "merge_main", None)
     fix = getattr(launch, "merge_fixup", None)
+    seg = getattr(launch, "segbin", None)
     return dict(hcu_compiled_enabled=launch is not None,
+                hcu_v3_enabled=hasattr(launch, "checked_run"),
+                hcu_fused_checks=getattr(launch, "fused_checks", 0),
+                hcu_segbin_hits=seg.hits if seg else 0,
+                hcu_segbin_misses=seg.misses if seg else 0,
                 hcu_compiled_hits=launch.hits if launch else 0,
                 hcu_prebound_enabled=hasattr(launch, "prebound_hits"),
                 hcu_prebound_hits=getattr(launch, "prebound_hits", 0),

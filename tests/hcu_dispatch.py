@@ -104,6 +104,11 @@ def study(module, prepared, rhs, kwargs, expected_meta, save):
             v1 = copy(prepared)
             v1._hcu_launch = HcuLaunch()
             controls["public_v1"] = lambda: run(v1, rhs, **fixed)
+            if hasattr(cache, "checked_run"):
+                from flagsparse.sparse_operations._spmv_hcu_launch import PreboundLaunch
+                v2 = copy(prepared)
+                v2._hcu_launch = PreboundLaunch()
+                controls["public_v2"] = lambda: run(v2, rhs, **fixed)
 
         # Capture the actual arguments of one validated single-kernel route
         # here only. Production never stores references to input/output buffers.
@@ -176,7 +181,7 @@ def _measure(public, rhs, out, reference, save, controls, reused, provider, grap
             else:
                 torch.testing.assert_close(fn(), reference, atol=atol, rtol=rtol)
             report[name] = _sample(cuda, fn)
-            if name in ("public_jit", "public_v1", "compiled_only"):
+            if name in ("public_jit", "public_v1", "public_v2", "compiled_only"):
                 report[name + "_single"] = _sample(cuda, fn, batch=1)
                 report[name + "_host"] = _host_profile(fn)
         report["host_profile"] = _host_profile(public)
@@ -188,6 +193,7 @@ def _measure(public, rhs, out, reference, save, controls, reused, provider, grap
             for name, fn in (("formal", public), ("empty", lambda: None),
                              ("jit_formal", controls.get("public_jit")),
                              ("v1_formal", controls.get("public_v1")),
+                             ("v2_formal", controls.get("public_v2")),
                              ("compiled_formal", controls.get("compiled_only"))):
                 if fn is not None:
                     samples = []

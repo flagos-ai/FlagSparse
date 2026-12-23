@@ -79,7 +79,7 @@ class PreboundLaunch(HcuLaunch):
         self.merge_main = HcuLaunch()
         self.merge_fixup = HcuLaunch()
 
-    def run(self, plan, x, out, kernels, cold):
+    def run(self, plan, x, out, kernels, cold, *, keys=None):
         # Caller has already checked shape/dtype, aliases, device and op.
         # The original kernel may resolve a negative view into a temporary.
         a, col, ptr = plan.data, plan.kernel_indices, plan.kernel_indptr
@@ -87,14 +87,16 @@ class PreboundLaunch(HcuLaunch):
                 or type(a) is not type(x) or type(col) is not type(x) or type(ptr) is not type(x)):
             return cold(plan, x, out)
         raw = plan.raw_function
+        if keys is None:
+            keys = (_storage_key(a), _storage_key(col), _storage_key(ptr),
+                    _storage_key(x), _storage_key(out))
         key = (plan.alg, plan.n_rows, plan.n_cols, plan.max_row_nnz, a.numel(),
-               plan.backend_caps, x.stride(0), out.stride(0),
-               _storage_key(a), _storage_key(col), _storage_key(ptr),
-               _storage_key(x), _storage_key(out))
+               plan.backend_caps, x.stride(0), out.stride(0), *keys)
         for previous, cfg, env, fn, entry, suffix, extra in self.bindings:
             kernel, _, _, options, runner, _, compiled = entry
             if (key != previous or raw is not fn or cfg != plan.config
-                    or env != plan.compiler_environment or getattr(kernel, "pre_run_hooks", None)):
+                    or env != plan.compiler_environment or getattr(kernel, "pre_run_hooks", None)
+                    or ("LAYOUT" in options and options["LAYOUT"] is not plan.thread_layout)):
                 continue
             # Use live tensor arguments even for recycled addresses. The
             # compiled runner obtains the current stream on every invocation.
@@ -135,7 +137,8 @@ class PreboundLaunch(HcuLaunch):
                 return result
             extra, scalars = "indptr", scalars[1:]
         elif kernel not in (kernels.hcu_rows_kernel, kernels.row_subgroup_stream_kernel,
-                            kernels.abc_hcu_rowwindow_single_kernel):
+                            kernels.abc_hcu_rowwindow_single_kernel,
+                            getattr(kernels, "hcu_row_register_kernel", None)):
             return result
         if not all(len(s) == 2 and s[0] is int for s in scalars):
             return result
@@ -147,10 +150,77 @@ class PreboundLaunch(HcuLaunch):
         return result
 
 
+class PrefixLaunch(HcuLaunch):
+    """Merge, fixup and segbin have a fixed tensor prefix and integer arguments."""
+
+    def __init__(self, tensors):
+        super().__init__()
+        self.tensors = tensors
+
+    def bind(self, kernel, grid):
+        entry = self.entry
+        if entry is None or entry[0] is not kernel or entry[1] != grid:
+            return super().bind(kernel, grid)
+        _, _, signature, options, runner, tail, compiled = entry
+        count = self.tensors
+
+        def submit(*args, **kw):
+            # Compare directly instead of allocating nested signature tuples on
+            # each hit. Temporary scratch is always supplied by the caller.
+            if (len(args) == len(signature) and options == kw
+                    and not getattr(kernel, "pre_run_hooks", None)):
+                for j, arg in enumerate(args):
+                    old = signature[j]
+                    if j < count:
+                        if (arg.data_ptr() != old[0] or arg.dtype != old[1] or arg.device != old[2]
+                                or arg.untyped_storage().nbytes() != old[3]):
+                            break
+                    elif type(arg) is not old[0] or arg != old[1]:
+                        break
+                else:
+                    runner(*args, *tail)
+                    self.hits += 1
+                    return compiled
+            return HcuLaunch.bind(self, kernel, grid)(*args, **kw)
+
+        return submit
+
+
+class CheckedLaunch(PreboundLaunch):
+    """V3. Reuse storage lookups within one invocation only."""
+
+    def __init__(self):
+        super().__init__()
+        self.segbin = PrefixLaunch(5)
+        self.merge_main = PrefixLaunch(6)
+        self.merge_fixup = PrefixLaunch(3)
+        self.fused_checks = 0
+
+    def checked_run(self, plan, x, out, kernels, cold):
+        # Caller checked original views using _overlaps. Storage base addresses
+        # catch independent wrappers; data_ptr also distinguishes offset views.
+        a, i, p = plan.data, plan.kernel_indices, plan.kernel_indptr
+        sa, si, sp = a.untyped_storage(), i.untyped_storage(), p.untyped_storage()
+        sx, sy = x.untyped_storage(), out.untyped_storage()
+        dst = sy.data_ptr()
+        if ((dst == sa.data_ptr() and a.numel()) or (dst == si.data_ptr() and i.numel())
+                or (dst == sp.data_ptr() and p.numel()) or (dst == sx.data_ptr() and x.numel())):
+            raise ValueError("out must not overlap input storage")
+        keys = ((a.data_ptr(), a.dtype, a.device, sa.nbytes()),
+                (i.data_ptr(), i.dtype, i.device, si.nbytes()),
+                (p.data_ptr(), p.dtype, p.device, sp.nbytes()),
+                (x.data_ptr(), x.dtype, x.device, sx.nbytes()),
+                (out.data_ptr(), out.dtype, out.device, sy.nbytes()))
+        self.fused_checks += 1
+        return self.run(plan, x, out, kernels, cold, keys=keys)
+
+
 def new_launcher():
     if os.environ.get("FLAGSPARSE_HCU_CSR_COMPILED") != "1":
         return None
     import triton
     if not triton.__version__.startswith("3.6.") or os.environ.get("TRITON_INTERPRET") == "1":
         return None
-    return PreboundLaunch() if os.environ.get("FLAGSPARSE_HCU_CSR_PREBOUND") == "1" else HcuLaunch()
+    if os.environ.get("FLAGSPARSE_HCU_CSR_PREBOUND") != "1":
+        return HcuLaunch()
+    return CheckedLaunch() if os.environ.get("FLAGSPARSE_HCU_CSR_V3") == "1" else PreboundLaunch()

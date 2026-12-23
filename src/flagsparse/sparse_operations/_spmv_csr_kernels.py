@@ -2875,6 +2875,38 @@ def _abc_allocate(T: tl.constexpr, ACC: tl.constexpr):
 
 
 @triton.jit
+def hcu_row_register_kernel(A, I, P, X, Y, M, XS, YS,
+                            R: tl.constexpr, V: tl.constexpr, STEPS: tl.constexpr,
+                            NARROW: tl.constexpr, LAYOUT: tl.constexpr, ACC: tl.constexpr):
+    # Same per-lane product order as the static layout parent. Keep the
+    # rank-2 TLE encoding through reduction; no rank-0 slice or LDS exchange.
+    rows = _abc_tle.gpu.set_layout(tl.arange(0, R), LAYOUT[1])
+    lanes = _abc_tle.gpu.set_layout(tl.arange(0, V), LAYOUT[2])
+    if NARROW:
+        row = tl.program_id(0) * R + rows
+        start = tl.load(P + row, row < M, 0).to(tl.int32)
+        stop = tl.load(P + row + 1, row < M, 0).to(tl.int32)
+    else:
+        row = tl.program_id(0).to(tl.int64) * R + rows.to(tl.int64)
+        start = tl.load(P + row, row < M, 0).to(tl.int64)
+        stop = tl.load(P + row + 1, row < M, 0).to(tl.int64)
+    pos = start[:, None] + lanes[None, :]
+    acc = _abc_tle.gpu.set_layout(tl.zeros((R, V), ACC), LAYOUT[0])
+    for step in tl.static_range(STEPS):
+        p = pos + step * V
+        mask = (row[:, None] < M) & (p < stop[:, None])
+        col = tl.load(I + p, mask, 0)
+        a = tl.load(A + p, mask, 0).to(ACC)
+        # Narrow CSR positions do not imply a narrow strided RHS address.
+        x = tl.load(X + col.to(tl.int64) * tl.cast(XS, tl.int64), mask, 0).to(ACC)
+        acc += a * x
+    # FlagTree 0.7 requires matching row slices on the pointer, value and
+    # mask, including after the low-precision output cast.
+    reduced = tl.sum(acc, 1)
+    _abc_layout_store(Y, row, reduced, reduced, row < M, YS, False, True, LAYOUT)
+
+
+@triton.jit
 def abc_hcu_rowwindow_single_kernel(A, I, P, X, Y, M, XS, YS,
                                 T: tl.constexpr, R: tl.constexpr, V: tl.constexpr,
                                 COMPLEX: tl.constexpr, ACC: tl.constexpr):
@@ -3514,6 +3546,7 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
     from . import _spmv_csr_config as policy
     cfg, alg = prepared.config, policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
     mode = policy.ALPHA_MODES.get(alg, 19)
+    nnz_wave = prepared.alg == "csr_alpha_nnz_wave_raw"
     raw = alg in policy.ALPHA_MODES
     scatter = mode == 26
     component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
@@ -3642,22 +3675,24 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                    int(cfg["search_mode"] == "predictive"), int(cfg["flush_mode"] == "all"))
         elif mode in (20, 21):
             ipt = cfg["events_per_thread"]
-            total = triton.cdiv(m + z, ipt)
+            total = triton.cdiv(z if nnz_wave else m + z, ipt)
             if mode == 20:
                 launch(mode, triton.cdiv(total, threads), ipt)
             elif total:
                 available = cfg["workspace_limit_bytes"] - extra
-                capacity = available // (2 * width) * threads
+                # A segmented wave has two records per wave rather than per CTA.
+                records = 2 * warps if nnz_wave else 2
+                capacity = available // (records * width) * threads
                 if capacity < threads:
                     raise ValueError("boundary merge workspace cannot hold one CTA")
                 for first in range(0, total, capacity):
                     count = min(capacity, triton.cdiv(total - first, threads) * threads)
-                    slots = 2 * (count // threads)
+                    slots = records * (count // threads)
                     aux = torch.empty(16 + slots * (8 + width), dtype=torch.uint8, device=x.device)
                     # For the HCU grid variant the first batch needs no CPU
                     # tensor creation or synchronous host-to-device header copy.
                     # Later batches still carry their 64-bit event offset.
-                    implicit = prepared.alg == "csr_alpha_merge_grid_raw" and first == 0
+                    implicit = (nnz_wave or prepared.alg == "csr_alpha_merge_grid_raw") and first == 0
                     if not implicit:
                         aux[:16].view(torch.int64).copy_(torch.tensor([first, slots], dtype=torch.int64, device=x.device))
                     launch(mode, count // threads, ipt, option=int(implicit), aux=aux)
@@ -3665,7 +3700,7 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
                     partial = aux[16 + slots * 8:].view(component)
                     if (m and policy.is_hcu_caps(prepared.backend_caps)
                             and prepared.compiler_environment.get("hcu_non_mode") == 21
-                            and slots < m):
+                            and (nnz_wave or slots < m)):
                         run_batches += 1
                         # The workspace remains local to this invocation. Recheck
                         # both offset views and the batch size on every launch.
@@ -3707,7 +3742,9 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False):
         return y
     _, compute_ms = phase(compute, timing)
     environment = prepared.compiler_environment
-    if prepared.alg in ("csr_alpha_merge_run_boundary_raw", "csr_alpha_merge_grid_raw"):
+    if nnz_wave:
+        environment = dict(environment, hcu_variant_path="nnz_wave_segments" if batches else "empty_csr")
+    elif prepared.alg in ("csr_alpha_merge_run_boundary_raw", "csr_alpha_merge_grid_raw"):
         path = ("baseline_row_search" if not run_batches else
                 "boundary_runs" if run_batches == batches else "mixed_boundary_batches")
         if prepared.alg == "csr_alpha_merge_grid_raw" and batches:
@@ -3853,6 +3890,15 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
             elif alg == "csr_vector_layout_reduce":
                 abc_vector_layout_kernel[(m,)](*args, m, xs, ys, K=cfg["block_nnz"],
                     EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout, **launch)
+            elif (prepared.alg == "csr_row_register_tle"
+                  and prepared.compiler_environment.get("hcu_register_tile")):
+                r, v, steps, narrow = prepared.compiler_environment["hcu_register_tile"]
+                grid = (triton.cdiv(m, r),)
+                cache = prepared._hcu_launch if hcu_output_only else None
+                invoke = cache.bind(hcu_row_register_kernel, grid) if cache else hcu_row_register_kernel[grid]
+                invoke(*args, m, xs, ys, R=r, V=v, STEPS=steps, NARROW=narrow,
+                       LAYOUT=prepared.thread_layout, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                       num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
             elif alg == "csr_static_layout_reduce":
                 abc_static_layout_kernel[(triton.cdiv(m, cfg["rows_per_group"]),)](
                     *args, m, xs, ys, R=cfg["rows_per_group"], V=cfg["lanes_per_row"],
@@ -3877,8 +3923,10 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False):
         initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",
         output_conversion="final_copy_cast" if extra else "final_store",
         layout_contract=("parent_row_lane_slices" if cfg.get("layout_mode") == "explicit" else "compiler"),
-        loop_bound_strategy=("scalar_row_pointer_fold" if alg == "csr_static_layout_reduce" else "native"),
-        control_pointer_loads_model_per_cta=(2 * cfg["rows_per_group"] if alg == "csr_static_layout_reduce" else 0),
+        loop_bound_strategy=("prepared_max" if "hcu_register_tile" in prepared.compiler_environment
+                             else "scalar_row_pointer_fold" if alg == "csr_static_layout_reduce" else "native"),
+        control_pointer_loads_model_per_cta=(2 * cfg["rows_per_group"] if alg == "csr_static_layout_reduce"
+                                            and "hcu_register_tile" not in prepared.compiler_environment else 0),
         fragment_merge_strategy=(cfg["hcu_fragment_merge"] if policy.is_hcu_caps(prepared.backend_caps)
                                  else "cta_segmented_scan") if alg == "csr_merge_classified_atomic" else "native",
         atomic_memory_scope=cfg.get("hcu_atomic_scope", "gpu") if alg in (

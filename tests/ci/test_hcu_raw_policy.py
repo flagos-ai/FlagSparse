@@ -362,7 +362,7 @@ def test_hcu_non_raw_mode_and_width_change_compiled_identity(hcu_binding):
         keys.add(handle.cache_key)
 
 
-@pytest.mark.parametrize("mode,key", [(17, "vector_wave"), (21, "merge_grid")])
+@pytest.mark.parametrize("mode,key", [(17, "vector_wave"), (21, "merge_grid"), (21, "nnz_wave")])
 def test_hcu_wave_and_grid_are_separate_raw_sources(hcu_binding, mode, key):
     module, caps, *_ = hcu_binding
     options = dict(tile_capacity=256, scratch_bytes=8208, non_mode=mode, non_q=4)

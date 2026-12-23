@@ -63,6 +63,8 @@ HCU_NON_VARIANTS = {
     "csr_rowwindow_wave_smem_reduce": "csr_rowwindow_smem_reduce",
     "csr_alpha_vector_wave_raw": "csr_alpha_vector_raw",
     "csr_alpha_merge_grid_raw": "csr_alpha_merge_boundary_raw",
+    "csr_alpha_nnz_wave_raw": "csr_alpha_merge_boundary_raw",
+    "csr_row_register_tle": "csr_static_layout_reduce",
 }
 HCU_VARIANT_FIELDS = ("hcu_variant_base", "hcu_variant_path")
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -93,6 +95,8 @@ class _AlphaRawSource:
                 prefix += "#define FLAGSPARSE_HCU_VECTOR_WAVE 1\n"
             if self.hcu_resources.get("merge_grid"):
                 prefix += "#define FLAGSPARSE_HCU_MERGE_GRID 1\n"
+            if self.hcu_resources.get("nnz_wave"):
+                prefix += "#define FLAGSPARSE_HCU_NNZ_WAVE 1\n"
             if "non_mode" in self.hcu_resources:
                 for key in ("non_mode", "non_q"):
                     prefix += f"#define FLAGSPARSE_HCU_{key.upper()} {int(self.hcu_resources[key])}\n"
@@ -453,7 +457,8 @@ def algorithm_spec(alg):
         spec.update(name=name, ops=("non",), backends=("rocm",), compiler_backend="hcu",
                     hcu_variant_base=base, transpose_strategy="unsupported",
                     runtime_process=False, runtime_process_ops=(), validation="hardware_unverified")
-        if base in ("legacy_rowpar", "row_tile", "row_vector", "row_subgroup_stream") or name == "csr_alpha_vector_wave_raw":
+        if base in ("legacy_rowpar", "row_tile", "row_vector", "row_subgroup_stream") or name in (
+                "csr_alpha_vector_wave_raw", "csr_alpha_nnz_wave_raw", "csr_row_register_tle"):
             spec["value_dtypes"] = ("float16", "bfloat16", "float32", "float64")
             spec["compute_dtype_by_input"] = {dt: compute_dtype(base, dt) for dt in spec["value_dtypes"]}
         return spec
@@ -1014,6 +1019,17 @@ def hcu_row_geometry(route, config, maximum):
             return (section["rows_per_program"], v, steps, section["num_warps"])
         return (128 // v, v, steps, 2)
     return None
+
+
+def hcu_register_tile(config, maximum, rows, nnz, half):
+    """One FP32 accumulator per short-row lane, two independent rows for half inputs."""
+    v = config["lanes_per_row"]
+    r = config["rows_per_group"] * (2 if half else 1)
+    steps = max(1, (maximum + v - 1) // v)
+    if config["layout_mode"] != "explicit" or steps > 4:
+        return None
+    # Include masked tail row IDs, row+1, and all unrolled positions.
+    return r, v, steps, max(rows + r, nnz + steps * v) <= (1 << 31) - 1
 
 
 def hcu_non_raw_constants(alg, config, nnz, rows):
