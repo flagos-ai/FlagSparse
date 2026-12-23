@@ -13,6 +13,15 @@ export FLAGSPARSE_LLVM_ENV=${FLAGSPARSE_LLVM_ENV:-$FLAGSPARSE_RUN_ROOT/soft/llvm
 [[ -f tools/run_cuda_tests.sbatch && -f run_flagsparse_pytest.py ]] || {
     echo "Run this script in the FlagSparse project root." >&2; exit 2;
 }
+# A user who entered Singularity manually already has a container and vpy.
+# Leave the host wrapper unchanged when invoked outside this session.
+if [[ -n ${FLAGSPARSE_CUDA_SESSION_REPO:-} ]]; then
+    [[ "$PWD" -ef "$FLAGSPARSE_CUDA_SESSION_REPO" && -n ${VIRTUAL_ENV:-} &&
+       "$VIRTUAL_ENV" -ef "$FLAGSPARSE_VENV" && "$(dirname "$(command -v python)")" -ef "$FLAGSPARSE_VENV/bin" ]] || {
+        echo "CUDA session project or Python changed. Check the active venv and working directory." >&2; exit 2;
+    }
+    export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1
+fi
 mkdir -p "$PWD/slurm_results"
 mode=${FLAGSPARSE_CUDA_CSR_LAUNCH:-jit}
 tag=$stage
@@ -23,6 +32,10 @@ if [[ $stage == full ]]; then
     # Each child has an independent output directory. Accuracy failures in a
     # sweep must not prevent collecting the remaining controls and traces.
     export FLAGSPARSE_CUDA_CSR_BUNDLE=$out
+    if [[ -n ${FLAGSPARSE_CUDA_SESSION_REPO:-} ]]; then
+        python tools/ci/check_gpu_environment.py --require-cuda --require-flagtree \
+            --metadata "$out/gpu_environment.json" 2>&1 | tee "$out/environment.log"
+    fi
     printf 'stage\tmode\texit_code\n' > "$out/status.tsv"
     failed=0
     function run_cuda_comparison_stage {
@@ -78,4 +91,8 @@ case "$stage" in
                     csr_cursor_stream_atomic csr_alpha_vector_raw csr_alpha_adaptive_raw)
         ;;
 esac
-"${wrapper[@]}" --entry "$entry" -- "${args[@]}" --output-dir "$out/data" 2>&1 | tee "$out/launch.log"
+if [[ -n ${FLAGSPARSE_CUDA_SESSION_REPO:-} ]]; then
+    python "$entry" "${args[@]}" --output-dir "$out/data" 2>&1 | tee "$out/launch.log"
+else
+    "${wrapper[@]}" --entry "$entry" -- "${args[@]}" --output-dir "$out/data" 2>&1 | tee "$out/launch.log"
+fi
