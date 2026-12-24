@@ -531,7 +531,7 @@ outputs compare against CPU int32 references.
 
 ## Performance
 
-See the [operator benchmark results](./FlagSparse.md) in the repository root.
+See the [operator benchmark results](./FlagSparse-performance.md) in the repository root.
 
 - `benchmark/performance_utils.py` defines the pytest-style performance base class, default metrics (`latency_base`, `latency`, `speedup`), median timing, warmup/iteration controls, CUDA synchronization, CSV record helpers, and the two-level average speedup rule.
 - `benchmark/attri_util.py` and `benchmark/core_shapes.yaml` keep default and special shape grids centralized.
