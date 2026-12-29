@@ -790,6 +790,11 @@ def benchmark_isolated(payload, *, log_prefix, timeout=180):
             result = json.loads(response.read_text(encoding="utf-8"))
             if result.get("vendor_status") not in ("PASS", "FAIL", "SKIP", "ERROR"):
                 raise ValueError("missing vendor status")
+            if payload.get("hcu_standard") and result["vendor_status"] in ("PASS", "FAIL"):
+                # Return only the timed output. The parent already owns the
+                # extended-precision reference; never pickle its C++ buffer.
+                result["_hcu_output"] = torch.load(response.with_suffix(".pt"), map_location="cpu",
+                                                   weights_only=True)
         except (ValueError, OSError, AttributeError) as exc:
             return dict(logs, vendor_status="ERROR", vendor_exit_code=child.returncode, vendor_error_stage="response",
                         vendor_reason=f"invalid vendor worker response: {exc}")
@@ -931,6 +936,11 @@ def _isolated_benchmark_worker(request, response):
             actual, elapsed = cuda_event_benchmark_filtered(plan.run, payload["warmup"], payload["iters"])
         stage = "correctness"
         actual = actual.cpu()
+        if payload.get("hcu_standard"):
+            # Compare the same rounded results as FlagSparse's check_result.
+            # Save the original dtype for the parent's per-row check.
+            torch.save(actual, Path(response).with_suffix(".pt"))
+            actual, golden = actual.double(), golden.double()
         metrics = tensor_accuracy_metrics(actual, golden, payload["rtol"], payload["atol"])
         passed = metrics["passed"] and all(value["passed"] for key, value in diagnostics.items()
                                          if key != "wide_then_narrow")
