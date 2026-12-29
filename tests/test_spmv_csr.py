@@ -100,6 +100,8 @@ def parser():
     p.add_argument("--synthetic", action="store_true")
     p.add_argument("--standard-input", action="store_true",
                    help="fixed real CSR inputs and extended CPU row checks, native timing")
+    p.add_argument("--hcu-mixed-row-check", action="store_true",
+                   help="check HCU mixed CSR rows with the original seed-2026 random RHS")
     p.add_argument("--manifest-dir", type=Path,
                    help="verify a standard dataset directory using its JSON and matrix_check.csv")
     p.add_argument("--dtypes", "--dtype", default="float32,float64")
@@ -254,14 +256,22 @@ def _csr_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, ato
 
 
 def configure_inputs(p, args):
+    replay = args.hcu_mixed_row_check
+    combos = getattr(args, "type_combos", None)
+    if replay and (not combos or args.standard_input):
+        p.error("--hcu-mixed-row-check needs --type-combos without --standard-input")
     if args.index_dtypes is None:
-        args.index_dtypes = "int32" if args.standard_input else "int32,int64"
-    if not args.standard_input:
-        if args.manifest_dir:
-            p.error("--manifest-dir requires --standard-input")
+        args.index_dtypes = "int32" if args.standard_input or replay else "int32,int64"
+    if args.manifest_dir and not args.standard_input:
+        p.error("--manifest-dir requires --standard-input")
+    if not (args.standard_input or replay):
         return
-    if args.synthetic or not args.paths or args.cuda_csr_rhs_seed is not None or getattr(args, "type_combos", None):
-        p.error("--standard-input requires matrix files and excludes synthetic, seeded RHS and type combos")
+    if args.synthetic or not args.paths or args.cuda_csr_rhs_seed is not None:
+        p.error("row checks require matrix files and exclude synthetic and custom seeded RHS")
+    if combos and (args.cuda_csr_public or any(
+            item.strip().split(":")[0].strip() not in ("float16", "bfloat16")
+            for item in combos.split(","))):
+        p.error("mixed row checks require HCU FP16/BF16 type combinations")
     if args.ops != "non" or args.index_dtypes != "int32" or args.indptr_dtypes not in (None, "int32"):
         p.error("--standard-input supports only non and int32/int32")
     requested = set(args.dtypes.replace(" ", ",").split(",")) - {""}

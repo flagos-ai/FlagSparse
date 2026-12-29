@@ -28,7 +28,7 @@ python tests/test_spmv_csr.py "$STORE/suitesparse_validation_100" \
   --standard-input --manifest-dir "$MANIFEST" --alg auto --csv-csr validation.csv
 ```
 
-省略 --standard-input 时沿用原有输入、索引组合、判定和 CSV。启用后只支持真实矩阵文件、op=non、int32 列索引与行指针，以及 A、x、y 同为 FP32 或 FP64。省略 --manifest-dir 可单独检查本地文件。设备运行每次只使用一种精度，fp32_underflow_count 未配对时记作 N/A，配对统计见 CPU 核验。
+常规标准模式只支持真实矩阵文件、op=non、int32 列索引与行指针，以及 A、x、y 同为 FP32 或 FP64。省略 --manifest-dir 可单独检查本地文件。设备运行每次只使用一种精度，fp32_underflow_count 未配对时记作 N/A，配对统计见 CPU 核验。
 
 - 复用 tests.mtx_fast.load_csr，保留显式零及下溢零。零基列号 j 的分子为 ((17*j+13) % 31)-15，分子和 7 按目标类型相除。CPU 参考与设备使用同一份已舍入的 A 和 x。
 - 每个乘数先提升到 long double，逐行按 CSR 顺序累加乘积和绝对乘积。行长按实际存储条目计算。FP32 和 FP64 分别取 u = 2⁻²⁴ 和 2⁻⁵³。
@@ -36,3 +36,9 @@ python tests/test_spmv_csr.py "$STORE/suitesparse_validation_100" \
 - 对同一份 FlagSparse 输出分别记录 allclose_status、row_bound_status。两者均通过时 status 才为 PASS。原有 max_error 属于 allclose，max_abs_error 来自扩展精度判定。出现错误请核对 status 和 reason，设备脚本保持原有退出码约定。
 - HCU 标准模式下，hipSPARSE C API 的计时输出也按同一份参考值做两项检查，分别记为 vendor_allclose_status、vendor_row_bound_status。任一项失败时 vendor_status 为 FAIL，保留 vendor_ms。仅当双方均通过、计算精度一致且计时有效时，才填写 speedup_vs_vendor。raw_speedup_vs_vendor 仅用于诊断。
 - 参考计算、输出回传和精度检查均在计时区间外。沿用已有 measure_route 计时，未实现独立的标准性能采样或排名。检查 CSV 中的 status 和 vendor_status，命令返回 0 也可能存在失败行。
+
+### HCU Mixed
+
+在 HCU 上给 CSR Non 的 `--type-combos` 增加 `--standard-input` 可使用同一周期向量。A 和 x 同为 float16 或 bfloat16，输出为同类型或 float32。需要复查旧用例时用 `--hcu-mixed-row-check` 替换 `--standard-input`，恢复 seed 2026 的随机向量。两个选项均省略时保持普通组合测试的原有行为。
+
+先按实际存储精度量化 A 和 x，再精确提升到 FP32 供扩展精度参考计算。allclose 沿用原组合测试的 FP64 参考、目标输出舍入及容差。逐行上界使用 FP32 累加的 u；窄输出额外允许一次最终舍入的半个输出 ULP，包含次正规数。全零尺度仍要求精确为零。allclose_failed_rows 保存前 32 个失败位置的诊断，failed_elements 为总数。有限输入或参考结果转为目标类型时溢出记为 SKIP，分别记录 input_overflow_count 和 output_overflow_count，不自动缩放。实际算子产生的非有限输出仍为 FAIL。

@@ -1278,6 +1278,19 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     if operator == "spmv_csr" and backend == "rocm":
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
         hcu_csr = is_hcu_runtime()
+    mixed_rows = operator == "spmv_csr" and (
+        getattr(args, "standard_input", False) or getattr(args, "hcu_mixed_row_check", False))
+    if mixed_rows:
+        if not hcu_csr or cuda_public or any(c[0] not in ("float16", "bfloat16") for c in combos):
+            parser.error("mixed CSR row checks require the HCU runtime and FP16/BF16 inputs")
+        from benchmark.standard import mixed
+        manifest = {}
+        if args.manifest_dir:
+            from benchmark.standard.dataset import entries
+            manifest = entries(args.paths[0], args.manifest_dir)
+            paths = list(manifest)
+        print("HCU mixed Non CSR: quantized A/x, FP32 accumulation, FP64 allclose reference "
+              "and extended row bounds outside prepared-run events.")
     metrics_enabled = getattr(args, "perf_metrics", False)
     environment = {}
     if metrics_enabled:
@@ -1361,6 +1374,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                    "cpu_gpu_overlap_risk", "reference_bandwidth_gbs", "reference_bandwidth_source",
                    "reference_peak_gflops", "reference_peak_source", "logical_bw_ratio", "gpu_logical_bw_ratio",
                    "logical_roofline_gflops", "gpu_logical_roofline_ratio", "csr_structure", "coo_structure", "csc_structure"]
+    if mixed_rows:
+        fields.extend(mixed.FIELDS)
     fields = list(dict.fromkeys(fields))
     if args.locality_diagnostics and not csv_path:
         parser.error("--locality-diagnostics requires a CSV output path")
@@ -1443,7 +1458,32 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
             dtype, rhs_dtype, output_dtype = (getattr(torch, item) for item in combo)
             compute_dtype = torch.float64 if output_dtype == torch.float64 else torch.float32
             # Construct once per matrix/type; quantize before forming the CPU golden.
-            if source is None or diagnostic:
+            if mixed_rows:
+                input_info = {}
+                try:
+                    src, quantized, mixed_rhs, row_ref, mixed_host, mixed_golden = mixed.prepare_input(
+                        source, dtype, output_dtype, input_info, entry=manifest.get(source),
+                        standard=args.standard_input)
+                    a, first, second, shape = src.data, src.indices, src.indptr, src.shape
+                except Exception as exc:
+                    checkpoint = None
+                    status = "SKIP" if isinstance(exc, mixed.OutOfRange) else "ERROR"
+                    if status == "ERROR":
+                        traceback.print_exc()
+                    names = (query(op="non", dtype=dtype, rhs_dtype=rhs_dtype, out_dtype=output_dtype,
+                                   backend=backend) if requested in ("all", "compare") else requested.split(","))
+                    for name in names:
+                        if name not in exclusions:
+                            emit(dict(input_info, matrix=source_name, dtype=combo[0], type_combo=":".join(combo),
+                                      a_dtype=combo[0], rhs_dtype=combo[1], output_dtype=combo[2],
+                                      compute_dtype="float32", op="non", op_a="non", op_b="non",
+                                      layout=layouts[0], dense_cols=ns[0], alg=name, backend=backend,
+                                      index_dtype="int32", indptr_dtype="int32", status=status, reason=str(exc),
+                                      vendor_status="SKIP", vendor_reason="input unavailable"))
+                    if args.fail_fast and status == "ERROR":
+                        raise
+                    continue
+            elif source is None or diagnostic:
                 import scipy.sparse as sparse
                 if diagnostic == "ones_fanin":
                     length = source[1]
@@ -1459,7 +1499,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
             progress("input_conversion_and_fingerprint", context)
             source_nonfinite = int((~torch.isfinite(a)).sum())
             source_max_abs = float(a.abs().max()) if a.numel() else 0.0
-            a = a.to(dtype)
+            a = quantized if mixed_rows else a.to(dtype)
             matrix_fingerprint = None
             if metrics_enabled:
                 import hashlib
@@ -1468,9 +1508,12 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                     digest.update(tensor.contiguous().view(torch.uint8).numpy().tobytes())
                 matrix_fingerprint = digest.hexdigest()
             import scipy.sparse as sparse
-            values = a.double().numpy()
-            host = (sparse.coo_matrix((values, (first.numpy(), second.numpy())), shape=shape)
-                    if fmt == "coo" else getattr(sparse, fmt + "_matrix")((values, first.numpy(), second.numpy()), shape=shape))
+            if mixed_rows:
+                host = mixed_host
+            else:
+                values = a.double().numpy()
+                host = (sparse.coo_matrix((values, (first.numpy(), second.numpy())), shape=shape)
+                        if fmt == "coo" else getattr(sparse, fmt + "_matrix")((values, first.numpy(), second.numpy()), shape=shape))
             for op, op_b, layout, ncols in itertools.product(ops, op_bs, layouts, ns):
                 structure_cache = {}
                 execution_ptr = ((host if op == "non" else host.T).tocsr().indptr
@@ -1484,7 +1527,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                 context.update(op_a=op, op_b=op_b, layout=layout, dense_cols=ncols)
                 progress("reference_and_rhs", context)
                 inner = shape[1] if op == "non" else shape[0]
-                if cuda_public and cuda_rhs_seed is not None:
+                if mixed_rows:
+                    effective = mixed_rhs
+                elif cuda_public and cuda_rhs_seed is not None:
                     generator = torch.Generator(device="cpu").manual_seed(cuda_rhs_seed)
                     effective = torch.randn(inner, generator=generator, dtype=torch.float64).to(rhs_dtype)
                 else:
@@ -1498,7 +1543,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                 if metrics_enabled or cuda_public:
                     import hashlib
                     rhs_fingerprint = hashlib.sha256(effective.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
-                golden = (host if op == "non" else host.T) @ effective.double().numpy()
+                golden = mixed_golden if mixed_rows else (host if op == "non" else host.T) @ effective.double().numpy()
                 rhs = (effective.T if matrix and op_b != "non" else effective).to(device)
                 if matrix:
                     rhs = rhs.contiguous() if layout == "row" else rhs.T.contiguous().T
@@ -1543,6 +1588,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 row["coo_structure"] = coo_structure
                             if csc_structure is not None:
                                 row["csc_structure"] = csc_structure
+                        if mixed_rows:
+                            row.update(input_info, reference="cpu_fp64_quantized_inputs+long_double_rows")
                         if cuda_public:
                             row.update(input_seed=cuda_rhs_seed if cuda_rhs_seed is not None else 2026,
                                        rhs_source_dtype="float64" if cuda_rhs_seed is not None else str(torch.get_default_dtype()).removeprefix("torch."),
@@ -1661,10 +1708,18 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 row["prepared_useful_gflops"] = row["useful_flops"] / (wall_ms * 1e6) if wall_ms > 0 else None
                                 row["prepared_logical_gbs"] = row["logical_bytes"] / (wall_ms * 1e6) if wall_ms > 0 else None
                             progress("accuracy", row)
-                            accuracy = tensor_accuracy_metrics(result, torch.as_tensor(golden).to(output_dtype),
-                                                               *close_tolerances(output_dtype))
-                            row.update({key: value for key, value in accuracy.items() if key != "passed"})
-                            row["status"] = "PASS" if accuracy["passed"] else "FAIL"
+                            if mixed_rows:
+                                if str(row["compute_dtype"]).removeprefix("torch.") != "float32":
+                                    raise ValueError("HCU mixed row bounds require FP32 accumulation")
+                                row.update(mixed.check_output(row_ref, result, golden, output_dtype,
+                                                              *close_tolerances(output_dtype)))
+                                row["status"] = ("PASS" if row["allclose_status"] == row["row_bound_status"] == "PASS"
+                                                 else "FAIL")
+                            else:
+                                accuracy = tensor_accuracy_metrics(result, torch.as_tensor(golden).to(output_dtype),
+                                                                   *close_tolerances(output_dtype))
+                                row.update({key: value for key, value in accuracy.items() if key != "passed"})
+                                row["status"] = "PASS" if accuracy["passed"] else "FAIL"
                             if row["status"] == "FAIL":
                                 row["reason"] = "correctness check failed"
                             row.update(input_nonfinite=int((~torch.isfinite(a)).sum()),
@@ -1749,10 +1804,18 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                         elif hcu_csr:
                                             payload["hcu_csr_event"] = True
                                             payload["hcu_record_samples"] = metrics_enabled
+                                            if mixed_rows:
+                                                payload["hcu_standard"] = True
                                         progress("vendor_worker", row)
                                         vendor_result = vendor.benchmark_isolated(
                                             payload, log_prefix=vendor_log_dir / f"case_{vendor_case:06d}_variant_{len(vendor_results)}",
                                             timeout=args.vendor_timeout)
+                                        if mixed_rows and vendor_result.get("vendor_status") in ("PASS", "FAIL"):
+                                            checks = mixed.check_output(row_ref, vendor_result.pop("_hcu_output"),
+                                                                        golden, output_dtype, rtol, atol)
+                                            vendor_result.update({"vendor_" + k: v for k, v in checks.items()})
+                                            if checks["allclose_status"] != "PASS" or checks["row_bound_status"] != "PASS":
+                                                vendor_result.update(vendor_status="FAIL", vendor_reason="mixed accuracy failed")
                                         vendor_results[vendor_key] = vendor_result
                                     row.update({key: value for key, value in vendor_result.items() if key.startswith("vendor_")})
                                     if cuda_public:

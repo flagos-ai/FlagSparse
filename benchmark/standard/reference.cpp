@@ -85,7 +85,8 @@ extern "C" int reference(int bits, int m, const void* a, const int32_t* ci,
     return compute(m, static_cast<const double*>(a), ci, rp, static_cast<const double*>(x), rows);
 }
 
-extern "C" void check_rows(int bits, int m, const char* rows, const void* y, Result* out) {
+static void check_impl(int bits, int m, const char* rows, const void* y, Result* out,
+                       int output_precision) {
     ScopedPrecision precision;
     const long double u = bits == 32 ? 0x1p-24L : 0x1p-53L;
     long double max_abs = -1, max_ratio = -1;
@@ -114,8 +115,19 @@ extern "C" void check_rows(int bits, int m, const char* rows, const void* y, Res
                 fail = value != 0;
             } else {
                 const long double rho = error / r.scale;
-                fail = rho > 4 * nu;
-                const long double ratio = rho / (4 * nu);
+                long double bound = 4 * nu;
+                if (output_precision) {
+                    // FP32 accumulation followed by a single narrower store. Add
+                    // only half an output ULP, including subnormal and binade edges.
+                    int exponent = 0;
+                    const long double fraction = std::frexp(std::abs(value), &exponent);
+                    if (fraction == 0.5L && magnitude < std::abs(value)) --exponent;
+                    const int minimum = output_precision == 11 ? -13 : -125;
+                    if (value == 0 || exponent < minimum) exponent = minimum;
+                    bound += std::ldexp(1.0L, exponent - output_precision - 1) / r.scale;
+                }
+                fail = rho > bound;
+                const long double ratio = rho / bound;
                 if (ratio > max_ratio) {
                     max_ratio = ratio;
                     out->worst_bound_row = i;
@@ -128,4 +140,12 @@ extern "C" void check_rows(int bits, int m, const char* rows, const void* y, Res
             ++out->mismatch_count;
         }
     }
+}
+
+extern "C" void check_rows(int bits, int m, const char* rows, const void* y, Result* out) {
+    check_impl(bits, m, rows, y, out, 0);
+}
+
+extern "C" void check_mixed_rows(int precision, int m, const char* rows, const float* y, Result* out) {
+    check_impl(32, m, rows, y, out, precision);
 }

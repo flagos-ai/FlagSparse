@@ -25,6 +25,52 @@ def single_row(values, dtype, x=None):
 
 
 class StandardSpmv(unittest.TestCase):
+    def test_hcu_mixed_inputs_and_replay(self):
+        from benchmark.standard.mixed import prepare_input
+        path = self.matrix("real general\n2 3 3\n1 1 0\n1 2 1e-10\n2 3 1.1\n")
+        for dtype in (torch.float16, torch.bfloat16):
+            info = {}
+            src, a, x, ref, _, _ = prepare_input(path, dtype, torch.float32, info)
+            self.assertTrue(torch.equal(x, standard_rhs(3, torch.float64).to(dtype)))
+            self.assertEqual(ref.inspect_row(1)[0], float(a[-1]) * float(x[-1]))
+            self.assertEqual(info["input_underflow_count"], int(dtype == torch.float16))
+            self.assertEqual(info["nnz_stored"], 3)
+            self.assertEqual(len(info["data_fingerprint"]), 64)
+            _, _, old_x, _, _, _ = prepare_input(path, dtype, dtype, info, standard=False)
+            self.assertTrue(torch.equal(old_x, torch.randn(3, generator=torch.Generator().manual_seed(2026)).to(dtype)))
+
+    def test_hcu_mixed_store_rounding_and_zero(self):
+        for dtype, p in ((torch.float16, 11), (torch.bfloat16, 8)):
+            half = 2.**-p
+            ref = Reference(single_row([1., half], torch.float32))
+            self.assertEqual(ref.check_mixed(torch.tensor([1.], dtype=dtype), dtype)["row_bound_status"], "PASS")
+            self.assertEqual(ref.check_mixed(torch.tensor([1.+4*half], dtype=dtype), dtype)["row_bound_status"], "FAIL")
+            self.assertEqual(ref.check_mixed(torch.ones(1), torch.float32)["row_bound_status"], "FAIL")
+            zero = Reference(single_row([0.], torch.float32))
+            self.assertEqual(zero.check_mixed(torch.tensor([1.], dtype=dtype), dtype)["mismatch_count"], 1)
+            with self.assertRaises(ValueError):
+                zero.check_mixed(torch.ones(1), dtype)
+        sub = Reference(single_row([2.**-25], torch.float32))
+        self.assertEqual(sub.check_mixed(torch.zeros(1, dtype=torch.float16), torch.float16)["row_bound_status"], "PASS")
+
+    def test_hcu_mixed_cancellation_and_allclose_details(self):
+        from benchmark.standard.mixed import check_output
+        ref = Reference(single_row([1024., -1024., 1.], torch.float32))
+        result = check_output(ref, torch.tensor([1.00001]), torch.ones(1), torch.float32, 1.3e-6, 1.3e-6)
+        self.assertEqual((result["allclose_status"], result["row_bound_status"]), ("FAIL", "PASS"))
+        self.assertIn('"row":0', result["allclose_failed_rows"])
+        result = check_output(ref, torch.tensor([float("nan")]), torch.ones(1), torch.float32, 1e-6, 1e-6)
+        self.assertEqual(result["nonfinite_count"], 1)
+
+    def test_hcu_mixed_range_is_not_a_kernel_failure(self):
+        from benchmark.standard.mixed import OutOfRange, prepare_input
+        for column, value, field in ((1, 70000, "input_overflow_count"), (2, 60000, "output_overflow_count")):
+            path = self.matrix(f"real general\n1 3 1\n1 {column} {value}\n")
+            info = {}
+            with self.assertRaises(OutOfRange):
+                prepare_input(path, torch.float16, torch.float16, info)
+            self.assertEqual(info[field], 1)
+
     def test_hcu_standard_vendor_checks_timed_output_and_retains_time(self):
         import json
         import subprocess
@@ -162,6 +208,13 @@ class StandardSpmv(unittest.TestCase):
         self.assertFalse(native.standard_input)
         self.assertEqual(native.index_dtypes, "int32,int64")
         self.assertEqual(parse("--standard-input", "a.mtx").index_dtypes, "int32")
+        combo = "--type-combos=float16:float16:float32"
+        for flag in ("--standard-input", "--hcu-mixed-row-check"):
+            self.assertEqual(parse("a.mtx", flag, combo).index_dtypes, "int32")
+        for flags in (("--hcu-mixed-row-check",), ("--standard-input", "--hcu-mixed-row-check", combo),
+                      ("--standard-input", combo, "--cuda-csr-public")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parse("a.mtx", *flags)
         for option in ("--synthetic", "--ops=trans", "--index-dtype=int64", "--dtype=complex64",
                        "--cuda-csr-rhs-seed=1", "--type-combos=x"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):

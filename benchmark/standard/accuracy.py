@@ -49,6 +49,8 @@ def _library():
     lib.reference.argtypes = [ct.c_int, ct.c_int, ptr, ptr, ptr, ptr, ptr]
     lib.check_rows.argtypes = [ct.c_int, ct.c_int, ptr, ptr, ct.POINTER(_Result)]
     lib.check_rows.restype = None
+    lib.check_mixed_rows.argtypes = lib.check_rows.argtypes
+    lib.check_mixed_rows.restype = None
     lib.inspect_row.argtypes = [ptr, ct.c_int, ct.POINTER(ct.c_double)]
     lib.inspect_row.restype = None
     return lib
@@ -87,8 +89,21 @@ class Reference:
         if actual.dtype != self.dtype or actual.shape != (self.m,) or actual.layout != torch.strided:
             raise ValueError("incorrect output dtype, shape or layout")
         y = actual.detach().cpu().resolve_neg().contiguous()
+        return self._check(y, _library().check_rows, self.bits)
+
+    def check_mixed(self, actual, output_dtype):
+        if (self.dtype != torch.float32 or actual.dtype != output_dtype
+                or actual.shape != (self.m,) or actual.layout != torch.strided
+                or output_dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+            raise ValueError("incorrect mixed output dtype, shape or layout")
+        # All three output formats widen exactly to a contiguous FP32 buffer.
+        y = actual.detach().cpu().resolve_neg().float().contiguous()
+        precision = {torch.float16: 11, torch.bfloat16: 8, torch.float32: 0}[output_dtype]
+        return self._check(y, _library().check_mixed_rows, precision)
+
+    def _check(self, y, checker, precision):
         result = _Result()
-        _library().check_rows(self.bits, self.m, self._rows, y.data_ptr(), ct.byref(result))
+        checker(precision, self.m, self._rows, y.data_ptr(), ct.byref(result))
         stats = {key: getattr(result, key) for key, _ in result._fields_}
         for field in ("first_failure_row", "max_abs_row", "worst_bound_row"):
             if stats[field] == -1:
