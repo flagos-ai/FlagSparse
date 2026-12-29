@@ -1706,11 +1706,13 @@ def _configure_spmv_route(prepared, alg, config=None):
                 if variant:
                     resources.update(_csr_config.hcu_non_raw_constants(
                         resolved, actual, prepared.data.numel(), prepared.n_rows))
-                    if route == "csr_alpha_vector_wave_raw":
+                    if route in ("csr_alpha_vector_wave_raw", "csr_alpha_pair_raw"):
                         resources["vector_wave"] = True
+                    if route == "csr_alpha_pair_raw":
+                        resources["vector_pair"] = True
                     if route == "csr_alpha_merge_grid_raw":
                         resources["merge_grid"] = True
-                    if route == "csr_alpha_nnz_wave_raw":
+                    if route in ("csr_alpha_nnz_wave_raw", "csr_alpha_nnz_batch_raw"):
                         resources["nnz_wave"] = True
                 raw_function, compiler_environment = prepare_w1_raw(
                     caps=caps, alpha=True, hcu_resources=resources)
@@ -1841,6 +1843,27 @@ def _configure_spmv_route(prepared, alg, config=None):
             else:
                 compiler_environment["hcu_row_geometry"] = geometry
                 compiler_environment["hcu_variant_path"] = "rows_%dx%d_steps%d_w%d" % geometry
+        elif route == "csr_alpha_pair_raw":
+            compiler_environment["hcu_variant_path"] = "pair_aligned_wave64"
+        elif route in ("csr_row_tile_pair", "csr_row_register_pair_tle"):
+            register = route == "csr_row_register_pair_tle"
+            if register and actual["layout_mode"] != "explicit":
+                raise ValueError("csr_row_register_pair_tle requires explicit layout")
+            section = actual if register else actual["row_tile"]
+            r, v, steps, narrow, waves = _csr_config.hcu_low_tile(
+                prepared.n_rows, prepared.data.numel(), prepared.max_row_nnz, prepared.kernel_indptr.dtype,
+                register=register, override=section if config is not None else None)
+            if waves * 64 > caps.max_threads_per_block:
+                waves = 1
+            if register:
+                actual.update(lanes_per_row=v, num_warps=waves, rows_per_group=r)
+                prepared.thread_layout = prepare_thread_layout(resolved, actual, caps=caps)
+                compiler_environment["hcu_register_tile"] = (r, v, steps, narrow)
+            else:
+                section.update(lanes_per_row=v, num_warps=waves, rows_per_program=r)
+                compiler_environment["hcu_pair_tile"] = (r, v, steps, narrow)
+            bound = f"fixed{steps}" if steps else "dynamic"
+            compiler_environment["hcu_variant_path"] = f"pair_{r}x{v}_{bound}_w{waves}_i{32 if narrow else 64}"
         elif route == "csr_row_register_tle":
             tile = _csr_config.hcu_register_tile(
                 actual, prepared.max_row_nnz, prepared.n_rows, prepared.data.numel(),
@@ -2518,7 +2541,8 @@ def _bind_hcu_csr_run(generic):
     algorithms = plain.union(alpha, _csr_config.NONRAW_ALGORITHMS, ("legacy_segbin",), windows)
     variants = _csr_config.HCU_NON_VARIANTS
     algorithms = algorithms.union(name for name, base in variants.items() if base in algorithms)
-    algorithms = algorithms.union(("csr_row_register_tle",))
+    registers = _csr_config.HCU_REGISTER_ROUTES
+    algorithms = algorithms.union(registers)
     half = (torch.float16, torch.bfloat16)
     single = frozenset(("row_tile", "row_vector", "row_subgroup_stream",
                         "csr_alpha_scalar_raw", "csr_alpha_vector_raw",
@@ -2529,7 +2553,7 @@ def _bind_hcu_csr_run(generic):
         if family in plain:
             return kernels.compute(prepared, x, out, family, prepared.config,
                                    hcu_launch=prepared._hcu_launch)
-        launch = (kernels.run_abc if family in windows or prepared.alg == "csr_row_register_tle"
+        launch = (kernels.run_abc if family in windows or prepared.alg in registers
                   else kernels.run_alpha_spmv)
         return launch(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
 
@@ -2541,19 +2565,48 @@ def _bind_hcu_csr_run(generic):
         if (timing or return_time or return_meta or alg is not None or config is not None or op is not None
                 or type(prepared) is not PreparedCsrSpmv or prepared.alg not in algorithms
                 or prepared.transpose or prepared.non_gather_plan is not None
-                or prepared.backend_caps is None or not _csr_config.is_hcu_caps(prepared.backend_caps)
-                or _spmv_uses_int64_indices(prepared)
+                or prepared.backend_caps is None
                 or type(x) is not torch.Tensor or (out is not None and type(out) is not torch.Tensor)):
             return generic(prepared, x, alg=alg, config=config, op=op, out=out, out_dtype=out_dtype,
                            timing=timing, return_time=return_time, return_meta=return_meta)
 
         data = prepared.data
+        cache = prepared._hcu_launch
+        # V5 bindings can only be published after the full HCU route below.
+        # A hit rechecks the bound caps and actual int32 indices in the matcher.
+        if (hasattr(cache, "try_replay") and prepared.alg in cache.routes
+                and out is not None and out_dtype is None and prepared.rocm_nnz_plan is None
+                and torch.cuda.current_device() == data.device.index):
+            result = cache.try_replay(prepared, x, out)
+            if result is not None:
+                return result
+        if not _csr_config.is_hcu_caps(prepared.backend_caps) or _spmv_uses_int64_indices(prepared):
+            return generic(prepared, x, out=out, out_dtype=out_dtype)
         family = variants.get(prepared.alg, prepared.alg)
         # Merge has two launches and invocation-local scratch. Only V2 has
         # a separate collector for each launch. Preserve the V1 control.
         if family == merge and not hasattr(prepared._hcu_launch, "merge_main"):
             return generic(prepared, x, out=out, out_dtype=out_dtype)
         direct = family in plain or family == "legacy_segbin"
+        if (out is not None and out_dtype is None and hasattr(cache, "signature")
+                and (family in single or family in windows or family in (merge, "legacy_segbin")
+                     or prepared.alg in registers)
+                and (not direct or prepared.rocm_nnz_plan is None)
+                and torch.cuda.current_device() == data.device.index):
+            # Only a fully validated dense signature may skip Python validation.
+            # Unsupported views, explicit options and other devices retain V3.
+            keys = cache.signature(prepared, x, out)
+            if keys is not None:
+                if (family in single
+                        or (family in windows and prepared.compiler_environment.get("hcu_single_window"))
+                        or (prepared.alg in registers
+                            and prepared.compiler_environment.get("hcu_register_tile"))):
+                    return cache.run(prepared, x, out, kernels, cold, keys=keys, dense_guarded=True)
+                if family == merge:
+                    return kernels.run_alpha_spmv(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
+                if family == "legacy_segbin":
+                    return _triton_spmv_csr_impl_prepared(prepared, x, out=out, hcu_launch=cache.segbin)
+                return kernels.run_abc(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
         if direct and (prepared.rocm_nnz_plan is not None or data.is_complex() or data.is_neg()
                        or x.is_neg() or not x.is_contiguous()
                        or (out is not None and not out.is_contiguous())):
@@ -2580,7 +2633,7 @@ def _bind_hcu_csr_run(generic):
             cache = prepared._hcu_launch
             replay = (hasattr(cache, "run") and (family in single or
                       (family in windows and prepared.compiler_environment.get("hcu_single_window")) or
-                      (prepared.alg == "csr_row_register_tle" and prepared.compiler_environment.get("hcu_register_tile")))
+                      (prepared.alg in registers and prepared.compiler_environment.get("hcu_register_tile")))
                       and torch.cuda.current_device() == device.index)
             if replay and prepared.n_rows and hasattr(cache, "checked_run"):
                 return cache.checked_run(prepared, x, out, kernels, cold)
@@ -2599,7 +2652,7 @@ def _bind_hcu_csr_run(generic):
             if family in plain:
                 return kernels.compute(prepared, x, out, family, prepared.config,
                                        hcu_launch=prepared._hcu_launch)
-            if family in windows or prepared.alg == "csr_row_register_tle":
+            if family in windows or prepared.alg in registers:
                 return kernels.run_abc(prepared, x, out, False, _spmv_phase, hcu_output_only=True)
             if prepared.alg == "legacy_segbin":
                 return _triton_spmv_csr_impl_prepared(

@@ -324,6 +324,32 @@ def test_hcu_raw_binding_uses_explicit_dialect_actual_caps_and_dtk_tools(hcu_bin
     assert other_handle.cache_key != handle.cache_key
 
 
+def test_hcu_pair_cache_identity_and_wave_boundary(hcu_binding):
+    module, caps, *_ = hcu_binding
+    options = dict(tile_capacity=1, scratch_bytes=0, vector_wave=True, non_mode=17, non_q=8)
+    wave, _ = module.prepare_hcu_raw(caps=caps, alpha=True, hcu_resources=options)
+    pair, _ = module.prepare_hcu_raw(caps=caps, alpha=True, hcu_resources=dict(options, vector_pair=True))
+    assert wave.cache_key != pair.cache_key
+    assert "#define FLAGSPARSE_HCU_VECTOR_PAIR 1" in pair.code
+    assert "#define FLAGSPARSE_HCU_VECTOR_PAIR 1" not in wave.code
+    for offset in (0, 1):
+        for width in (1, 2, 4, 8, 16, 32, 64):
+            for begin in (0, 1):
+                for size in (0, 1, 2, 3, 2 * width - 1, 2 * width, 2 * width + 1, 513):
+                    end = begin + size
+                    peel = size > 0 and (offset + begin) % 2
+                    seen = [begin] if peel else []
+                    for lane in range(width):
+                        p = begin + peel + 2 * lane
+                        while p + 1 < end:
+                            assert (offset + p) % 2 == 0
+                            seen.extend((p, p + 1))
+                            p += 2 * width
+                        if p < end:
+                            seen.append(p)
+                    assert sorted(seen) == list(range(begin, end))
+
+
 def test_hcu_raw_capability_rejection_precedes_raw_binding(hcu_binding):
     module, caps, runtime, capability, policy, calls = hcu_binding
     capability.tle_unavailable_reason = lambda required, **kwargs: "HCU wave64 required"

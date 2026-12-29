@@ -2301,6 +2301,86 @@ def row_subgroup_stream_kernel(
 
 
 @triton.jit
+def hcu_low_pair_kernel(A, I, P, X, Y, M, XS, YS,
+                        R: tl.constexpr, V: tl.constexpr, STEPS: tl.constexpr,
+                        NARROW: tl.constexpr, EXPLICIT: tl.constexpr, LAYOUT: tl.constexpr,
+                        STAGES: tl.constexpr):
+    # Two independent indirect loads in flight. The plain tile uses Triton's
+    # layout; the register variant maps complete row groups within each wave.
+    rows = tl.arange(0, R)
+    lanes = tl.arange(0, V)
+    acc = tl.zeros((R, V), tl.float32)
+    if EXPLICIT:
+        rows = _abc_tle.gpu.set_layout(rows, LAYOUT[1])
+        lanes = _abc_tle.gpu.set_layout(lanes, LAYOUT[2])
+        acc = _abc_tle.gpu.set_layout(acc, LAYOUT[0])
+    if NARROW:
+        first = tl.program_id(0) * R
+        row = first + rows
+        start = tl.load(P + row, row < M, 0).to(tl.int32)
+        stop = tl.load(P + row + 1, row < M, 0).to(tl.int32)
+    else:
+        first = tl.program_id(0).to(tl.int64) * R
+        row = first + rows.to(tl.int64)
+        start = tl.load(P + row, row < M, 0).to(tl.int64)
+        stop = tl.load(P + row + 1, row < M, 0).to(tl.int64)
+    pos = start[:, None] + lanes[None, :]
+    if STEPS > 0:
+        # No row-length reduction or dynamic loop for bounded matrices.
+        for k in tl.static_range(STEPS):
+            p = pos + k * V
+            valid = p < stop[:, None]
+            col = tl.load(I + p, valid, 0)
+            a = tl.load(A + p, valid, 0).to(tl.float32)
+            x = tl.load(X + col.to(tl.int64) * tl.cast(XS, tl.int64), valid, 0).to(tl.float32)
+            acc += a * x
+    else:
+        if EXPLICIT:
+            # FlagTree 0.7 cannot lower a rank-zero slice of the row layout.
+            # Share adjacent endpoints (R+1 scalar loads, instead of 2*R).
+            left = tl.load(P + first).to(tl.int64)
+            longest = tl.full((), 0, tl.int64)
+            for k in tl.static_range(R):
+                right = tl.load(P + tl.minimum(first + k + 1, M)).to(tl.int64)
+                longest = tl.maximum(longest, right - left)
+                left = right
+        else:
+            longest = tl.max(stop - start, 0).to(tl.int64)
+        chunks = tl.cdiv(longest, V)
+        for k in tl.range(0, chunks // 2, num_stages=STAGES):
+            if NARROW:
+                p0 = pos + k.to(tl.int32) * (2 * V)
+            else:
+                p0 = pos + k * (2 * V)
+            p1 = p0 + V
+            ok0 = p0 < stop[:, None]
+            ok1 = p1 < stop[:, None]
+            i0 = tl.load(I + p0, ok0, 0)
+            i1 = tl.load(I + p1, ok1, 0)
+            a0 = tl.load(A + p0, ok0, 0).to(tl.float32)
+            a1 = tl.load(A + p1, ok1, 0).to(tl.float32)
+            x0 = tl.load(X + i0.to(tl.int64) * tl.cast(XS, tl.int64), ok0, 0).to(tl.float32)
+            x1 = tl.load(X + i1.to(tl.int64) * tl.cast(XS, tl.int64), ok1, 0).to(tl.float32)
+            acc = (acc + a0 * x0) + a1 * x1
+        # Short groups with one chunk and odd tails need only one gather.
+        if chunks % 2 != 0:
+            if NARROW:
+                last = pos + tl.cast(chunks - 1, tl.int32) * V
+            else:
+                last = pos + (chunks - 1) * V
+            tail = last < stop[:, None]
+            idx = tl.load(I + last, tail, 0)
+            val = tl.load(A + last, tail, 0).to(tl.float32)
+            rhs = tl.load(X + idx.to(tl.int64) * tl.cast(XS, tl.int64), tail, 0).to(tl.float32)
+            acc += val * rhs
+    result = tl.sum(acc, 1)
+    if EXPLICIT:
+        _abc_layout_store(Y, row, result, result, row < M, YS, False, True, LAYOUT)
+    else:
+        tl.store(Y + row, result, row < M)
+
+
+@triton.jit
 def row_tile_real_kernel(
     A,
     CI,
@@ -2746,6 +2826,16 @@ def compute(prepared, x, y, alg, config, plan=None, *, hcu_launch=None):
             *args, m, x.stride(0), y.stride(0), R=c["rows_per_program"], V=c["lanes_per_row"],
             GROUPS=c["row_tiles_per_program"], CHUNKS=c["prefetch_chunks"], ACC=acc,
             num_warps=c["num_warps"], num_stages=1, enable_fp_fusion=False)
+        return y
+    if prepared.alg == "csr_row_tile_pair":
+        r, v, steps, narrow = prepared.compiler_environment["hcu_pair_tile"]
+        c = config["row_tile"]
+        grid = (triton.cdiv(m, r),)
+        invoke = hcu_launch.bind(hcu_low_pair_kernel, grid) if hcu_launch else hcu_low_pair_kernel[grid]
+        compiled = invoke(*args, m, 1, 1, R=r, V=v, STEPS=steps, NARROW=narrow,
+                          EXPLICIT=False, LAYOUT=None, STAGES=c["loop_num_stages"],
+                          num_warps=c["num_warps"], num_stages=1, enable_fp_fusion=False)
+        _portfolio_compiled(compiled, prepared.alg)
         return y
     if prepared.alg in ("csr_row_vector_packed", "csr_row_tile_dual", "csr_row_subgroup_dual"):
         geometry = prepared.compiler_environment.get("hcu_row_geometry")
@@ -3674,6 +3764,47 @@ def hcu_boundary_run_fixup(OWNER, PART, Y, M, SLOTS, YS,
 
 
 @triton.jit
+def hcu_boundary_batch_fixup(OWNER, PART, Y, M, SLOTS, YS,
+                             ACC: tl.constexpr, B: tl.constexpr):
+    # Two wave64s handle B monotonically ordered slots. Only a run's first
+    # slot owns its write, including when the run crosses a CTA boundary.
+    lane = tl.arange(0, B).to(tl.int64)
+    pos = tl.program_id(0).to(tl.int64) * B + lane
+    limit = tl.cast(SLOTS, tl.int64)
+    row = tl.load(OWNER + pos, pos < limit, -1)
+    prev = tl.load(OWNER + (pos - 1), (pos > 0) & (pos < limit), -1)
+    head = (pos < limit) & (row >= 0) & (row < M) & (prev != row)
+    pair = head & (tl.load(OWNER + pos + 1, pos + 1 < limit, -1) == row)
+    many = pair & (tl.load(OWNER + pos + 2, pos + 2 < limit, -1) == row)
+    short = head & ~many
+    left = tl.load(PART + pos, short, 0)
+    right = tl.load(PART + pos + 1, short & pair, 0)
+    dst = Y + tl.where(short, row, 0) * tl.cast(YS, tl.int64)
+    old = tl.load(dst, short, 0)
+    tl.store(dst, old + (left + right), short)
+
+    # A spanning row can extend beyond this tile and even across many tiles.
+    # Process only its elected head, retaining the V3 B-wide reduction order.
+    start = tl.min(tl.where(many, pos, limit), 0)
+    while start < limit:
+        owner = tl.load(OWNER + start)
+        lo = start + 3
+        hi = limit
+        while lo < hi:
+            mid = lo + (hi - lo) // 2
+            key = tl.load(OWNER + mid)
+            lo = tl.where(key <= owner, mid + 1, lo)
+            hi = tl.where(key <= owner, hi, mid)
+        total = tl.zeros((B,), ACC)
+        for base in range(start, lo, B):
+            ix = base + lane
+            total += tl.load(PART + ix, ix < lo, 0)
+        address = Y + owner * tl.cast(YS, tl.int64)
+        tl.store(address, tl.load(address) + tl.sum(total, 0))
+        start = tl.min(tl.where(many & (pos >= lo), pos, limit), 0)
+
+
+@triton.jit
 def alpha_boundary_fixup(OWNER, PART, Y, M, SLOTS, YS,
                          COMPLEX: tl.constexpr, ACC: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
@@ -3712,7 +3843,8 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False, cu
     cuda_launch = getattr(prepared, "_cuda_launch", None) if not timing else None
     cfg, alg = prepared.config, policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
     mode = policy.ALPHA_MODES.get(alg, 19)
-    nnz_wave = prepared.alg == "csr_alpha_nnz_wave_raw"
+    batch_fixup = prepared.alg == "csr_alpha_nnz_batch_raw"
+    nnz_wave = batch_fixup or prepared.alg == "csr_alpha_nnz_wave_raw"
     raw = alg in policy.ALPHA_MODES
     scatter = mode == 26
     component = torch.float64 if prepared.data.dtype in (torch.float32, torch.float64, torch.complex128) else torch.float32
@@ -3881,11 +4013,13 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False, cu
                         # The workspace remains local to this invocation. Recheck
                         # both offset views and the batch size on every launch.
                         fixup = getattr(prepared._hcu_launch, "merge_fixup", None) if hcu_output_only else None
-                        invoke_fixup = (fixup.bind(hcu_boundary_run_fixup, (slots,)) if fixup
-                                        else hcu_boundary_run_fixup[(slots,)])
+                        kernel = hcu_boundary_batch_fixup if batch_fixup else hcu_boundary_run_fixup
+                        grid = (triton.cdiv(slots, 128) if batch_fixup else slots,)
+                        invoke_fixup = fixup.bind(kernel, grid) if fixup else kernel[grid]
                         invoke_fixup(
                             owner, partial, view(target), m, slots, target.stride(0),
-                            COMPLEX=complex_input, ACC=tl.float64 if component == torch.float64 else tl.float32,
+                            ACC=tl.float64 if component == torch.float64 else tl.float32,
+                            **({} if batch_fixup else {"COMPLEX": complex_input}),
                             B=128, num_warps=2, num_stages=1, enable_fp_fusion=False)
                     elif m:
                         invoke_fixup = (cuda_launch.bind_stage("fixup", alpha_boundary_fixup, (m,))
@@ -3921,7 +4055,8 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False, cu
     _, compute_ms = phase(compute, timing)
     environment = prepared.compiler_environment
     if nnz_wave:
-        environment = dict(environment, hcu_variant_path="nnz_wave_segments" if batches else "empty_csr")
+        path = "nnz_wave_batch128" if batch_fixup else "nnz_wave_segments"
+        environment = dict(environment, hcu_variant_path=path if batches else "empty_csr")
     elif prepared.alg in ("csr_alpha_merge_run_boundary_raw", "csr_alpha_merge_grid_raw"):
         path = ("baseline_row_search" if not run_batches else
                 "boundary_runs" if run_batches == batches else "mixed_boundary_batches")
@@ -4089,6 +4224,15 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_outp
                           else abc_vector_layout_kernel[(m,)])
                 invoke(*args, m, xs, ys, K=cfg["block_nnz"],
                     EXPLICIT=cfg["layout_mode"] == "explicit", LAYOUT=prepared.thread_layout, **launch)
+            elif prepared.alg == "csr_row_register_pair_tle":
+                r, v, steps, narrow = prepared.compiler_environment["hcu_register_tile"]
+                grid = (triton.cdiv(m, r),)
+                cache = prepared._hcu_launch if hcu_output_only else None
+                invoke = cache.bind(hcu_low_pair_kernel, grid) if cache else hcu_low_pair_kernel[grid]
+                compiled = invoke(*args, m, xs, ys, R=r, V=v, STEPS=steps, NARROW=narrow,
+                                  EXPLICIT=True, LAYOUT=prepared.thread_layout, STAGES=1,
+                                  num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
+                _portfolio_compiled(compiled, prepared.alg)
             elif (prepared.alg == "csr_row_register_tle"
                   and prepared.compiler_environment.get("hcu_register_tile")):
                 r, v, steps, narrow = prepared.compiler_environment["hcu_register_tile"]
@@ -4124,9 +4268,13 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_outp
         initialization="compute_target_zero" if atomic else "kernel_writes_all_rows",
         output_conversion="final_copy_cast" if extra else "final_store",
         layout_contract=("parent_row_lane_slices" if cfg.get("layout_mode") == "explicit" else "compiler"),
-        loop_bound_strategy=("prepared_max" if "hcu_register_tile" in prepared.compiler_environment
+        loop_bound_strategy=("adjacent_pointer_fold" if prepared.alg == "csr_row_register_pair_tle"
+                             and not prepared.compiler_environment["hcu_register_tile"][2]
+                             else "prepared_max" if "hcu_register_tile" in prepared.compiler_environment
                              else "scalar_row_pointer_fold" if alg == "csr_static_layout_reduce" else "native"),
-        control_pointer_loads_model_per_cta=(2 * cfg["rows_per_group"] if alg == "csr_static_layout_reduce"
+        control_pointer_loads_model_per_cta=(cfg["rows_per_group"] + 1 if prepared.alg == "csr_row_register_pair_tle"
+                                            and not prepared.compiler_environment["hcu_register_tile"][2]
+                                            else 2 * cfg["rows_per_group"] if alg == "csr_static_layout_reduce"
                                             and "hcu_register_tile" not in prepared.compiler_environment else 0),
         fragment_merge_strategy=(cfg["hcu_fragment_merge"] if policy.is_hcu_caps(prepared.backend_caps)
                                  else "cta_segmented_scan") if alg == "csr_merge_classified_atomic" else "native",

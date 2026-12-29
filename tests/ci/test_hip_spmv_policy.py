@@ -148,7 +148,7 @@ def test_hcu_ordinary_submission_is_scoped_and_rechecks_each_buffer(monkeypatch)
     col.dtype = "int32"
     kernels.run_nonraw_spmv = lambda *args, **kwargs: pytest.fail("wrong Merge family")
     for p.alg in ("csr_alpha_merge_boundary_raw", "csr_alpha_merge_run_boundary_raw",
-                  "csr_alpha_merge_grid_raw", "csr_alpha_nnz_wave_raw"):
+                  "csr_alpha_merge_grid_raw", "csr_alpha_nnz_wave_raw", "csr_alpha_nnz_batch_raw"):
         for p._hcu_launch in (None, SimpleNamespace(entry=None)):
             assert run(p, x, out=out) == "generic"
         p._hcu_launch = SimpleNamespace(merge_main=object(), merge_fixup=object())
@@ -906,6 +906,40 @@ def test_hcu_single_window_tle_exact_tail_and_stride(complex_input):
     assert (y[1::2] == -19).all()
 
 
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("lengths", [
+    [], [1], [2], [1, 2, 3, 4, 17], [1] * 127 + [2, 2, 3],
+    [1] * 127 + [263, 1, 3, 19, 2], [3, 4, 5, 6] * 31, [513, 2, 1, 128, 129],
+])
+def test_hcu_batched_fixup_replays_real_kernel(bits, lengths):
+    import numpy as np
+
+    tl, ptr = _numpy_kernel_language()
+    functions = _merge_kernel_functions({"hcu_boundary_run_fixup", "hcu_boundary_batch_fixup"}, {"tl": tl})
+    dtype = np.float32 if bits == 32 else np.float64
+    m = 2 * len(lengths) + 3
+    owners = np.repeat(np.arange(len(lengths), dtype=np.int64) * 2, lengths)
+    owners = np.append(owners, np.full(3, m, dtype=np.int64))  # inactive final waves
+    n = len(owners)
+    parts = ((np.arange(n) % 17 - 8) / 16).astype(dtype)
+    expected = np.full(m * 2, -1, dtype=dtype)
+    # Repeated batches must add to the previous partial result exactly once.
+    for batched in (False, True):
+        y = expected.copy()
+        for iteration in range(2):
+            tl.writes = []
+            for tl.pid in range((n + 127) // 128 if batched else n):
+                args = (ptr(owners), ptr(parts), ptr(y), m, n, 2)
+                if batched:
+                    functions["hcu_boundary_batch_fixup"](*args, dtype, 128)
+                else:
+                    functions["hcu_boundary_run_fixup"](*args, False, dtype, 128)
+            assert sorted(w[1] for w in tl.writes) == [4 * i for i in range(len(lengths))]
+            check = expected.copy()
+            np.add.at(check, owners[:-3] * 2, parts[:-3] * (iteration + 1))
+            np.testing.assert_array_equal(y, check)
+
+
 @pytest.mark.parametrize("maximum", [0, 5, 8, 9, 17, 32, 33])
 @pytest.mark.parametrize("half", [True, False])
 def test_hcu_register_tile_strides_and_tail(maximum, half):
@@ -943,10 +977,67 @@ def test_hcu_register_tile_strides_and_tail(maximum, half):
         assert (y[1::2] == -1).all()
 
 
+@pytest.mark.parametrize("maximum,mean", [(8, 2), (47, 19), (64, 15), (801, 3), (35455, 13), (75355, 1814)])
+def test_hcu_pair_route_is_explicit_and_reproducible(maximum, mean):
+    target = hcu_caps()
+    args = dict(alg="csr_row_tile_pair", dtype="float16", maximum=maximum, mean=mean)
+    plan = configure(target, **args)
+    tile = plan.compiler_environment["hcu_pair_tile"]
+    assert tile[:2] == (plan.config["row_tile"]["rows_per_program"], plan.config["row_tile"]["lanes_per_row"])
+    assert configure(target, config=plan.config, **args).compiler_environment["hcu_pair_tile"] == tile
+    assert configure(target, mean=mean, maximum=maximum, dtype="float16").alg not in policy.HCU_LOW_PRECISION
+
+
+@pytest.mark.parametrize("maximum", [0, 5, 9, 16, 17, 32, 33, 63, 64, 65, 129, 1025])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_low_pair_kernel_tails_and_register_layout(maximum, explicit):
+    import numpy as np
+
+    tl, ptr = _numpy_kernel_language()
+    tl.range = lambda first, last, num_stages: (tl.cast(k, tl.int64) for k in range(first, last))
+    tl.cdiv = lambda a, b: (a + b - 1) // b
+    gpu = SimpleNamespace(set_layout=lambda a, layout: a)
+    funcs = _merge_kernel_functions({"hcu_low_pair_kernel", "_abc_layout_store"},
+                                    dict(tl=tl, _abc_tle=SimpleNamespace(gpu=gpu)))
+    lengths = [0, maximum, maximum // 3, maximum // 2] * 9 + [maximum]
+    for index in ("int32", "int64"):
+        rp = np.cumsum([0, *lengths], dtype=index)
+        r, v, steps, narrow, waves = policy.hcu_low_tile(
+            len(lengths), int(rp[-1]), maximum, index, register=explicit)
+        assert narrow == (index == "int32")
+        assert r * v >= waves * 64
+        if steps:
+            assert (steps - 1) * v < max(1, maximum) <= steps * v
+            assert steps <= (4 if explicit else 2)
+        assert maximum > v or steps == 1
+        assert not policy.hcu_low_tile(1, 2**31 - 2, maximum, index, register=explicit)[3]
+        ci = np.arange(rp[-1], dtype=index) % 11
+        a = ((ci - 5) / 8).astype(np.float16)
+        stride = 2 if explicit else 1
+        x = np.arange(22, dtype=np.float16)
+        y = np.full(stride * len(lengths), -111, dtype=np.float32)
+        out = ptr(y)
+        out.dtype = SimpleNamespace(element_ty=y.dtype)
+        tl.writes = []
+        for tl.pid in range((len(lengths) + r - 1) // r):
+            funcs["hcu_low_pair_kernel"](ptr(a), ptr(ci), ptr(rp), ptr(x), out, len(lengths),
+                                         stride, stride, r, v, steps, narrow, explicit, (0, 1, 2), 1)
+        products = a.astype(np.float32) * x[stride * ci]
+        np.testing.assert_array_equal(y[::stride], [products[b:e].sum() for b, e in zip(rp, rp[1:])])
+        if explicit:
+            assert (y[1::2] == -111).all()
+
+
 @pytest.mark.parametrize("variant,base", policy.HCU_NON_VARIANTS.items())
 def test_hcu_variant_registration_and_parent_contract(variant, base):
     target = hcu_caps()
-    advertised = policy.list_algorithms("non", "float32", "rocm", hcu=True)
+    dtype = "float16" if variant in policy.HCU_LOW_PRECISION else "float32"
+    if variant in policy.HCU_LOW_PRECISION:
+        for dt in ("float32", "float64", "complex64"):
+            assert variant not in policy.list_algorithms("non", dt, "rocm", hcu=True)
+            with pytest.raises(NotImplementedError):
+                policy.validate_support(variant, "non", dt, "int32", "int32", target)
+    advertised = policy.list_algorithms("non", dtype, "rocm", hcu=True)
     assert variant in advertised and base in advertised and advertised.count(variant) == 1
     assert variant not in policy.list_algorithms(backend="rocm")
     assert variant not in policy.list_algorithms(backend="cuda", hcu=True)
@@ -1003,11 +1094,47 @@ def test_hcu_bounded_row_geometry_and_kernel(route, maximum):
     np.testing.assert_equal(out, [products[i:j].sum() for i, j in zip(rp, rp[1:])])
 
 
+def test_v4_launch_opt_in_and_live_signature(monkeypatch):
+    monkeypatch.delenv("FLAGSPARSE_HCU_CSR_V5", raising=False)
+    spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="3.6.0"))
+    monkeypatch.setenv("FLAGSPARSE_HCU_CSR_COMPILED", "1")
+    monkeypatch.setenv("FLAGSPARSE_HCU_CSR_PREBOUND", "1")
+    monkeypatch.setenv("FLAGSPARSE_HCU_CSR_V3", "1")
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    monkeypatch.delenv("FLAGSPARSE_HCU_CSR_V4", raising=False)
+    assert type(module.new_launcher()) is module.CheckedLaunch
+    monkeypatch.setenv("FLAGSPARSE_HCU_CSR_V4", "1")
+    a, i, p, x, y = [SimpleNamespace(dtype=dt, device=0) for dt in
+                     ("float16", "int32", "int32", "float16", "float32")]
+    signature = list(range(10))
+    def guard(*args):
+        assert args == (a, i, p, x, y, (a, i, p), 3, 7)
+        return signature
+    monkeypatch.setattr(module, "_native_guard", lambda: guard)
+    cache = module.new_launcher()
+    plan = SimpleNamespace(data=a, kernel_indices=i, kernel_indptr=p,
+                           original_inputs=(a, i, p), n_rows=3, n_cols=7)
+    assert cache.signature(plan, x, y)[-1] == (8, "float32", 0, 9)
+    signature[6:8] = [40, 200]
+    assert cache.signature(plan, x, y)[3] == (40, "float16", 0, 200)
+    signature.clear()
+    assert cache.signature(plan, x, y) is None
+    signature.append(-1)
+    with pytest.raises(ValueError, match="overlap"):
+        cache.signature(plan, x, y)
+    assert cache.native_checks == 2
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    assert module.new_launcher() is None
+
+
 @pytest.mark.parametrize("v3", [False, True])
 @pytest.mark.parametrize("name,extra", [
     ("portfolio_raw_kernel", "output"), ("row_tile_real_kernel", "indptr"),
     ("hcu_rows_kernel", None), ("abc_hcu_rowwindow_single_kernel", None),
-    ("hcu_row_register_kernel", None),
+    ("hcu_row_register_kernel", None), ("hcu_low_pair_kernel", None),
 ])
 def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra, v3):
     spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
@@ -1087,19 +1214,97 @@ def test_hcu_prebound_replays_live_abi_and_invalidates(name, extra, v3):
         assert replay(p, a, b, kernels, cold) is b
     assert [e[0] for e in events] == ["jit", "jit", "hit", "hit"]
     assert events[0][1] == events[2][1] and events[1][1] == events[3][1]
+    if v3:
+        # A V4 signature has already proved the unit-stride, real tensor ABI.
+        keys = tuple(module._storage_key(t) for t in (p.data, p.kernel_indices, p.kernel_indptr, x, y))
+        def redundant_check(*args):
+            raise AssertionError("repeated Python metadata check after native validation")
+        x.is_neg = x.stride = redundant_check
+        assert cache.run(p, x, y, kernels, cold, keys=keys, dense_guarded=True) is y
+        del x.is_neg, x.stride
+        assert events.pop()[0] == "hit"
+        assert cache.prebound_hits == 3
     p.config["tile"]["width"] = 4
     replay(p, x, y, kernels, cold)
     p.compiler_environment["mode"] = 18
     replay(p, x, y, kernels, cold)
     x.extent = 100
     replay(p, x, y, kernels, cold)
-    assert cache.misses == 5 and cache.prebound_hits == 2
+    assert cache.misses == 5 and cache.prebound_hits == (3 if v3 else 2)
     with pytest.raises(RuntimeError, match="submitted"):
         replay(p, x, y, kernels, cold)
     assert len(events) == 8  # A failing launch must never be retried.
     kernel.pre_run_hooks = [object()]
     replay(p, x, y, kernels, cold)
     assert events[-1][0] == "jit"
+
+
+@pytest.mark.parametrize("name,extra", [("row_subgroup_stream", None),
+                                         ("row_vector", "indptr"), ("row_tile", "indptr")])
+def test_v5_slots_and_fallback(monkeypatch, name, extra):
+    spec = importlib.util.spec_from_file_location("hcu_launch", SOURCE / "_spmv_hcu_launch.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    class T:
+        dtype, device = "float16", 0
+        def storage_offset(self):
+            return 0
+    a, i, p, x, y, z = (T() for _ in range(6))
+    i.dtype = p.dtype = "int32"
+    def match(a, i, p, x, out, orig, m, n, table):
+        if out in (*orig, x):
+            return -1
+        for idx, row in enumerate(table):
+            if row[1::3] == list(map(id, (a, i, p, x, out))):
+                return idx + 1
+        return 0
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        int64="long", tensor=lambda values, **kw: values,
+        ops=SimpleNamespace(flagsparse_hcu_v4=SimpleNamespace(match=SimpleNamespace(default=match)))))
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="3.6.0"))
+    monkeypatch.setattr(mod, "_native_guard", lambda: None)
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    for key in ("COMPILED", "PREBOUND", "V4", "V5"):
+        monkeypatch.setenv("FLAGSPARSE_HCU_CSR_" + key, "1")
+    cache = mod.new_launcher()
+    assert type(cache) is mod.LightLaunch
+    plan = SimpleNamespace(data=a, kernel_indices=i, kernel_indptr=p, original_inputs=(a, i, p),
+                           alg=name, n_rows=5, n_cols=5, max_row_nnz=3, backend_caps=1,
+                           raw_function=None, compiler_environment={}, config={"cfg": {"tile": 8}})
+    calls = []
+    kernel = SimpleNamespace(pre_run_hooks=[])
+    kernels = SimpleNamespace(row_subgroup_stream_kernel=kernel, row_vector_kernel=kernel,
+                              row_tile_real_kernel=kernel, hcu_rows_kernel=kernel)
+    def runner(*args):
+        calls.append(args)
+        if args[3] is z:
+            raise RuntimeError("already submitted")
+    def bind(src, dst):
+        key = (name, 5, 5, 3, 8, 1, 1, 1,
+               *((id(t), t.dtype, 0, 16) for t in (a, i, p, src, dst)))
+        record = (key, {"cfg": {"tile": 8}}, {}, None, (kernel, (), (), {}, runner), (5,), extra)
+        cache._remember(record, plan, src, dst, kernels)
+    assert cache.try_replay(plan, x, y) is None
+    bind(x, y)
+    bind(y, x)
+    for src, dst in ((x, y), (y, x), (x, y)):
+        assert cache.try_replay(plan, src, dst) is dst
+        assert calls[-1] == (a, i, p, src, dst) + ((p,) if extra else ()) + (5,)
+    assert cache.light_hits == 3 and cache.light_binds == 2
+    with pytest.raises(ValueError, match="overlap"):
+        cache.try_replay(plan, x, a)
+    plan.config["cfg"]["tile"] = 16
+    assert cache.try_replay(plan, x, y) is None
+    plan.config["cfg"]["tile"] = 8
+    kernel.pre_run_hooks.append(1)
+    assert cache.try_replay(plan, x, y) is None
+    kernel.pre_run_hooks.clear()
+    bind(z, x)
+    assert cache.try_replay(plan, x, y) is None
+    with pytest.raises(RuntimeError, match="already submitted"):
+        cache.try_replay(plan, z, x)
+    assert len(calls) == 4
+    assert cache.light_misses == dict(unbound=1, specialization=1, jit_hook=1, buffer=1)
 
 
 @pytest.mark.parametrize("prefix", [False, True])

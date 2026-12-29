@@ -3906,8 +3906,12 @@ _NONRAW_CSR_CASES = [
 
 
 @pytest.mark.spmv_csr
-@pytest.mark.parametrize("alg", _csr_mark_raw(tuple(spmv_mod._csr_config.HCU_NON_VARIANTS)))
-@pytest.mark.parametrize("dtype,output_dtype", _PORTFOLIO_CSR_TYPES[:6])
+@pytest.mark.parametrize("alg,dtype,output_dtype", [
+    pytest.param(alg, *case.values, id=f"{case.id}-{alg}",
+                 marks=pytest.mark.tle_raw if spmv_mod.get_spmv_csr_algorithm_spec(alg).get("uses_tle_raw") else ())
+    for alg in spmv_mod._csr_config.HCU_NON_VARIANTS
+    for case in _PORTFOLIO_CSR_TYPES[:4 if alg in spmv_mod._csr_config.HCU_LOW_PRECISION else 6]
+])
 def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
     """Short groups, a partial final group, empty rows and a many-CTA boundary run."""
     if not spmv_mod._csr_config.is_hcu_caps(spmv_mod._spmv_backend_caps(accelerator_device())):
@@ -3921,25 +3925,36 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
     cases = [[0] * 16 + [5] * 1023 + [1, 0]]
     if not QUICK_MODE:
         cases.append([0, 1, 8, 9, 15, 16, 31, 32, 63, 64, 65, 257] * 32 + [0, 65537, 0] + [0] * 512)
-        if alg == "csr_alpha_vector_wave_raw":
+        if alg in ("csr_alpha_vector_wave_raw", "csr_alpha_pair_raw"):
             # One elected owner, two owners (subgroup fallback) and a partial
             # final wave. Plenty of short rows keep the vector width below 64.
             cases.append([3, 513] + [1] * 254 + [512, 514] + [2] * 255 + [1025])
         if alg in ("csr_row_tile_dual", "csr_row_subgroup_dual", "csr_row_vector_packed"):
             cases.append([0, 1, 4, 5, 7, 9, 12, 13] * 7 + [3])
-        if alg == "csr_alpha_nnz_wave_raw":
+        if alg in ("csr_alpha_nnz_wave_raw", "csr_alpha_nnz_batch_raw"):
             cases.extend(([17, 1] + [0] * 4096 + [238, 255, 256, 257, 19], [0] * 41))
+            if alg == "csr_alpha_nnz_batch_raw":
+                cases.append([256] * 63 + [257, 0, 65537, 1, 1025, 0, 5])
         if alg == "csr_row_register_tle":
             cases.extend(([0, 8, 12, 16, 17, 24, 31, 32] * 5 + [1], [0, 33, 0]))
+        if alg in spmv_mod._csr_config.HCU_LOW_PRECISION:
+            cases.extend(([0, 1, 2, 3, 4, 15, 16, 17, 33, 47] * 9 + [1], [65, 72, 0, 191, 32], [0] * 5))
     for index, lengths in enumerate(cases):
         a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32,
                                              torch.int64 if index == 1 else torch.int32, n=127)
+        if alg == "csr_alpha_pair_raw" and index == 2:
+            a = torch.empty(a.numel() + 1, device=a.device, dtype=dtype)[1:]
+            col = col.long()
         # Exact binary fractions distinguish missed lanes from tolerance effects.
         a.fill_(1 / 16)
         x.copy_(((torch.arange(127, device=x.device) % 7) - 3).to(dtype) / 8)
         prepared = _new_prepared(a, col, ptr, shape, alg)
         original = _new_prepared(a, col, ptr, shape, base)
-        assert original.alg == base and prepared.alg == alg and prepared.config == original.config
+        assert original.alg == base and prepared.alg == alg
+        if alg not in spmv_mod._csr_config.HCU_LOW_PRECISION:
+            assert prepared.config == original.config
+        else:
+            assert prepared.compiler_environment["hcu_variant_path"].startswith("pair_")
         assert not {"hcu_variant_base", "hcu_non_mode", "hcu_tile_steps", "hcu_single_window"}.intersection(
             original.compiler_environment)
         env = prepared.compiler_environment
@@ -3961,6 +3976,13 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
             assert run(plan, x, out=out) is out
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
             cache = getattr(plan, "_hcu_launch", None)
+            if (hasattr(cache, "native_checks") and index == 0 and plan is prepared
+                    and alg in ("csr_alpha_nnz_batch_raw", "csr_alpha_vector_wave_raw",
+                                "csr_row_register_tle", "csr_row_subgroup_dual",
+                                *spmv_mod._csr_config.HCU_LOW_PRECISION)):
+                assert cache.native_checks > 0
+                with pytest.raises(ValueError, match="overlap"):
+                    run(plan, x, out=a[:shape[0]])
             if (index == 0 and base == "csr_alpha_merge_boundary_raw"
                     and hasattr(cache, "merge_main")):
                 # Check routing in quick too, before the normal multi-batch test.
@@ -4015,6 +4037,7 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
         assert meta["hcu_variant_path"]
         if base == "csr_alpha_merge_boundary_raw":
             paths = {"csr_alpha_merge_grid_raw": "grid_boundary_runs",
+                     "csr_alpha_nnz_batch_raw": "nnz_wave_batch128" if a.numel() else "empty_csr",
                      "csr_alpha_nnz_wave_raw": "nnz_wave_segments" if a.numel() else "empty_csr"}
             assert meta["hcu_variant_path"] == paths.get(alg, "boundary_runs")
             if alg in paths and not QUICK_MODE and index == 0:
@@ -4067,6 +4090,48 @@ def test_spmv_csr_hcu_non_submission(alg, dtype, output_dtype):
     check, meta = run(prepared, x, out_dtype=output_dtype, return_meta=True)
     assert meta["alg_resolved"] == alg
     torch.testing.assert_close(check, out, rtol=0, atol=0)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.skipif(os.environ.get("FLAGSPARSE_HCU_CSR_V5") != "1", reason="opt-in HCU V5")
+@pytest.mark.parametrize("alg", ["row_subgroup_stream", "row_tile", "row_vector"])
+@pytest.mark.parametrize("dtype,output_dtype", _PORTFOLIO_CSR_TYPES[:6])
+def test_spmv_csr_hcu_v5_replay(alg, dtype, output_dtype):
+    """Actual runner, two streams, live values, displaced views and slot replacement."""
+    if not spmv_mod._csr_config.is_hcu_caps(spmv_mod._spmv_backend_caps(accelerator_device())):
+        pytest.skip("HCU V5 only")
+    lengths = [0, 1, 3, 9, 63, 64, 65, 0, 257, 11, 5, 2, 1, 0, 7, 12, 8]
+    a, col, ptr, x, shape = _native_case(lengths, dtype, torch.int32, torch.int32, n=17)
+    a.fill_(1 / 16)
+    x.fill_(1 / 8)
+    prepared = _new_prepared(a, col, ptr, shape, alg)
+    cache = prepared._hcu_launch
+    run = spmv_mod.flagsparse_spmv_csr_run
+    rhs = [x, -x, x.clone()]
+    buffers = [torch.full((19,), -9, dtype=output_dtype, device=x.device) for _ in rhs]
+    outputs = [b[1:-1] for b in buffers]
+    expected = (torch.tensor(lengths, device=x.device, dtype=torch.float64) / 128).to(output_dtype)
+    streams = [torch.cuda.Stream(device=x.device) for _ in range(2)]
+    torch.cuda.synchronize(x.device)
+    for j in (0, 1, 0, 1, 2, 1, 2):
+        stream = streams[j % 2]
+        with torch.cuda.stream(stream):
+            assert run(prepared, rhs[j], out=outputs[j]) is outputs[j]
+    torch.cuda.synchronize(x.device)
+    for j, buf in enumerate(buffers):
+        torch.testing.assert_close(outputs[j], -expected if j == 1 else expected, rtol=0, atol=0)
+        assert buf[0].item() == buf[-1].item() == -9
+    assert cache.light_hits >= 4 and cache.light_binds == 3
+    rhs[2].neg_()
+    torch.testing.assert_close(run(prepared, rhs[2], out=outputs[2]), -expected, rtol=0, atol=0)
+    a.neg_()
+    torch.testing.assert_close(run(prepared, rhs[2], out=outputs[2]), expected, rtol=0, atol=0)
+    before = cache.light_hits
+    rhs[2].set_(rhs[0])
+    torch.testing.assert_close(run(prepared, rhs[2], out=outputs[2]), -expected, rtol=0, atol=0)
+    assert cache.light_hits == before
+    with pytest.raises(ValueError, match="overlap"):
+        run(prepared, x, out=x)
 
 
 @pytest.mark.spmv_csr

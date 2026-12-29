@@ -860,6 +860,12 @@ def _isolated_benchmark_worker(request, response):
         print(f"vendor prepare: {payload['fmt']} {arrays[0].dtype}/{rhs.dtype}/{out.dtype} "
               f"{payload['op_a']}/{payload['op_b']} shape={payload['shape']} rhs_stride={rhs.stride()}", flush=True)
         stage = "vendor_prepare"
+        batch20 = payload.get("hcu_batch20", False)
+        if batch20:
+            if not payload.get("hcu_csr_event") or payload["matrix"] or payload["backend"] != "rocm":
+                raise ValueError("Batch20 is limited to HCU CSR SpMV")
+            out.fill_(float("nan"))
+            torch.cuda.current_stream().synchronize()
         started = time.perf_counter()
         if payload["matrix"]:
             plan = prepare_spmm(payload["fmt"], arrays, payload["shape"], rhs, out,
@@ -869,7 +875,10 @@ def _isolated_benchmark_worker(request, response):
         else:
             plan = prepare_spmv(payload["fmt"], arrays, payload["shape"], rhs, out,
                                 payload["op_a"], compute_dtype, backend=payload["backend"])
-        torch.cuda.synchronize(device)
+        if batch20:
+            torch.cuda.current_stream().synchronize()
+        else:
+            torch.cuda.synchronize(device)
         result.update(plan.metadata, vendor_prepare_wall_ms=(time.perf_counter()-started)*1000,
                       vendor_compute_dtype=compute_name)
         print(f"vendor first run: {plan.metadata}", flush=True)
@@ -914,7 +923,16 @@ def _isolated_benchmark_worker(request, response):
                         result["vendor_library_identity_reason"] = f"expected one loaded sparse library; found {names}"
             except OSError as exc:
                 result["vendor_library_identity_reason"] = str(exc)
-        if payload.get("hcu_csr_event") or payload.get("cuda_csr_public"):
+        if batch20:
+            from benchmark_utils import hcu_batch20_fields, hcu_batch20_solve
+            stage = "vendor_timing"
+            actual, batch_ms = hcu_batch20_solve(plan.run, torch.cuda)
+            if actual is not out:
+                raise RuntimeError("hipSPARSE Batch20 replaced the fixed output")
+            fields = hcu_batch20_fields(result["vendor_prepare_wall_ms"], batch_ms, arrays[0].numel())
+            result.update({"vendor_" + k: v for k, v in fields.items()})
+            elapsed = fields["solve_ms"]
+        elif payload.get("hcu_csr_event") or payload.get("cuda_csr_public"):
             # Same initial run, warmup, stream events, end synchronization
             # and filtering as measure_route in the parent CSR benchmark.
             from flagsparse.sparse_operations._spmv_csr_benchmark import event_benchmark

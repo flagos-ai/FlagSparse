@@ -13,6 +13,24 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_hcu_launcher_probe_does_not_launch(monkeypatch):
+    from types import SimpleNamespace
+    from tests.hcu_dispatch import _launcher_probe
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(
+        __version__="3.6.0", runtime=SimpleNamespace(driver=SimpleNamespace(
+            active=SimpleNamespace(get_current_target=lambda: "gfx936")))))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(__version__="2.4.1",
+                                                             version=SimpleNamespace(hip="6.1")))
+    monkeypatch.setattr(Path, "read_text", lambda *args, **kw: "")
+    def forbidden(*args):
+        pytest.fail("probe must not submit work")
+    compiled = SimpleNamespace(metadata={"name": "test", "num_warps": 2},
+                               asm={"hsaco": b"\x7fELF"}, run=forbidden)
+    probe = _launcher_probe((forbidden, (3,), ((int, 8),), {}, forbidden, (), compiled))
+    assert probe["hsaco"]["elf"] and probe["metadata"]["name"] == "test"
+    assert probe["status"] == "metadata_only" and not probe["native_launch_verified"]
+
+
 def load_functions(relative, names, **namespace):
     path = ROOT / relative
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -66,6 +84,81 @@ def test_hcu_raw_and_validated_ratios(status, vendor, acc, ms, raw, verified):
     assert result["raw_speedup_vs_vendor"] == raw
     assert result["speedup_vs_vendor"] == verified
     assert bool(result["comparison_reason"]) == (verified is None)
+
+
+@pytest.mark.parametrize("bad_last", [False, True])
+def test_hcu_batch20_checks_final_output_without_replay(bad_last):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    events = []
+    stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
+
+    class Event:
+        def __init__(self, enable_timing):
+            assert enable_timing
+            events.append("event")
+
+        def record(self, current):
+            assert current is stream
+            events.append("record")
+
+        def synchronize(self):
+            events.append("wait")
+
+        def elapsed_time(self, end):
+            assert end is not self and events[-1] == "wait"
+            return 5.0
+
+    accel = SimpleNamespace(current_stream=lambda: stream, Event=Event, device=lambda _: nullcontext())
+    fake = SimpleNamespace(cuda=accel, float16="float16", bfloat16="bfloat16", float64="float64",
+                           full=lambda shape, value, **kw: SimpleNamespace(dtype=kw["dtype"], value=value))
+    api = load_functions("tests/benchmark_utils.py",
+                         ["hcu_batch20_route", "hcu_batch20_solve", "hcu_batch20_fields"], torch=fake)
+    a = SimpleNamespace(numel=lambda: 100)
+    idx = SimpleNamespace(dtype="int32")
+    x = SimpleNamespace(device=0, dtype="float16")
+    plan = SimpleNamespace(alg="row_tile", alg_requested="row_tile", compiler_environment={},
+                           kernel_indices=idx, kernel_indptr=idx, config={}, config_source="test")
+
+    def prepare(*args, **kwargs):
+        events.append("prepare")
+        return plan
+
+    def solve(p, rhs, *, out):
+        assert p is plan and rhs is x
+        events.append("solve")
+        out.value = -1 if bad_last and events.count("solve") == 25 else 1
+        return out
+
+    _, result, fields = api["hcu_batch20_route"](prepare, solve, (a, idx, idx), (1, 1), x,
+                                                "float32", "row_tile", None)
+    assert events == (["sync", "prepare", "sync", "event", "event"] + ["solve"] * 5
+                      + ["sync", "record"] + ["solve"] * 20 + ["record", "wait"])
+    assert (result.value != 1) == bad_last
+    assert fields["solve_ms"] == fields["ms"] == .25
+    assert fields["solve_batch_ms"] == 5 and fields["preprocess_ms"] >= 0
+    assert fields["solve_gflops"] == pytest.approx(.0008)
+
+
+@pytest.mark.parametrize("alg,short,nnz,gather,expected", [
+    ("row_tile", True, False, False, "float32"),
+    ("row_tile", False, False, False, "float64"),
+    ("csr_row_tile_dual", True, False, False, "float32"),
+    ("row_tile", False, True, False, "float32"),
+    ("row_subgroup_stream", True, False, False, "float64"),
+    ("csr_alpha_vector_wave_raw", True, False, False, "float64"),
+    ("legacy_segbin", False, False, False, "float32"),
+    ("legacy_rowpar", False, False, True, "float32"),
+])
+def test_hcu_batch20_regular_compute(alg, short, nnz, gather, expected):
+    from types import SimpleNamespace
+    from tests.ci.test_hip_spmv_policy import policy
+    helper = load_functions("tests/benchmark_utils.py", ["_hcu_batch20_fp32_compute"])
+    plan = SimpleNamespace(alg=alg, alg_requested="auto" if gather else alg,
+                           data=SimpleNamespace(dtype="float32"), rocm_nnz_plan={} if nnz else None,
+                           non_gather_plan={} if gather else None)
+    kernels = SimpleNamespace(uses_native_rocm_fp32_accumulation=lambda p: short)
+    assert helper["_hcu_batch20_fp32_compute"](plan, policy, kernels) == expected
 
 
 def test_hcu_csr_samples_use_public_call_and_check_its_output(monkeypatch):

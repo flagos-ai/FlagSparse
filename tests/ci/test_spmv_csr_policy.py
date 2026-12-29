@@ -2104,7 +2104,11 @@ def test_abc_launch_arguments_match_jit_signatures():
         for binding, call in zip(branch.body, branch.body[1:]):
             if isinstance(binding, ast.Assign) and ast.unparse(binding.targets[0]) == "invoke":
                 assert isinstance(binding.value, ast.IfExp)
-                assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
+                if isinstance(call, ast.Assign):
+                    assert ast.unparse(call.targets[0]) == "compiled"
+                else:
+                    assert isinstance(call, ast.Expr)
+                assert isinstance(call.value, ast.Call)
                 assert ast.unparse(call.value.func) == "invoke"
                 bindings[call.value] = binding.value
     visited = set()
@@ -2134,7 +2138,7 @@ def test_abc_launch_arguments_match_jit_signatures():
         positional = bundled + len(node.args) - 1
         explicit = {k.arg for k in node.keywords if k.arg is not None}
         unpacked = [k.value for k in node.keywords if k.arg is None]
-        if name == "hcu_row_register_kernel":
+        if name in ("hcu_row_register_kernel", "hcu_low_pair_kernel"):
             assert not unpacked and options <= explicit
             constexpr = explicit - options
         else:
@@ -2147,7 +2151,7 @@ def test_abc_launch_arguments_match_jit_signatures():
             assert set(params[positional:]) == constexpr, candidate
             assert not set(params[:positional]) & explicit, candidate
             visited.add(candidate)
-    assert visited == {"hcu_row_register_kernel"} | {
+    assert visited == {"hcu_row_register_kernel", "hcu_low_pair_kernel"} | {
         name for name in functions if name.startswith("abc_") and name.endswith("_kernel")
     }
 

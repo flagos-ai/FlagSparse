@@ -129,6 +129,8 @@ def parser():
     )
     p.add_argument("--csv-csr", "--csv", dest="csv_csr")
     p.add_argument("--warmup", type=int, default=10)
+    p.add_argument("--hcu-batch20", action="store_true",
+                   help="HCU standard CSR: fixed output, 5 warmups, one Event pair for 20 solves")
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--timing", action="store_true")
     p.add_argument("--cuda-csr-public", action="store_true",
@@ -228,6 +230,8 @@ def _csr_native_vendor(data, indices, indptr, x, shape, op, reference, rtol, ato
         payload["hcu_record_samples"] = True
     if not cuda and standard_ref is not None:
         payload["hcu_standard"] = True
+        if getattr(args, "hcu_batch20", False):
+            payload["hcu_batch20"] = True
     result = benchmark_isolated(payload, log_prefix=logs / f"case_{case_id:06d}", timeout=args.vendor_timeout)
     vendor = {k: v for k, v in result.items() if k.startswith("vendor_")}
     vendor.update(vendor_backend="cusparse" if cuda else "hipsparse", vendor_binding="isolated_c_api")
@@ -287,6 +291,17 @@ def main(argv=None):
     add_type_combo_arguments(p)
     args = p.parse_args(argv)
     configure_inputs(p, args)
+    if args.hcu_batch20:
+        if (not args.standard_input or args.cuda_csr_public or args.profile or args.timing
+                or args.task_diagnostics or args.perf_metrics or args.locality_diagnostics
+                or getattr(args, "vendor_diagnostic", False)):
+            p.error("--hcu-batch20 requires --standard-input and a separate run without diagnostics or --perf-metrics")
+        sys.path.insert(0, str(ROOT / "src"))
+        from flagsparse.sparse_operations._hcu import is_hcu_runtime
+        if not is_hcu_runtime():
+            p.error("--hcu-batch20 requires HCU")
+        args.warmup, args.iters = 5, 20
+        print("HCU Batch20: prepare wall time separately, one Event pair for 20 solves after 5 warmups")
     if args.cuda_csr_rhs_seed is not None and not args.cuda_csr_public:
         p.error("--cuda-csr-rhs-seed requires --cuda-csr-public")
     if os.environ.get("FLAGSPARSE_CUDA_CSR_REPO"):
@@ -465,6 +480,12 @@ def main(argv=None):
             fields.extend(HCU_CSR_SAMPLE_FIELDS)
             fields.extend(("hcu_samples_ms", "vendor_hcu_samples_ms"))
         hcu_c_api = not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
+        if args.hcu_batch20:
+            from benchmark_utils import HCU_BATCH_FIELDS, hcu_batch20_route
+            fields.extend(HCU_BATCH_FIELDS)
+            fields.extend("vendor_" + key for key in HCU_BATCH_FIELDS)
+            if not args.no_vendor and not hcu_c_api:
+                p.error("HCU Batch20 needs the isolated hipSPARSE C API or --no-vendor")
         if hcu_c_api:
             from benchmark_utils import hcu_csr_comparison
             fields += ["vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS]
@@ -683,25 +704,18 @@ def main(argv=None):
                                            event_time_boundary="outer_event_public_prepared_run",
                                            output_allocation_policy="out_allocated_before_sampling")
                                 try:
-                                    prepared = fs.prepare_spmv_csr(
-                                        data,
-                                        ci,
-                                        rp,
-                                        shape,
-                                        op=op,
-                                        alg=alg,
-                                        config=args.config,
-                                    )
                                     timing_samples = [] if args.task_diagnostics or hcu_samples or args.cuda_csr_public else None
-                                    value, meta = measure_route(
-                                        prepared,
-                                        x,
-                                        args.warmup,
-                                        args.iters,
-                                        args.timing,
-                                        samples_out=timing_samples,
-                                        cuda_public=args.cuda_csr_public,
-                                    )
+                                    if args.hcu_batch20:
+                                        prepared, value, meta = hcu_batch20_route(
+                                            fs.prepare_spmv_csr, fs.flagsparse_spmv_csr_run,
+                                            (data, ci, rp), shape, x, data.dtype, alg, args.config)
+                                        row.update(hcu_csr_launch_counts(prepared))
+                                    else:
+                                        prepared = fs.prepare_spmv_csr(
+                                            data, ci, rp, shape, op=op, alg=alg, config=args.config)
+                                        value, meta = measure_route(
+                                            prepared, x, args.warmup, args.iters, args.timing,
+                                            samples_out=timing_samples, cuda_public=args.cuda_csr_public)
                                     if hcu_samples or args.cuda_csr_public:
                                         row.update(benchmark_sample_summary(timing_samples))
                                     if hcu_samples:

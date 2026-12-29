@@ -350,6 +350,42 @@ static __device__ __forceinline__ void alpha_scalar(GConst A,GConst I,GConst P,G
   alpha_put<T,C>(Y,row,ys,rr,ii,yt,false);
 }
 
+#if defined(FLAGSPARSE_HCU_VECTOR_PAIR)
+// A points to a contiguous 16-bit view; its storage offset may be odd.
+// Peel one scalar before issuing naturally aligned pairs. Never read across
+// a row end, even if the next row is in the same allocation.
+typedef unsigned short HcuPair __attribute__((ext_vector_type(2), may_alias));
+typedef int HcuCols __attribute__((ext_vector_type(2), may_alias));
+static __device__ __forceinline__ float hcu_unpack(unsigned short a, int type) {
+  return type == 0 ? __half2float(__ushort_as_half(a)) : hcu_bf16_load(a);
+}
+static __device__ __forceinline__ float hcu_pair_dot(
+    GConst A, GConst I, GConst X, long long b, long long e, long long xs,
+    int type, int ib, int sub, int width) {
+  float sum=0;
+  const bool peel=b<e && ((((uintptr_t)A >> 1) ^ (uintptr_t)b) & 1);
+  if(peel && sub==0)
+    sum=hcu_load<float>(A,b,type)*hcu_load<float>(X,hcu_index(I,b,ib)*xs,type);
+  long long p=b+int(peel)+2*sub;
+  for(;p+1<e;p+=2*width) {
+    long long i,j;
+    if(ib==32 && !((((uintptr_t)I >> 2) ^ (uintptr_t)p) & 1)) {
+      HcuCols cols=*(GCP<HcuCols>)(((GCP<int>)I)+p);
+      i=cols[0]; j=cols[1];
+    } else {
+      i=hcu_index(I,p,ib); j=hcu_index(I,p+1,ib);
+    }
+    HcuPair bits=*(GCP<HcuPair>)(((GCP<unsigned short>)A)+p);
+    float u=hcu_load<float>(X,i*xs,type), v=hcu_load<float>(X,j*xs,type);
+    sum+=hcu_unpack(bits[0],type)*u;
+    sum+=hcu_unpack(bits[1],type)*v;
+  }
+  if(p<e)
+    sum+=hcu_load<float>(A,p,type)*hcu_load<float>(X,hcu_index(I,p,ib)*xs,type);
+  return sum;
+}
+#endif
+
 // Whole-row partition, vector, corrected bucket consumers and native transpose.
 template <typename T, bool C>
 static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,GConst X,
@@ -395,11 +431,15 @@ static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,G
         long long lo=alpha_lane(b,leader), hi=alpha_lane(e,leader);
         long long owner=alpha_lane(row,leader);
         T sum=T(0);
+#if defined(FLAGSPARSE_HCU_VECTOR_PAIR)
+        sum=hcu_pair_dot(A,I,X,lo,hi,xs,type,ib,lane,ALPHA_WAVE);
+#else
         for(long long pos=lo+lane;pos<hi;pos+=ALPHA_WAVE) {
           T rr,ii;
           hcu_product<T,false>(A,X,pos,hcu_index(I,pos,ib),xs,type,false,rr,ii);
           sum=hcu_add(sum,rr);
         }
+#endif
         #pragma unroll
         for(int d=ALPHA_WAVE/2;d;d/=2) sum=hcu_add(sum,alpha_down(sum,d));
         if(lane==0) alpha_put<T,false>(Y,owner,ys,sum,T(0),yt,false);
@@ -415,7 +455,9 @@ static __device__ __forceinline__ void alpha_vector(GConst A,GConst I,GConst P,G
       xr=hcu_load<T>(X,(C?2:1)*row*xs,type);
       if(C) xi=hcu_load<T>(X,2*row*xs+1,type);
     }
-#if defined(FLAGSPARSE_HCU_NON_MODE) && (FLAGSPARSE_HCU_NON_MODE == 17 || FLAGSPARSE_HCU_NON_MODE == 18)
+#if defined(FLAGSPARSE_HCU_VECTOR_PAIR)
+    re=hcu_pair_dot(A,I,X,b,e,xs,type,ib,sub,width);
+#elif defined(FLAGSPARSE_HCU_NON_MODE) && (FLAGSPARSE_HCU_NON_MODE == 17 || FLAGSPARSE_HCU_NON_MODE == 18)
     long long start=aligned && width>=16 && e-b>width?b & -((long long)width):b;
     // Issue two independent column gathers before consuming either product.
     // Retain the original per-lane addition order and handle alignment padding.

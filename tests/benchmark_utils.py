@@ -1108,7 +1108,11 @@ def _cuda_csr_internal_control(run, prepared, rhs, target_dtype, golden, toleran
 HCU_CSR_LAUNCH_FIELDS = ("hcu_compiled_enabled", "hcu_compiled_hits", "hcu_jit_misses",
                          "hcu_prebound_enabled", "hcu_prebound_hits", "hcu_merge_main_hits",
                          "hcu_merge_fixup_hits", "hcu_merge_main_misses", "hcu_merge_fixup_misses",
-                         "hcu_v3_enabled", "hcu_fused_checks", "hcu_segbin_hits", "hcu_segbin_misses")
+                         "hcu_v3_enabled", "hcu_fused_checks", "hcu_segbin_hits", "hcu_segbin_misses",
+                         "hcu_v4_enabled", "hcu_native_checks", "hcu_v5_enabled",
+                         "hcu_v5_hits", "hcu_v5_binds", "hcu_v5_misses", "hcu_v5_table_bytes",
+                         "hcu_launch_version", "hcu_launch_reason", "hcu_launch_kernel", "hcu_launch_grid",
+                         "hcu_bound_config")
 
 
 def hcu_csr_launch_counts(prepared):
@@ -1117,7 +1121,29 @@ def hcu_csr_launch_counts(prepared):
     main = getattr(launch, "merge_main", None)
     fix = getattr(launch, "merge_fixup", None)
     seg = getattr(launch, "segbin", None)
+    light = hasattr(launch, "try_replay")
+    snap = getattr(launch, "snapshot", None)
+    entry = getattr(launch, "entry", None)
+    reason = getattr(launch, "ineligible", "")
+    if light and prepared.alg not in launch.routes:
+        reason = "outside V5 single-kernel routes"
+    elif light and not launch.light_hits:
+        reason = reason or "no V5 replay observed"
+    elif hasattr(launch, "native_checks") and not launch.native_checks:
+        reason = reason or "no successful native check"
     return dict(hcu_compiled_enabled=launch is not None,
+                hcu_v5_enabled=light, hcu_v5_hits=getattr(launch, "light_hits", 0),
+                hcu_v5_binds=getattr(launch, "light_binds", 0),
+                hcu_v5_misses=dict(getattr(launch, "light_misses", {})),
+                hcu_v5_table_bytes=snap[0].numel()*snap[0].element_size() if snap else 0,
+                hcu_launch_version=type(launch).__name__ if launch else "jit",
+                hcu_launch_reason=reason,
+                hcu_launch_kernel=(getattr(entry[0], "__name__", None) or
+                                   getattr(getattr(entry[0], "fn", None), "__name__", "")) if entry else "",
+                hcu_launch_grid=entry[1] if entry else None,
+                hcu_bound_config=getattr(prepared, "config", None),
+                hcu_v4_enabled=hasattr(launch, "native_checks"),
+                hcu_native_checks=getattr(launch, "native_checks", 0),
                 hcu_v3_enabled=hasattr(launch, "checked_run"),
                 hcu_fused_checks=getattr(launch, "fused_checks", 0),
                 hcu_segbin_hits=seg.hits if seg else 0,
@@ -1144,6 +1170,86 @@ def hcu_csr_comparison(row):
         reason = "compute dtype mismatch"
     return dict(raw_speedup_vs_vendor=raw, speedup_vs_vendor=None if reason else raw,
                 comparison_reason=reason)
+
+
+HCU_BATCH_FIELDS = ("preprocess_ms", "solve_batch_ms", "solve_ms", "solve_gflops",
+                    "event_pairs", "warmup_calls", "solve_calls")
+
+
+def hcu_batch20_solve(fn, accel):
+    """One event interval. Never replay after the measured sequence."""
+    import math
+
+    stream = accel.current_stream()
+    start = accel.Event(enable_timing=True)
+    stop = accel.Event(enable_timing=True)
+    for _ in range(5):
+        fn()
+    stream.synchronize()
+    start.record(stream)
+    for _ in range(20):
+        value = fn()
+    stop.record(stream)
+    stop.synchronize()
+    elapsed = start.elapsed_time(stop)
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise RuntimeError(f"invalid HCU Batch20 interval: {elapsed}")
+    return value, elapsed
+
+
+def hcu_batch20_fields(preprocess_ms, batch_ms, nnz):
+    solve = batch_ms / 20
+    return dict(preprocess_ms=preprocess_ms, solve_batch_ms=batch_ms, solve_ms=solve,
+                solve_gflops=2 * nnz / (solve * 1e6), event_pairs=1, warmup_calls=5, solve_calls=20)
+
+
+def _hcu_batch20_fp32_compute(prepared, policy, kernels):
+    """Mirror the HCU Non route's accumulation policy without another solve."""
+    if (prepared.rocm_nnz_plan is not None
+            or (prepared.non_gather_plan is not None and prepared.alg_requested == "auto")):
+        return "float32"
+    base = policy.HCU_NON_VARIANTS.get(prepared.alg, prepared.alg)
+    if (base in ("row_tile", "row_vector", "row_split_reduce", "row_adaptive_split")
+            and kernels.uses_native_rocm_fp32_accumulation(prepared)):
+        return "float32"
+    return policy.compute_dtype(base, prepared.data.dtype)
+
+
+def hcu_batch20_route(prepare, run, arrays, shape, rhs, output_dtype, alg, config):
+    """HCU CSR Non only. Upload, reference and fixed output are outside P."""
+    from time import perf_counter
+
+    with torch.cuda.device(rhs.device):
+        out = torch.full((shape[0],), float("nan"), dtype=output_dtype, device=rhs.device)
+        stream = torch.cuda.current_stream()
+        stream.synchronize()
+        start = perf_counter()
+        prepared = prepare(*arrays, shape, op="non", alg=alg, config=config)
+        stream.synchronize()
+        prep_ms = (perf_counter() - start) * 1000
+        value, batch_ms = hcu_batch20_solve(lambda: run(prepared, rhs, out=out), torch.cuda)
+        if value is not out:
+            raise RuntimeError("Batch20 requires the supplied output buffer")
+        # No return_meta launch. The benchmark validates this exact buffer.
+        fields = hcu_batch20_fields(prep_ms, batch_ms, arrays[0].numel())
+        ms = fields["solve_ms"]
+        meta = dict(prepared.compiler_environment)
+        meta.update(alg=prepared.alg, alg_requested=prepared.alg_requested, alg_resolved=prepared.alg,
+                    config=prepared.config, config_source=prepared.config_source,
+                    indices_dtype=str(prepared.kernel_indices.dtype).removeprefix("torch."),
+                    indptr_dtype=str(prepared.kernel_indptr.dtype).removeprefix("torch."),
+                    output_dtype=str(out.dtype).removeprefix("torch."),
+                    ms=ms, gpu_ms=ms, op_gpu_ms=ms, op_total_ms=ms, process_cpu_ms=0.0,
+                    event_time_boundary="one_event_pair_20_public_runs",
+                    sample_rule="one batch / 20", **fields)
+        if rhs.dtype in (torch.float16, torch.bfloat16):
+            meta["compute_dtype"] = "float32"
+        elif rhs.dtype == torch.float64:
+            meta["compute_dtype"] = "float64"
+        elif rhs.dtype == torch.float32:
+            from flagsparse.sparse_operations import _spmv_csr_config, _spmv_csr_kernels
+            meta["compute_dtype"] = _hcu_batch20_fp32_compute(prepared, _spmv_csr_config, _spmv_csr_kernels)
+        return prepared, out, meta
 
 
 def _hcu_csr_public_samples(run, prepared, rhs, out, warmup, iters):
@@ -1278,6 +1384,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
     if operator == "spmv_csr" and backend == "rocm":
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
         hcu_csr = is_hcu_runtime()
+    batch20 = hcu_csr and getattr(args, "hcu_batch20", False)
     mixed_rows = operator == "spmv_csr" and (
         getattr(args, "standard_input", False) or getattr(args, "hcu_mixed_row_check", False))
     if mixed_rows:
@@ -1354,6 +1461,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
             fields.extend("vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS)
         if hcu_csr:
             fields += ["raw_speedup_vs_vendor", "comparison_reason"]
+            if batch20:
+                fields.extend(HCU_BATCH_FIELDS)
+                fields.extend("vendor_" + key for key in HCU_BATCH_FIELDS)
             fields.extend(module._csr_config.HCU_VARIANT_FIELDS)
             fields.extend(HCU_CSR_LAUNCH_FIELDS)
             if metrics_enabled:
@@ -1389,7 +1499,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
         writer.writeheader()
         stream.flush()
     print("Registered type combinations; prepare excluded; full run includes required conversions and reductions.")
-    if cuda_public:
+    if batch20:
+        print("HCU Batch20: ms=solve_batch_ms/20. preprocess_ms is measured separately.")
+    elif cuda_public:
         print("Public prepared run, reused output, outer events. host_submit_ms is a separate, overlapping measurement.")
     else:
         print("ms=process_cpu_ms+gpu_ms; paired total median +/-10% mean; phase diagnostics measured separately.")
@@ -1604,7 +1716,11 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                         continue
                                     raise ValueError(f"{alg} does not support column indices {index}")
                             progress("prepare", row)
-                            prepared = prepare(*arrays, shape, op=op, alg=alg, config=config)
+                            if batch20:
+                                prepared, result, meta = hcu_batch20_route(
+                                    prepare, run, arrays, shape, rhs, output_dtype, alg, config)
+                            else:
+                                prepared = prepare(*arrays, shape, op=op, alg=alg, config=config)
                             if execution_ptr is not None:
                                 structure_key = json.dumps(prepared.config, sort_keys=True)
                                 if structure_key not in structure_cache:
@@ -1631,6 +1747,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                            host_submit_ms=meta["host_submit_ms"],
                                            host_submit_samples_ms=meta.pop("host_submit_samples_ms", []))
                                 row.update({key: meta.get(key) for key in CUDA_CSR_LAUNCH_FIELDS})
+                            elif batch20:
+                                public_out = result
+                                row.update({k: meta[k] for k in HCU_BATCH_FIELDS})
                             elif hcu_csr:
                                 size = prepared.n_cols if prepared.transpose else prepared.n_rows
                                 public_out = torch.empty(size, dtype=output_dtype, device=rhs.device)
@@ -1660,7 +1779,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                                        f"got compute={actual_compute}, output={result.dtype}")
                             if hcu_csr:
                                 row.update(gpu_ms=meta["gpu_ms"], process_cpu_ms=0.0,
-                                           sample_rule="median +/-10% filtered mean", compute_dtype=meta["compute_dtype"])
+                                           sample_rule=meta["sample_rule"] if batch20 else "median +/-10% filtered mean",
+                                           compute_dtype=meta["compute_dtype"])
                                 row.update({k: meta.get(k) for k in module._csr_config.HCU_VARIANT_FIELDS})
                                 row.update(hcu_csr_launch_counts(prepared))
                             if cuda_public:
@@ -1744,7 +1864,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             if operator == "spmv_csr":
                                 row["consumer_timing_scope"] = meta.get("consumer_timing_scope")
                                 if public_out is not None:
-                                    row.update(output_reused=True, event_time_boundary="outer_event_public_prepared_run",
+                                    row.update(output_reused=True, event_time_boundary=(
+                                               meta["event_time_boundary"] if batch20 else "outer_event_public_prepared_run"),
                                                output_allocation_policy="out_allocated_before_sampling")
                                 else:
                                     row.update(output_reused=False, event_time_boundary="internal_event_after_public_validation",
@@ -1803,6 +1924,8 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                             payload["cuda_csr_public"] = True
                                         elif hcu_csr:
                                             payload["hcu_csr_event"] = True
+                                            if batch20:
+                                                payload["hcu_batch20"] = True
                                             payload["hcu_record_samples"] = metrics_enabled
                                             if mixed_rows:
                                                 payload["hcu_standard"] = True

@@ -48,6 +48,12 @@ LEGACY_ALGORITHMS = ("legacy_rowpar", "legacy_segbin", "legacy_bucket_vector")
 ALGORITHMS = LEGACY_ALGORITHMS + NEW_ALGORITHMS
 # Kept separate from the portable registry. Only the HCU compiler advertises
 # these explicit Non routes. Auto selection continues to use the original names.
+HCU_LOW_PRECISION = {
+    "csr_alpha_pair_raw": "csr_alpha_vector_raw",
+    "csr_row_tile_pair": "row_tile",
+    "csr_row_register_pair_tle": "csr_static_layout_reduce",
+}
+HCU_REGISTER_ROUTES = ("csr_row_register_tle", "csr_row_register_pair_tle")
 HCU_NON_VARIANTS = {
     "csr_row_dynamic_reduce": "legacy_rowpar",
     "csr_row_tile_bounded": "row_tile",
@@ -64,7 +70,9 @@ HCU_NON_VARIANTS = {
     "csr_alpha_vector_wave_raw": "csr_alpha_vector_raw",
     "csr_alpha_merge_grid_raw": "csr_alpha_merge_boundary_raw",
     "csr_alpha_nnz_wave_raw": "csr_alpha_merge_boundary_raw",
+    "csr_alpha_nnz_batch_raw": "csr_alpha_merge_boundary_raw",
     "csr_row_register_tle": "csr_static_layout_reduce",
+    **HCU_LOW_PRECISION,
 }
 HCU_VARIANT_FIELDS = ("hcu_variant_base", "hcu_variant_path")
 BACKENDS = ("cuda", "rocm", "metax", "mthreads", "ascend")
@@ -93,6 +101,8 @@ class _AlphaRawSource:
             prefix += f"#define FLAGSPARSE_HCU_ALPHA_SCRATCH_BYTES {self.hcu_resources['scratch_bytes']}\n"
             if self.hcu_resources.get("vector_wave"):
                 prefix += "#define FLAGSPARSE_HCU_VECTOR_WAVE 1\n"
+            if self.hcu_resources.get("vector_pair"):
+                prefix += "#define FLAGSPARSE_HCU_VECTOR_PAIR 1\n"
             if self.hcu_resources.get("merge_grid"):
                 prefix += "#define FLAGSPARSE_HCU_MERGE_GRID 1\n"
             if self.hcu_resources.get("nnz_wave"):
@@ -457,8 +467,17 @@ def algorithm_spec(alg):
         spec.update(name=name, ops=("non",), backends=("rocm",), compiler_backend="hcu",
                     hcu_variant_base=base, transpose_strategy="unsupported",
                     runtime_process=False, runtime_process_ops=(), validation="hardware_unverified")
-        if base in ("legacy_rowpar", "row_tile", "row_vector", "row_subgroup_stream") or name in (
-                "csr_alpha_vector_wave_raw", "csr_alpha_nnz_wave_raw", "csr_row_register_tle"):
+        if name in HCU_LOW_PRECISION:
+            spec["value_dtypes"] = ("float16", "bfloat16")
+            spec["compute_dtype_by_input"] = {dt: "float32" for dt in spec["value_dtypes"]}
+            spec["half_output_dtypes"] = {dt: (dt, "float32") for dt in spec["value_dtypes"]}
+            if name == "csr_row_register_pair_tle":
+                spec["config_candidates"]["layout_mode"] = ("explicit",)
+            if name != "csr_alpha_pair_raw":
+                spec["execution_kernel"] = "hcu_low_pair_kernel"
+        elif base in ("legacy_rowpar", "row_tile", "row_vector", "row_subgroup_stream") or name in (
+                "csr_alpha_vector_wave_raw", "csr_alpha_nnz_wave_raw", "csr_alpha_nnz_batch_raw",
+                "csr_row_register_tle"):
             spec["value_dtypes"] = ("float16", "bfloat16", "float32", "float64")
             spec["compute_dtype_by_input"] = {dt: compute_dtype(base, dt) for dt in spec["value_dtypes"]}
         return spec
@@ -1019,6 +1038,43 @@ def hcu_row_geometry(route, config, maximum):
             return (section["rows_per_program"], v, steps, section["num_warps"])
         return (128 // v, v, steps, 2)
     return None
+
+
+def hcu_low_tile(rows, nnz, maximum, indptr_dtype, *, register, override=None):
+    """Plan FP32 register work for half inputs. Zero steps means a CTA-local bound."""
+    mean = nnz / max(1, rows)
+    if override is not None:
+        r = override["rows_per_group" if register else "rows_per_program"]
+        v, waves = override["lanes_per_row"], override["num_warps"]
+    else:
+        # Pack uniform short rows. Limit the rows stalled behind one long tail.
+        v = 4 if maximum <= 8 else 8 if maximum <= 16 else 16
+        if 16 < maximum <= 64 and mean < 21:
+            # Most medium rows finish within two or three eight-wide chunks.
+            v = 8
+        elif maximum > 64 and mean >= 24:
+            v = 32
+        elif maximum > 64 and mean < 5:
+            v = 4
+        waves = 2 if maximum <= 4 * v else 1
+        per_lane = 4 if maximum <= 8 else 2 if maximum <= 4 * v else 1
+        r = waves * 64 // v * per_lane
+        if register:
+            # A complete wave per group of short rows. Keep explicit layouts
+            # within the ABC configuration domain, including round trips.
+            r = min(16, max(4, r))
+            waves = min(2, r * v // 64)
+    steps = max(1, (maximum + v - 1) // v)
+    narrow = hip_row_tile_uses_int32_positions(
+        rows=rows, nnz=nnz, max_row_nnz=maximum, indptr_dtype=indptr_dtype,
+        rows_per_program=r, lanes_per_row=2 * v)
+    # On very short rows even a single global outlier can double the number
+    # of masked gathers. Plain Triton has a cheap tile-local maximum. For
+    # explicit TLE layouts the scalar bound costs R+1 additional loads.
+    fixed = steps <= (4 if register else 2)
+    if not register and steps == 2 and mean <= v:
+        fixed = False
+    return r, v, steps if fixed else 0, narrow, waves
 
 
 def hcu_register_tile(config, maximum, rows, nnz, half):
