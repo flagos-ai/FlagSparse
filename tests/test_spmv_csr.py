@@ -453,6 +453,7 @@ def main(argv=None):
                    "metrics_reason", "prepared_run_ms", "prepared_run_time_basis",
                    "prepared_useful_gflops", "prepared_logical_gbs", "cpu_gpu_overlap_risk"]
     hcu_c_api = False
+    hcu_csr = False
     hcu_samples = False
     hcu_standard = False
     if args.cuda_csr_public:
@@ -469,17 +470,22 @@ def main(argv=None):
         fields += ["execution_kernel", "nnz_prepare_ms", "nnz_metadata_bytes"]
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
         from benchmark_utils import HCU_CSR_SAMPLE_FIELDS, HCU_CSR_LAUNCH_FIELDS, hcu_csr_launch_counts
-        if is_hcu_runtime():
+        hcu_csr = is_hcu_runtime()
+        if hcu_csr:
+            from benchmark_utils import hcu_csr_prepare
             hcu_standard = args.standard_input
             from flagsparse.sparse_operations._spmv_csr_config import HCU_VARIANT_FIELDS
             fields.extend(HCU_VARIANT_FIELDS)
             fields.extend(HCU_CSR_LAUNCH_FIELDS)
-        hcu_samples = is_hcu_runtime() and args.perf_metrics
+            if not args.hcu_batch20:
+                fields += ["preprocess_ms", "solve_ms", "vendor_preprocess_ms", "vendor_solve_ms"]
+            fields += ["vendor_prepare_wall_ms", "vendor_preprocessed", "vendor_preprocess_status"]
+        hcu_samples = hcu_csr and args.perf_metrics
         if hcu_samples:
             from tests.utils import benchmark_sample_summary
             fields.extend(HCU_CSR_SAMPLE_FIELDS)
             fields.extend(("hcu_samples_ms", "vendor_hcu_samples_ms"))
-        hcu_c_api = not args.no_vendor and is_hcu_runtime() and common._vendor_sparse_library() == "hipsparse"
+        hcu_c_api = not args.no_vendor and hcu_csr and common._vendor_sparse_library() == "hipsparse"
         if args.hcu_batch20:
             from benchmark_utils import HCU_BATCH_FIELDS, hcu_batch20_route
             fields.extend(HCU_BATCH_FIELDS)
@@ -711,11 +717,18 @@ def main(argv=None):
                                             (data, ci, rp), shape, x, data.dtype, alg, args.config)
                                         row.update(hcu_csr_launch_counts(prepared))
                                     else:
-                                        prepared = fs.prepare_spmv_csr(
-                                            data, ci, rp, shape, op=op, alg=alg, config=args.config)
+                                        if hcu_csr:
+                                            prepared, row["preprocess_ms"] = hcu_csr_prepare(
+                                                fs.prepare_spmv_csr, (data, ci, rp), shape, op, alg, args.config,
+                                                torch.cuda.current_stream(x.device))
+                                        else:
+                                            prepared = fs.prepare_spmv_csr(
+                                                data, ci, rp, shape, op=op, alg=alg, config=args.config)
                                         value, meta = measure_route(
                                             prepared, x, args.warmup, args.iters, args.timing,
                                             samples_out=timing_samples, cuda_public=args.cuda_csr_public)
+                                        if hcu_csr:
+                                            row["solve_ms"] = meta["gpu_ms"]
                                     if hcu_samples or args.cuda_csr_public:
                                         row.update(benchmark_sample_summary(timing_samples))
                                     if hcu_samples:

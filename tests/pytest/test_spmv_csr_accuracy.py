@@ -3935,6 +3935,10 @@ def test_spmv_csr_hcu_non_specialized(alg, dtype, output_dtype):
             cases.extend(([17, 1] + [0] * 4096 + [238, 255, 256, 257, 19], [0] * 41))
             if alg == "csr_alpha_nnz_batch_raw":
                 cases.append([256] * 63 + [257, 0, 65537, 1, 1025, 0, 5])
+                # With 256 entries per wave the first tile has run heads
+                # 1, 5, ..., 125. Re-enter the long-run loop in both halves
+                # of the tile, as in soc-LiveJournal1 and wikipedia-20070206.
+                cases.append([1] + [512] * 32 + [255])
         if alg == "csr_row_register_tle":
             cases.extend(([0, 8, 12, 16, 17, 24, 31, 32] * 5 + [1], [0, 33, 0]))
         if alg in spmv_mod._csr_config.HCU_LOW_PRECISION:

@@ -445,8 +445,22 @@ def _validate_fp32_fp64_contract(fmt, a_dtype, rhs_dtype, out_dtype, compute_dty
                              f"got {compute_dtype}")
 
 
+def _load_generic_library(hip):
+    names = ([ctypes.util.find_library("hipsparse"), "libhipsparse.so", "hipsparse.dll"]
+             if hip else [ctypes.util.find_library("cusparse"), "libcusparse.so.12", "libcusparse.so"])
+    errors = []
+    for name in filter(None, names):
+        try:
+            return ctypes.CDLL(name)
+        except OSError as exc:
+            errors.append(str(exc))
+    prefix = "hipsparse" if hip else "cusparse"
+    raise NotImplementedError(f"{prefix} library unavailable: {'; '.join(errors)}")
+
+
 def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
-                                compute_dtype, backend, matrix, *, algorithm="default", preprocess=None):
+                                compute_dtype, backend, matrix, *, algorithm="default", preprocess=None,
+                                hcu_spmv_library=None):
     """Explicit native baseline, with a device-local handle owned by this plan.
 
     Unlike the historical q4 entry points, this path supports either vendor and
@@ -473,18 +487,9 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
         reason = hipsparse_precision_reason(arrays[0].dtype, rhs.dtype, out.dtype, compute_dtype)
         if reason:
             raise NotImplementedError(reason)
-    names = ([ctypes.util.find_library("hipsparse"), "libhipsparse.so", "hipsparse.dll"]
-             if hip else [ctypes.util.find_library("cusparse"), "libcusparse.so.12", "libcusparse.so"])
-    library = None
-    errors = []
-    for name in filter(None, names):
-        try:
-            library = ctypes.CDLL(name)
-            break
-        except OSError as exc:
-            errors.append(str(exc))
-    if library is None:
-        raise NotImplementedError(f"{prefix} library unavailable: {'; '.join(errors)}")
+    if hcu_spmv_library is not None and (not hip or matrix or fmt != "csr"):
+        raise ValueError("HCU SpMV preprocessing requires the HIP CSR vector path")
+    library = _load_generic_library(hip) if hcu_spmv_library is None else hcu_spmv_library
     capability = dict(vendor_backend=prefix, vendor_format=fmt,
                       vendor_library_name=str(getattr(library, "_name", "unknown")),
                       vendor_capability_source="installed_library_native_probe")
@@ -585,7 +590,17 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
             check(function(operation + "_bufferSize")(*arguments, ctypes.byref(size)), operation + "_bufferSize")
             workspace = torch.empty(max(1, size.value), dtype=torch.uint8, device=rhs.device)
             preprocessed = False
-            if preprocess is True or (preprocess is None and hip and matrix and hasattr(library, "hipsparseSpMM_preprocess")):
+            if hcu_spmv_library is not None:
+                # DTK releases differ. Keep the ordinary solve when the optional
+                # symbol is absent. Never hide errors from an actual native call.
+                capability["vendor_preprocess_status"] = "symbol_missing"
+                if hasattr(library, "hipsparseSpMV_preprocess"):
+                    capability["vendor_preprocess_status"] = "failed"
+                    preprocess_fn = function("SpMV_preprocess", _SIGNATURES["cusparseSpMV"])
+                    check(preprocess_fn(*arguments, _P(workspace.data_ptr())), "SpMV_preprocess")
+                    preprocessed = True
+                    capability["vendor_preprocess_status"] = "called"
+            elif preprocess is True or (preprocess is None and hip and matrix and hasattr(library, "hipsparseSpMM_preprocess")):
                 preprocess_fn = function("SpMM_preprocess", _SIGNATURES["cusparseSpMM"])
                 check(preprocess_fn(*arguments, _P(workspace.data_ptr())), "SpMM_preprocess")
                 preprocessed = True
@@ -620,10 +635,11 @@ def _prepare_registered_generic(fmt, arrays, shape, rhs, out, op_a, op_b,
         raise
 
 
-def prepare_spmv(fmt, arrays, shape, x, y, op, compute_dtype, *, backend=None):
+def prepare_spmv(fmt, arrays, shape, x, y, op, compute_dtype, *, backend=None, hcu_spmv_library=None):
     """y = op(A) @ x; x / y dtypes may differ from A's (mixed precision)."""
     if backend is not None:
-        return _prepare_registered_generic(fmt, arrays, shape, x, y, op, "non", compute_dtype, backend, False)
+        return _prepare_registered_generic(fmt, arrays, shape, x, y, op, "non", compute_dtype, backend, False,
+                                           hcu_spmv_library=hcu_spmv_library)
     _validate_fp32_fp64_contract(fmt, arrays[0].dtype, x.dtype, y.dtype, compute_dtype)
     requested_op = op
     op, _ = _native_operations(op, "non", arrays[0].dtype, x.dtype)
@@ -828,9 +844,11 @@ def _isolated_benchmark_worker(request, response):
 
     # Only load the private request written by the parent invocation.
     payload = torch.load(request, map_location="cpu", weights_only=False)
+    hcu_runtime = False
     if payload.get("backend") == "rocm":
         from flagsparse.sparse_operations._hcu import is_hcu_runtime
-        if is_hcu_runtime():
+        hcu_runtime = is_hcu_runtime()
+        if hcu_runtime:
             from tests.hipprof_utils import disable_worker_core_dumps
             disable_worker_core_dumps()
     plan = None
@@ -861,11 +879,20 @@ def _isolated_benchmark_worker(request, response):
               f"{payload['op_a']}/{payload['op_b']} shape={payload['shape']} rhs_stride={rhs.stride()}", flush=True)
         stage = "vendor_prepare"
         batch20 = payload.get("hcu_batch20", False)
-        if batch20:
-            if not payload.get("hcu_csr_event") or payload["matrix"] or payload["backend"] != "rocm":
-                raise ValueError("Batch20 is limited to HCU CSR SpMV")
-            out.fill_(float("nan"))
-            torch.cuda.current_stream().synchronize()
+        hcu_csr = hcu_runtime and payload.get("hcu_csr_event") and not payload["matrix"] and payload["fmt"] == "csr"
+        if batch20 and not hcu_csr:
+            raise ValueError("Batch20 is limited to HCU CSR SpMV")
+        hcu_library = None
+        if hcu_csr:
+            # Exclude worker startup, library discovery, H2D and output setup.
+            # Handle, descriptors, workspace and SpMV_preprocess are timed.
+            stage = "vendor_library_load"
+            hcu_library = _load_generic_library(True)
+            if batch20:
+                out.fill_(float("nan"))
+            stream = torch.cuda.current_stream()
+            stream.synchronize()
+            stage = "vendor_prepare"
         started = time.perf_counter()
         if payload["matrix"]:
             plan = prepare_spmm(payload["fmt"], arrays, payload["shape"], rhs, out,
@@ -874,13 +901,17 @@ def _isolated_benchmark_worker(request, response):
                                 preprocess=payload.get("vendor_preprocess"))
         else:
             plan = prepare_spmv(payload["fmt"], arrays, payload["shape"], rhs, out,
-                                payload["op_a"], compute_dtype, backend=payload["backend"])
-        if batch20:
-            torch.cuda.current_stream().synchronize()
+                                payload["op_a"], compute_dtype, backend=payload["backend"],
+                                hcu_spmv_library=hcu_library)
+        if hcu_csr:
+            stream.synchronize()
         else:
             torch.cuda.synchronize(device)
         result.update(plan.metadata, vendor_prepare_wall_ms=(time.perf_counter()-started)*1000,
                       vendor_compute_dtype=compute_name)
+        if hcu_csr:
+            result["vendor_preprocess_ms"] = result["vendor_prepare_wall_ms"]
+            result["vendor_binding"] = "isolated_c_api"
         print(f"vendor first run: {plan.metadata}", flush=True)
         golden = payload["golden"].to(payload["output_dtype"])
         diagnostics, snapshots = {}, {}
@@ -940,6 +971,8 @@ def _isolated_benchmark_worker(request, response):
             stage = "vendor_timing"
             samples = []
             actual, elapsed = event_benchmark(plan.run, payload["warmup"], payload["iters"], samples_out=samples)
+            if hcu_csr:
+                result["vendor_solve_ms"] = elapsed
             result.update({"vendor_" + key: value for key, value in benchmark_sample_summary(samples).items()})
             if payload.get("cuda_csr_public"):
                 result["vendor_cuda_samples_ms"] = json.dumps(samples, separators=(",", ":"))

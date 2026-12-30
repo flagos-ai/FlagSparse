@@ -1176,6 +1176,16 @@ HCU_BATCH_FIELDS = ("preprocess_ms", "solve_batch_ms", "solve_ms", "solve_gflops
                     "event_pairs", "warmup_calls", "solve_calls")
 
 
+def hcu_csr_prepare(prepare, arrays, shape, op, alg, config, stream):
+    """Time one public prepare, including completion of its work on the input stream."""
+    from time import perf_counter
+    stream.synchronize()
+    start = perf_counter()
+    plan = prepare(*arrays, shape, op=op, alg=alg, config=config)
+    stream.synchronize()
+    return plan, (perf_counter() - start) * 1000
+
+
 def hcu_batch20_solve(fn, accel):
     """One event interval. Never replay after the measured sequence."""
     import math
@@ -1217,16 +1227,10 @@ def _hcu_batch20_fp32_compute(prepared, policy, kernels):
 
 def hcu_batch20_route(prepare, run, arrays, shape, rhs, output_dtype, alg, config):
     """HCU CSR Non only. Upload, reference and fixed output are outside P."""
-    from time import perf_counter
-
     with torch.cuda.device(rhs.device):
         out = torch.full((shape[0],), float("nan"), dtype=output_dtype, device=rhs.device)
-        stream = torch.cuda.current_stream()
-        stream.synchronize()
-        start = perf_counter()
-        prepared = prepare(*arrays, shape, op="non", alg=alg, config=config)
-        stream.synchronize()
-        prep_ms = (perf_counter() - start) * 1000
+        prepared, prep_ms = hcu_csr_prepare(prepare, arrays, shape, "non", alg, config,
+                                           torch.cuda.current_stream())
         value, batch_ms = hcu_batch20_solve(lambda: run(prepared, rhs, out=out), torch.cuda)
         if value is not out:
             raise RuntimeError("Batch20 requires the supplied output buffer")
@@ -1460,10 +1464,12 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                            "legacy_internal_max_error"]
             fields.extend("vendor_" + key for key in HCU_CSR_SAMPLE_FIELDS)
         if hcu_csr:
-            fields += ["raw_speedup_vs_vendor", "comparison_reason"]
+            fields += ["raw_speedup_vs_vendor", "comparison_reason", "vendor_preprocess_status", "vendor_binding"]
             if batch20:
                 fields.extend(HCU_BATCH_FIELDS)
                 fields.extend("vendor_" + key for key in HCU_BATCH_FIELDS)
+            else:
+                fields += ["preprocess_ms", "solve_ms", "vendor_preprocess_ms", "vendor_solve_ms"]
             fields.extend(module._csr_config.HCU_VARIANT_FIELDS)
             fields.extend(HCU_CSR_LAUNCH_FIELDS)
             if metrics_enabled:
@@ -1719,6 +1725,9 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                             if batch20:
                                 prepared, result, meta = hcu_batch20_route(
                                     prepare, run, arrays, shape, rhs, output_dtype, alg, config)
+                            elif hcu_csr:
+                                prepared, row["preprocess_ms"] = hcu_csr_prepare(
+                                    prepare, arrays, shape, op, alg, config, torch.cuda.current_stream(rhs.device))
                             else:
                                 prepared = prepare(*arrays, shape, op=op, alg=alg, config=config)
                             if execution_ptr is not None:
@@ -1757,6 +1766,7 @@ def run_type_combo_benchmark(operator, args, parser, argv=None):
                                 progress("public_warmup_and_event_samples", row)
                                 result, meta, gpu = _hcu_csr_public_samples(
                                     run, prepared, rhs, public_out, args.warmup, args.iters)
+                                row["solve_ms"] = meta["gpu_ms"]
                                 if metrics_enabled:
                                     row["hcu_samples_ms"] = json.dumps(gpu, separators=(",", ":"))
                                 cpu = [0.0] * len(gpu)

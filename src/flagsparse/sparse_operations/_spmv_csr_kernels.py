@@ -3766,7 +3766,7 @@ def hcu_boundary_run_fixup(OWNER, PART, Y, M, SLOTS, YS,
 @triton.jit
 def hcu_boundary_batch_fixup(OWNER, PART, Y, M, SLOTS, YS,
                              ACC: tl.constexpr, B: tl.constexpr):
-    # Two wave64s handle B monotonically ordered slots. Only a run's first
+    # One wave64 handles B monotonically ordered slots. Only a run's first
     # slot owns its write, including when the run crosses a CTA boundary.
     lane = tl.arange(0, B).to(tl.int64)
     pos = tl.program_id(0).to(tl.int64) * B + lane
@@ -3784,7 +3784,10 @@ def hcu_boundary_batch_fixup(OWNER, PART, Y, M, SLOTS, YS,
     tl.store(dst, old + (left + right), short)
 
     # A spanning row can extend beyond this tile and even across many tiles.
-    # Process only its elected head, retaining the V3 B-wide reduction order.
+    # Process only its elected head, retaining B-wide partial accumulation.
+    # On gfx936 (FlagTree 0.7.1a1+hcu3.6) the two-wave loop-carried min
+    # can mask off the LDS result writer before the next iteration reads
+    # start. Keep both reductions wave-local, even for a 128-slot tile.
     start = tl.min(tl.where(many, pos, limit), 0)
     while start < limit:
         owner = tl.load(OWNER + start)
@@ -4020,7 +4023,7 @@ def run_alpha_spmv(prepared, x, out, timing, phase, *, hcu_output_only=False, cu
                             owner, partial, view(target), m, slots, target.stride(0),
                             ACC=tl.float64 if component == torch.float64 else tl.float32,
                             **({} if batch_fixup else {"COMPLEX": complex_input}),
-                            B=128, num_warps=2, num_stages=1, enable_fp_fusion=False)
+                            B=128, num_warps=1 if batch_fixup else 2, num_stages=1, enable_fp_fusion=False)
                     elif m:
                         invoke_fixup = (cuda_launch.bind_stage("fixup", alpha_boundary_fixup, (m,))
                                         if cuda_launch else alpha_boundary_fixup[(m,)])

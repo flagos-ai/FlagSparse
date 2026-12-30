@@ -113,7 +113,8 @@ def test_hcu_batch20_checks_final_output_without_replay(bad_last):
     fake = SimpleNamespace(cuda=accel, float16="float16", bfloat16="bfloat16", float64="float64",
                            full=lambda shape, value, **kw: SimpleNamespace(dtype=kw["dtype"], value=value))
     api = load_functions("tests/benchmark_utils.py",
-                         ["hcu_batch20_route", "hcu_batch20_solve", "hcu_batch20_fields"], torch=fake)
+                         ["hcu_csr_prepare", "hcu_batch20_route", "hcu_batch20_solve", "hcu_batch20_fields"],
+                         torch=fake)
     a = SimpleNamespace(numel=lambda: 100)
     idx = SimpleNamespace(dtype="int32")
     x = SimpleNamespace(device=0, dtype="float16")
@@ -138,6 +139,123 @@ def test_hcu_batch20_checks_final_output_without_replay(bad_last):
     assert fields["solve_ms"] == fields["ms"] == .25
     assert fields["solve_batch_ms"] == 5 and fields["preprocess_ms"] >= 0
     assert fields["solve_gflops"] == pytest.approx(.0008)
+
+
+@pytest.mark.parametrize("batch20", [False, True])
+def test_hcu_worker_reports_separate_prepare_and_solve(monkeypatch, tmp_path, batch20):
+    import json
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+
+    calls = []
+    stream = NS(synchronize=lambda: calls.append("sync"))
+    event = NS(record=lambda s: calls.append("record"), synchronize=lambda: calls.append("wait"),
+               elapsed_time=lambda stop: 5.0)
+    accel = NS(current_stream=lambda: stream, set_device=lambda _: None, Event=lambda **kw: event)
+    x = NS(dtype="float64", numel=lambda: 100)
+    x.to = lambda *a: x
+    out = NS(dtype=x.dtype, fill_=lambda v: None)
+    out.cpu = lambda: out
+    payload = dict(backend="rocm", fmt="csr", matrix=False, op_a="non", op_b="non", shape=(1, 1),
+                   rhs=x, arrays=(x, x, x), golden=x, output_shape=(1,), output_stride=(1,),
+                   output_dtype=x.dtype, compute_dtype=x.dtype, rtol=0, atol=0, device_index=0,
+                   warmup=5, iters=20, hcu_batch20=batch20, hcu_csr_event=True)
+    x.stride = lambda: (1,)
+    torch = NS(cuda=accel, float32="float32", load=lambda *a, **kw: payload,
+               device=lambda *a: 0, empty_strided=lambda *a, **kw: out)
+
+    def prepare(*args, **kwargs):
+        assert kwargs["hcu_spmv_library"] is library
+        calls.append("prepare")
+        return NS(metadata={"vendor_preprocess_status": "called"}, close=lambda: calls.append("close"),
+                  run=lambda: calls.append("run") or out)
+
+    def sample(fn, warmup, iters, samples_out):
+        assert calls == ["load", "sync", "prepare", "sync"]
+        samples_out.append(0.5)
+        return fn(), 0.5
+
+    library = object()
+    monkeypatch.setitem(sys.modules, "flagsparse.sparse_operations._hcu", NS(is_hcu_runtime=lambda: True))
+    monkeypatch.setitem(sys.modules, "tests.hipprof_utils", NS(disable_worker_core_dumps=lambda: None))
+    monkeypatch.setitem(sys.modules, "flagsparse.sparse_operations._spmv_csr_benchmark", NS(event_benchmark=sample))
+    monkeypatch.setitem(sys.modules, "utils", NS(cuda_event_benchmark_filtered=None,
+                        tensor_accuracy_metrics=lambda *a: {"passed": False}, benchmark_sample_summary=lambda s: {}))
+    batch = load_functions("tests/benchmark_utils.py", ["hcu_batch20_solve", "hcu_batch20_fields"])
+    monkeypatch.setitem(sys.modules, "benchmark_utils", NS(**batch))
+    clock = Mock(side_effect=[1.0, 1.125])
+    monkeypatch.setitem(sys.modules, "time", NS(perf_counter=clock))
+    worker = load_functions("tests/cusparse_generic_baseline.py", ["_isolated_benchmark_worker"],
+                            torch=torch, prepare_spmv=prepare,
+                            _load_generic_library=lambda hip: calls.append("load") or library)
+    response = tmp_path / "response.json"
+    worker["_isolated_benchmark_worker"](None, response)
+    row = json.loads(response.read_text())
+    assert row["vendor_status"] == "FAIL"  # Accuracy failures must retain both times.
+    assert row["vendor_preprocess_ms"] == row["vendor_prepare_wall_ms"] == 125
+    assert row["vendor_solve_ms"] == row["vendor_ms"] == (0.25 if batch20 else 0.5)
+    if batch20:
+        assert calls == (["load", "sync", "prepare", "sync"] + ["run"] * 5 +
+                         ["sync", "record"] + ["run"] * 20 + ["record", "wait", "close"])
+        assert row["vendor_event_pairs"] == 1 and row["vendor_solve_calls"] == 20
+
+
+@pytest.mark.parametrize("symbol,status", [(False, 0), (True, 0), (True, 3), (True, 10)])
+def test_hcu_hipsparse_preprocess_once_before_solve(monkeypatch, symbol, status):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    torch = pytest.importorskip("torch")
+    from tests import cusparse_generic_baseline as baseline
+
+    calls = []
+    lib = SimpleNamespace()
+    def entry(name):
+        def invoke(*args):
+            calls.append((name, args))
+            return status if name == "SpMV_preprocess" else 0
+        return Mock(side_effect=invoke)
+
+    for name in ("Create", "Destroy", "GetVersion", "SetStream", "CreateCsr", "DestroySpMat",
+                 "CreateDnVec", "DestroyDnVec", "SpMV_bufferSize", "SpMV"):
+        setattr(lib, "hipsparse" + name, entry(name))
+    if symbol:
+        lib.hipsparseSpMV_preprocess = entry("SpMV_preprocess")
+    monkeypatch.setattr(torch.version, "hip", "6.1")
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=17))
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: SimpleNamespace(data_ptr=lambda: 1234))
+
+    def tensor(dtype):
+        return SimpleNamespace(dtype=dtype, device=torch.device("cuda:0"), ndim=1,
+                               is_contiguous=lambda: True, numel=lambda: 1,
+                               stride=lambda axis: 1, data_ptr=lambda: 19)
+
+    a, i, y = tensor(torch.float64), tensor(torch.int32), tensor(torch.float64)
+    def prepare():
+        return baseline.prepare_spmv("csr", (a, i, i), (1, 1), a, y, "non", torch.float64,
+                                     backend="rocm", hcu_spmv_library=lib)
+
+    if status:
+        with pytest.raises(NotImplementedError if status == 10 else RuntimeError,
+                           match="SpMV_preprocess") as exc:
+            prepare()
+        assert exc.value.vendor_metadata["vendor_preprocess_status"] == "failed"
+        lib.hipsparseSpMV.assert_not_called()
+        lib.hipsparseDestroy.assert_called_once()
+        return
+
+    plan = prepare()
+    assert plan.metadata["vendor_preprocessed"] is symbol
+    assert plan.metadata["vendor_preprocess_status"] == ("called" if symbol else "symbol_missing")
+    for _ in range(25):
+        assert plan.run() is y
+    plan.close()
+    operations = [(n, args) for n, args in calls if n.startswith("SpMV")]
+    assert [n for n, _ in operations] == (
+        ["SpMV_bufferSize"] + (["SpMV_preprocess"] if symbol else []) + ["SpMV"] * 25)
+    assert all(len(args) == 10 and args[-1].value == 1234 for _, args in operations[1:])
 
 
 @pytest.mark.parametrize("alg,short,nnz,gather,expected", [

@@ -298,3 +298,17 @@ tests/test_spmv_csr.py tests/data --alg compare --warmup 5 --iters 20
   - 新增测试 `test_spmv_sell_writes_caller_out`。
 - 其他后端是否也需要：SELL 的修复对所有后端都生效；其余改动只在 ROCm 上生效。
 - 待办：HIP graph 回放只在 FlagSparse 一侧，所以 spmv_csr / SELL 的加速比口径和 hipSPARSE 不对等，报数时要注明。
+
+### 2026-12-30 HCU CSR SpMV 批量合并长时间不返回（gfx936，待实机复验）
+
+- 现场为 BW、wave64、FlagTree 0.7.1a1+hcu3.6、Triton 3.6.0、HIP 6.1.25065、`AMDGCN_USE_BUFFER_OPS=1`。V3 Regular FP64 Non、int32/int32，GPU 0 的 `soc-LiveJournal1` 跑 Native，GPU 1 的 `wikipedia-20070206` 跑 Batch20。两张卡利用率 100%，超过 8 小时没有新记录，进程停在 `kfd_wait_on_events`。两份 CSV 最后一行均为 `csr_alpha_nnz_wave_raw` PASS，下一项为 `csr_alpha_nnz_batch_raw`。当时没有正在执行的设备 PC 或分阶段同步日志。
+- 两条路径共用 [Raw 主计算](../../src/flagsparse/sparse_operations/_spmv_tle_hcu.hip)。重点检查 [hcu_boundary_batch_fixup 和 run_alpha_spmv](../../src/flagsparse/sparse_operations/_spmv_csr_kernels.py)。每 wave 处理 256 个非零元，每批 128 个边界记录。两张矩阵分别有 690、425 个批次在前 64 个位置内存在多个需要归约的长行起点，已跑完的 Spielman_k400 为 0。仅测一条超长行容易漏掉重复进入归约循环的情形。
+- 旧配置的离线 AMDGCN 中，更新下一行位置的 `tl.min` 跨两个 wave，写回 LDS 的线程可能在回边被 EXEC 屏蔽，导致其他线程重新读取旧位置。该机制与现场相符，仍需实机确认。保留批量算法、128 个位置和原累加类型，仅将该合并核设为一个 wave。旧 FP64 有 7 条屏障、10 条 LDS 读写，新版均为 0。归约树可能改变，须同时核对数值。
+- 检查了 HCU_NON_VARIANTS 的 20 个入口。Raw 主核检查分支、循环退出和屏障参与范围。对 Triton、TLE、共用的回退及归约路径离线编译了 33 组代表配置，包括 rowpar、subgroup、tile、register、rowwindow、两种 fixup 和五种含循环归约的存量核。仅额外编译的旧双 wave 对照出现同一 `irr.guard` 特征。离线使用 `-nogpulib`，未在设备执行。存在屏障或没有该标记都不能单独判断是否会挂起。
+- 回归入口为 [test_spmv_csr_hcu_non_specialized](../../tests/pytest/test_spmv_csr_accuracy.py) 的 normal 用例 `[1] + [512] * 32 + [255]`。再用上述两张真实矩阵跑两种计时模式。定位时仅在诊断进程内分别同步主计算和合并，检查实际合并核的 num_warps、生成代码和最后完成的阶段。正式计时禁用额外同步。不要用普通基准直接重放旧双 wave 版本。
+
+### 2026-12-30 HCU CSR SpMV 预处理与求解计时
+
+Regular 和 Mixed 的 Native、Batch20 都单列 `preprocess_ms` 与 `solve_ms`。hipSPARSE 隔离进程使用对应的 `vendor_preprocess_ms` 与 `vendor_solve_ms`。预处理采用同步墙钟，包含建立计划和实际启用的分析。厂商进程启动、动态库查找与加载、上传输入、公共输出分配在计时外。每轮都需要的清零、工作区操作和边界合并仍计入求解。
+
+旧版 hipSPARSE CSR SpMV 只建立描述符、查询和分配工作区。现按 [QiWu HIP 适配器](https://github.com/QiWu-NCIC/QiWu-KernelPerf/blob/00ce6d7a3c2c11a0194f031e628e10f21d19c851/KernelPerf/submissions/spmv/cusparse/adapter.cu#L235-L291) 在接口存在时调用一次 `hipsparseSpMV_preprocess`。检查 `vendor_preprocess_status`。取值 `called` 表示已调用成功，`symbol_missing` 表示只准备描述符和工作区，`failed` 表示调用返回错误，保留原生错误码。不要将旧结果与启用分析后的新基线混算。
