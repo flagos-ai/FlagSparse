@@ -2943,10 +2943,15 @@ def _hcu_merge_writeback_probe(A, I, P, X, Y, M, Z, XS, YS,
 @pytest.mark.parametrize("alg", ["csr_nnz_local_reduce_atomic", "csr_merge_classified_atomic",
                                  "csr_flat_smem_atomic", "csr_merge_smem_atomic"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("vector_write", [False, True], ids=["original", "vector"])
+@pytest.mark.parametrize("vector_write", [
+    pytest.param(None, id="default"),
+    pytest.param(True, id="vector"),
+    *([pytest.param(False, id="original")] if os.getenv("FLAGSPARSE_HCU_COMPARE_ORIGINAL") == "1" else []),
+])
 def test_spmv_csr_hcu_long_row_writes(alg, dtype, vector_write):
     """Exercise mixed and single-owner CTAs on the same row with exact binary sums."""
-    if not spmv_mod._csr_config.is_hcu_caps(spmv_mod._spmv_backend_caps(accelerator_device())):
+    caps = spmv_mod._spmv_backend_caps(accelerator_device())
+    if not spmv_mod._csr_config.is_hcu_caps(caps):
         pytest.skip("requires HCU")
     from tests.pytest.param_shapes import QUICK_MODE
 
@@ -2957,8 +2962,10 @@ def test_spmv_csr_hcu_long_row_writes(alg, dtype, vector_write):
     expected = torch.tensor(lengths, device=x.device, dtype=torch.float64) / 128
     # Keep the final store wide enough to see even a single missing partial.
     expected = expected.to(torch.float64 if dtype == torch.float64 else torch.float32)
-    plan = _new_prepared(a, i, p, shape, alg, config={"hcu_vector_write": vector_write})
-    assert plan.config["hcu_vector_write"] is vector_write
+    config = None if vector_write is None else {"hcu_vector_write": vector_write}
+    plan = _new_prepared(a, i, p, shape, alg, config=config)
+    expected_mode = spmv_mod._csr_config.has_gfx936_profile(caps) if vector_write is None else vector_write
+    assert plan.config["hcu_vector_write"] is expected_mode
     out = torch.empty_like(expected)
     errors = []
     for j in range(2 if QUICK_MODE else 16):
@@ -3032,7 +3039,7 @@ def test_spmv_csr_hcu_atomic_writeback(algorithm, monkeypatch, record_property, 
     try:
         for scope in ("gpu", "sys"):
             config = dict(strips_per_program=64, events_per_strip=2, num_warps=1,
-                          single_row_fastpath=True, hcu_atomic_scope=scope)
+                          single_row_fastpath=True, hcu_atomic_scope=scope, hcu_vector_write=False)
             if algorithm == "csr_merge_classified_atomic":
                 config["hcu_fragment_merge"] = "cta_segmented_scan"
             prepared = _new_prepared(a, i, p, shape, algorithm, config=config)

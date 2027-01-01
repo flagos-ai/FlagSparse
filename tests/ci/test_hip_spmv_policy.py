@@ -499,11 +499,18 @@ def test_hcu_nnz_output_row_batches(mode):
 
 
 @pytest.mark.parametrize("algorithm", ["csr_nnz_local_reduce_atomic", *policy.ABC_ATOMIC_ALGORITHMS])
-def test_hcu_vector_write_experiment(algorithm):
+def test_hcu_vector_write_default_on_gfx936_only(algorithm):
     target = hcu_caps()
     opts = {"hcu_vector_write": True}
-    assert not policy.resolve_config(algorithm, target)[0]["hcu_vector_write"]
-    assert policy.resolve_config(algorithm, target, opts)[0]["hcu_vector_write"]
+    for arch in ("gfx936", "gfx936:sramecc+:xnack-"):
+        device = replace(target, arch=arch)
+        assert policy.resolve_config(algorithm, device)[0]["hcu_vector_write"]
+        assert not policy.resolve_config(algorithm, device, {"hcu_vector_write": False})[0]["hcu_vector_write"]
+    other = replace(target, arch="gfx926")
+    assert not policy.resolve_config(algorithm, other)[0]["hcu_vector_write"]
+    assert policy.resolve_config(algorithm, other, opts)[0]["hcu_vector_write"]
+    if algorithm in ("csr_merge_classified_atomic", "csr_merge_smem_atomic"):
+        assert not policy.resolve_config(algorithm, target, {"hcu_atomic_scope": "sys"})[0]["hcu_vector_write"]
     with pytest.raises(ValueError):
         policy.resolve_config(algorithm, target, {"hcu_vector_write": 1})
     with pytest.raises(ValueError):
@@ -761,6 +768,7 @@ def _assert_merge_launch(monkeypatch, compiler, algorithm, dtype, accumulator, o
     assert keywords["ACC"] == accumulator and keywords["enable_fp_fusion"] is False
     assert keywords["num_warps"] == config["num_warps"]
     assert keywords["FAST"] is config["single_row_fastpath"]
+    assert keywords["HCU_VECTOR"] is config.get("hcu_vector_write", False)
     assert keywords["ATOMIC_SCOPE"] == (config["hcu_atomic_scope"] if compiler == "hcu" else "gpu")
     assert metadata["atomic_memory_scope"] == keywords["ATOMIC_SCOPE"]
     assert args[3] is vector and args[4] is output

@@ -268,7 +268,9 @@ def resolve_abc_config(alg, caps, config=None):
     desired = 2 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce", "csr_static_layout_reduce") else 4
     if hcu:
         if alg in ABC_ATOMIC_ALGORITHMS:
-            cfg["hcu_vector_write"] = False
+            # gfx936 long rows can lose contributions when the single-owner
+            # and boundary CTAs use different atomic writeback paths.
+            cfg["hcu_vector_write"] = has_gfx936_profile(caps)
         # Row-vector uses one physical wave; short-row layouts fill two waves.
         # SMEM producer and consumer remain in a bounded 128-thread CTA.
         desired = 1 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce") else 2
@@ -292,6 +294,10 @@ def resolve_abc_config(alg, caps, config=None):
     supplied = {} if config is None else config
     if not isinstance(supplied, dict):
         raise TypeError("ABC config must be a dictionary")
+    if "hcu_atomic_scope" in cfg and supplied.get("hcu_atomic_scope") == "sys":
+        # Preserve the scalar system-scope diagnostic. An explicit incompatible
+        # vector request still fails validation below.
+        cfg["hcu_vector_write"] = False
     if set(supplied) - set(cfg):
         raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
     cfg.update(supplied)
@@ -1390,7 +1396,7 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
         cfg = dict(block_nnz=256, owner_search="bounded", single_row_fastpath=True,
                    atomic_mode="boundary", num_warps=max((w for w in warps if w <= 4), default=min(warps)), num_stages=1)
         if is_hcu_caps(caps):
-            cfg["hcu_vector_write"] = False
+            cfg["hcu_vector_write"] = has_gfx936_profile(caps)
         supplied = config or {}
         if set(supplied) - set(cfg):
             raise ValueError(f"unused NNZ local config fields: {sorted(set(supplied) - set(cfg))}")
