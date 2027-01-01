@@ -47,8 +47,8 @@ def precision(dtype):
 
 @pytest.mark.parametrize("mode", ("compact", "fixed"))
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("workspace", ("minimum", 512))
-def test_nnz_precision_across_batches_and_reduction_levels(mode, dtype, workspace):
+@pytest.mark.parametrize("workspace,row_limit", [("minimum", None), (512, None), (512, 3)])
+def test_nnz_precision_across_batches_and_reduction_levels(mode, dtype, workspace, row_limit):
     compute_dtype, element_bytes, kwargs = precision(dtype)
     limit = 9 * element_bytes if workspace == "minimum" else workspace
     lengths = [0, 9, 1, 0, 63, 2, 0]
@@ -64,7 +64,7 @@ def test_nnz_precision_across_batches_and_reduction_levels(mode, dtype, workspac
     backing = torch.full((len(lengths), 2), float("nan"), dtype=compute_dtype)
     out = backing[:, ::2]
     stats = kernels.run_mixed(prepared(values, columns, offsets), rhs, out,
-                              config(mode, limit), PHASES, **kwargs)
+                              config(mode, limit), PHASES, row_limit=row_limit, **kwargs)
     expected = torch.tensor([
         values[int(offsets[i]):int(offsets[i + 1])].double().sum()
         for i in range(len(lengths))

@@ -485,10 +485,15 @@ def _hcu_rowpar_real(prepared, x, out):
         # Preserve legacy accumulation precision without materializing promoted
         # copies of A and x. Each row still reduces its segments in CSR order.
         acc = tl.float64 if prepared._baseline_compute_dtype == torch.float64 else tl.float32
-        _hcu_rowpar_real_kernel[(prepared.n_rows,)](
-            prepared.data.resolve_neg(), prepared.kernel_indices, prepared.kernel_indptr,
-            x.resolve_neg(), out, BLOCK_NNZ=prepared.block_nnz, ACC=acc,
-        )
+        step = _csr_config.hcu_row_launch_size(prepared.n_rows, 4)
+        data, vector = prepared.data.resolve_neg(), x.resolve_neg()
+        for lo in range(0, prepared.n_rows, step):
+            count = min(step, prepared.n_rows - lo)
+            # CSR offsets remain absolute. Only the row pointer and y move.
+            _hcu_rowpar_real_kernel[(count,)](
+                data, prepared.kernel_indices, prepared.kernel_indptr[lo:] if lo else prepared.kernel_indptr,
+                vector, out[lo:] if lo else out, BLOCK_NNZ=prepared.block_nnz, ACC=acc, num_warps=4,
+            )
     return out
 
 
@@ -1293,6 +1298,16 @@ def _triton_spmv_csr_impl_rowpar(prepared, x, compute_dtype, out=None):
     grid = (prepared.n_rows,)
     if not _is_complex_dtype(compute_dtype):
         y_out = y
+        if prepared.n_rows >= (1 << 24) and _csr_config.is_hcu_caps(prepared.backend_caps):
+            step = _csr_config.hcu_row_launch_size(prepared.n_rows, 4)
+            for lo in range(0, prepared.n_rows, step):
+                count = min(step, prepared.n_rows - lo)
+                _spmv_csr_real_kernel[(count,)](
+                    data_in, kernel_indices, kernel_indptr[lo:], x_in, y_out[lo:], 1, 0,
+                    n_rows=count, BLOCK_NNZ=prepared.block_nnz, MAX_SEGMENTS=prepared.max_segments,
+                    HAS_BETA=False, XPU_COMPAT=False, num_warps=4,
+                )
+            return y
         cache = getattr(prepared, "_cuda_launch", None)
         invoke = cache.bind_stage("rowpar", _spmv_csr_real_kernel, grid) if cache else _spmv_csr_real_kernel[grid]
         invoke(
@@ -2189,8 +2204,10 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
             y = out if out is not None else torch.empty(
                 execution.n_rows, dtype=execution.data.dtype, device=x.device)
         compute_dtype = getattr(torch, _csr_config.compute_dtype(alg, execution.data.dtype))
+        row_limit = (_csr_config.hcu_row_launch_size(execution.n_rows, execution.config["num_warps"])
+                     if _csr_config.is_hcu_caps(prepared.backend_caps) else None)
         stats = run_mixed(execution, vector[:, None], y[:, None], execution.config, phases,
-                          compute_dtype=compute_dtype)
+                          compute_dtype=compute_dtype, row_limit=row_limit)
         measured = phases.results()
         if timing:
             measured["process_gpu_ms"] += process_ms or 0.0

@@ -87,7 +87,9 @@ def test_hcu_raw_and_validated_ratios(status, vendor, acc, ms, raw, verified):
 
 
 @pytest.mark.parametrize("bad_last", [False, True])
-def test_hcu_batch20_checks_final_output_without_replay(bad_last):
+@pytest.mark.parametrize("init", ["nan", "zero"])
+def test_hcu_batch20_checks_final_output_without_replay(bad_last, init, monkeypatch):
+    monkeypatch.setenv("FLAGSPARSE_HCU_BATCH20_INIT", init)
     from contextlib import nullcontext
     from types import SimpleNamespace
     events = []
@@ -127,6 +129,8 @@ def test_hcu_batch20_checks_final_output_without_replay(bad_last):
 
     def solve(p, rhs, *, out):
         assert p is plan and rhs is x
+        if "solve" not in events:
+            assert (out.value == 0) == (init == "zero")
         events.append("solve")
         out.value = -1 if bad_last and events.count("solve") == 25 else 1
         return out
@@ -136,13 +140,16 @@ def test_hcu_batch20_checks_final_output_without_replay(bad_last):
     assert events == (["sync", "prepare", "sync", "event", "event"] + ["solve"] * 5
                       + ["sync", "record"] + ["solve"] * 20 + ["record", "wait"])
     assert (result.value != 1) == bad_last
+    assert fields["batch20_output_init"] == init
     assert fields["solve_ms"] == fields["ms"] == .25
     assert fields["solve_batch_ms"] == 5 and fields["preprocess_ms"] >= 0
     assert fields["solve_gflops"] == pytest.approx(.0008)
 
 
 @pytest.mark.parametrize("batch20", [False, True])
-def test_hcu_worker_reports_separate_prepare_and_solve(monkeypatch, tmp_path, batch20):
+@pytest.mark.parametrize("init", ["nan", "zero"])
+def test_hcu_worker_reports_separate_prepare_and_solve(monkeypatch, tmp_path, batch20, init):
+    monkeypatch.setenv("FLAGSPARSE_HCU_BATCH20_INIT", init)
     import json
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
@@ -154,7 +161,8 @@ def test_hcu_worker_reports_separate_prepare_and_solve(monkeypatch, tmp_path, ba
     accel = NS(current_stream=lambda: stream, set_device=lambda _: None, Event=lambda **kw: event)
     x = NS(dtype="float64", numel=lambda: 100)
     x.to = lambda *a: x
-    out = NS(dtype=x.dtype, fill_=lambda v: None)
+    fills = []
+    out = NS(dtype=x.dtype, fill_=fills.append)
     out.cpu = lambda: out
     payload = dict(backend="rocm", fmt="csr", matrix=False, op_a="non", op_b="non", shape=(1, 1),
                    rhs=x, arrays=(x, x, x), golden=x, output_shape=(1,), output_stride=(1,),
@@ -192,6 +200,10 @@ def test_hcu_worker_reports_separate_prepare_and_solve(monkeypatch, tmp_path, ba
     worker["_isolated_benchmark_worker"](None, response)
     row = json.loads(response.read_text())
     assert row["vendor_status"] == "FAIL"  # Accuracy failures must retain both times.
+    assert len(fills) == int(batch20)
+    if batch20:
+        assert row["vendor_batch20_output_init"] == init
+        assert (fills[0] == 0) == (init == "zero")
     assert row["vendor_preprocess_ms"] == row["vendor_prepare_wall_ms"] == 125
     assert row["vendor_solve_ms"] == row["vendor_ms"] == (0.25 if batch20 else 0.5)
     if batch20:

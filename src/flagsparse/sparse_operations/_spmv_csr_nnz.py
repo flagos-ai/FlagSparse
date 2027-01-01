@@ -166,7 +166,8 @@ def run_cuda_tile(prepared, x, out, timing, phase, *, cuda_output_only=False):
     return out
 
 
-def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32, cuda_output_only=False):
+def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32, cuda_output_only=False,
+                     row_limit=None):
     """Fixed-capacity boundary tree; all execution data is local to this run."""
     block, panel = config["block_nnz"], config.get("block_n", 1)
     limit, reduction = config["workspace_bytes"], config["reduce_block_size"]
@@ -184,7 +185,8 @@ def _run_mixed_fixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.
     if not m or not n:
         return stats
     panels_per_wave = min(4, triton.cdiv(n, panel), max(1, limit // minimum_workspace))
-    row_wave = max(1, min(m, (limit - 8 * compute_bytes * panel) // (compute_bytes * panel * panels_per_wave),
+    row_wave = max(1, min(m if row_limit is None else min(m, row_limit),
+                          (limit - 8 * compute_bytes * panel) // (compute_bytes * panel * panels_per_wave),
                           limit // (4 * compute_bytes * panel * panels_per_wave)))
     launch = dict(num_warps=config["num_warps"], num_stages=1)
     for row_first in range(0, m, row_wave):
@@ -303,7 +305,8 @@ def _mixed_boundary_finish(Input, Rows, C, ROW_FIRST, WIDTH: tl.constexpr):
     tl.store(address, tl.load(address) + tl.load(Input + group * WIDTH + col))
 
 
-def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32, cuda_output_only=False):
+def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32, cuda_output_only=False,
+              row_limit=None):
     """Per-call native CSR NNZ tiles with explicit boundary-reduction precision.
 
     Numeric workspace includes the row-wave accumulator and simultaneous partial,
@@ -315,7 +318,7 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
     compute_bytes = _mixed_compute_bytes(compute_dtype)
     if config.get("plan_mode", "compact") == "fixed":
         return _run_mixed_fixed(prepared, rhs, out, config, phases, compute_dtype=compute_dtype,
-                                cuda_output_only=cuda_output_only)
+                                cuda_output_only=cuda_output_only, row_limit=row_limit)
     block = config["block_nnz"]
     panel = config.get("block_n", 1)
     limit = config["workspace_bytes"]
@@ -329,7 +332,7 @@ def run_mixed(prepared, rhs, out, config, phases, *, compute_dtype=torch.float32
         plan_mode="compact", boundary_record_count=0, reduction_levels=0,
         tile_batches=0, workspace_peak_bytes=0, descriptor_peak_bytes=0,
         nnz_tile_count=triton.cdiv(nnz, block), plan_builds=1)
-    row_wave = max(1, min(m, limit // (4 * compute_bytes * panel),
+    row_wave = max(1, min(m if row_limit is None else min(m, row_limit), limit // (4 * compute_bytes * panel),
                           (limit - 8 * compute_bytes * panel) // (compute_bytes * panel)))
     for column in range(0, n, panel):
         width = min(panel, n - column)

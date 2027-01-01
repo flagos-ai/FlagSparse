@@ -470,10 +470,18 @@ def _nnz_local_write(Y, ROW, RE, IM, MASK, FULL, YS,
 
 
 @triton.jit
+def _hcu_single_owner_write(Y, ROW, RE, IM, FULL, YS, COMPLEX: tl.constexpr, BOUNDARY: tl.constexpr):
+    # Match the vector fragment writeback even when this entire CTA reduced
+    # to one row. Exactly one lane owns the sum. Never add zeros to neighbours.
+    lane = tl.arange(0, 64)
+    _nnz_local_write(Y, ROW + lane, RE, IM, lane == 0, FULL, YS, COMPLEX, BOUNDARY)
+
+
+@triton.jit
 def nnz_local_reduce_atomic_kernel(A, I, P, X, Y, M, NNZ, XS, YS,
                                    T: tl.constexpr, ACC: tl.constexpr,
                                    COMPLEX: tl.constexpr, BOUNDED: tl.constexpr,
-                                   FAST: tl.constexpr, BOUNDARY: tl.constexpr):
+                                   FAST: tl.constexpr, BOUNDARY: tl.constexpr, HCU_VECTOR: tl.constexpr):
     begin = tl.program_id(0).to(tl.int64) * T
     end = tl.minimum(begin + T, NNZ)
     lane = tl.arange(0, T).to(tl.int64)
@@ -491,9 +499,12 @@ def nnz_local_reduce_atomic_kernel(A, I, P, X, Y, M, NNZ, XS, YS,
         # same name (Triton 3.6 rejects that even when they are branch-local).
         single_start = tl.load(P + first).to(tl.int64)
         single_stop = tl.load(P + first + 1).to(tl.int64)
-        _nnz_local_write(Y, first, tl.sum(re, 0), tl.sum(im, 0),
-                         tl.full((), True, tl.int1), (single_start >= begin) & (single_stop <= end),
-                         YS, COMPLEX, BOUNDARY)
+        full = (single_start >= begin) & (single_stop <= end)
+        if HCU_VECTOR:
+            _hcu_single_owner_write(Y, first, tl.sum(re, 0), tl.sum(im, 0), full, YS, COMPLEX, BOUNDARY)
+        else:
+            _nnz_local_write(Y, first, tl.sum(re, 0), tl.sum(im, 0),
+                             tl.full((), True, tl.int1), full, YS, COMPLEX, BOUNDARY)
     else:
         if BOUNDED:
             row = _nnz_local_owner(P, pos, valid, first, last, T)
@@ -754,6 +765,7 @@ def run_nnz_local_reduce(prepared, x, out, timing, phase, *, cuda_output_only=Fa
                 T=cfg["block_nnz"], ACC=tl.float64 if component == torch.float64 else tl.float32,
                 COMPLEX=complex_input, BOUNDED=cfg["owner_search"] == "bounded",
                 FAST=cfg["single_row_fastpath"], BOUNDARY=cfg["atomic_mode"] == "boundary",
+                HCU_VECTOR=cfg.get("hcu_vector_write", False),
                 num_warps=cfg["num_warps"], num_stages=1, enable_fp_fusion=False)
         if target is not y:
             y.copy_(target)
@@ -3230,7 +3242,7 @@ def abc_rowwindow_smem_kernel(A, I, P, X, Y, M, XS, YS,
 @triton.jit
 def abc_flat_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
                          T: tl.constexpr, R: tl.constexpr, V: tl.constexpr,
-                         COMPLEX: tl.constexpr, ACC: tl.constexpr):
+                         COMPLEX: tl.constexpr, ACC: tl.constexpr, HCU_VECTOR: tl.constexpr):
     b = tl.program_id(0).to(tl.int64) * T
     e = tl.minimum(b + T, Z)
     edges = tl.where(tl.arange(0, 2) == 0, b, e - 1)
@@ -3239,7 +3251,10 @@ def abc_flat_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
     tile = tl.arange(0, T).to(tl.int64)
     pr, pi = _short_row_product(A, I, X, b + tile, b + tile < e, XS, COMPLEX, ACC)
     if first == last:
-        _nnz_local_write(Y, first, tl.sum(pr, 0), tl.sum(pi, 0), True, False, YS, COMPLEX, False)
+        if HCU_VECTOR:
+            _hcu_single_owner_write(Y, first, tl.sum(pr, 0), tl.sum(pi, 0), False, YS, COMPLEX, False)
+        else:
+            _nnz_local_write(Y, first, tl.sum(pr, 0), tl.sum(pi, 0), True, False, YS, COMPLEX, False)
     else:
         sr = _abc_allocate(T, ACC)
         if COMPLEX:
@@ -3326,7 +3341,8 @@ def _abc_event_consume(P, Y, PR, PI, PB, START, M, Z, YS,
 def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
                                 C: tl.constexpr, L: tl.constexpr, FAST: tl.constexpr,
                                 HCU_FRAGMENT_ATOMICS: tl.constexpr,
-                                COMPLEX: tl.constexpr, ACC: tl.constexpr, ATOMIC_SCOPE: tl.constexpr):
+                                COMPLEX: tl.constexpr, ACC: tl.constexpr, ATOMIC_SCOPE: tl.constexpr,
+                                HCU_VECTOR: tl.constexpr):
     Q: tl.constexpr = C * L
     # Dynamic branches must not reuse scalar names for strip/boundary tensors.
     program_start = tl.program_id(0).to(tl.int64) * Q
@@ -3347,8 +3363,12 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
         if one:
             fast_row_begin = tl.load(P + fast_owner).to(tl.int64)
             fast_row_end = tl.load(P + fast_owner + 1).to(tl.int64)
-            _abc_merge_write(Y, fast_owner, tl.sum(pr, 0), tl.sum(pi, 0), True,
-                             (fast_row_begin >= pb) & (fast_row_end <= pe), YS, COMPLEX, True, ATOMIC_SCOPE)
+            fast_full = (fast_row_begin >= pb) & (fast_row_end <= pe)
+            if HCU_VECTOR:
+                _hcu_single_owner_write(Y, fast_owner, tl.sum(pr, 0), tl.sum(pi, 0), fast_full, YS, COMPLEX, True)
+            else:
+                _abc_merge_write(Y, fast_owner, tl.sum(pr, 0), tl.sum(pi, 0), True,
+                                 fast_full, YS, COMPLEX, True, ATOMIC_SCOPE)
         else:
             diagonal = tl.minimum(program_start + tl.arange(0, C).to(tl.int64) * L, total)
             row, p = _merge_event_corank(P, diagonal, M, Z, C)
@@ -3421,7 +3441,8 @@ def abc_merge_classified_kernel(A, I, P, X, Y, M, Z, XS, YS,
 @triton.jit
 def abc_merge_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
                           C: tl.constexpr, L: tl.constexpr, FAST: tl.constexpr,
-                          COMPLEX: tl.constexpr, ACC: tl.constexpr, ATOMIC_SCOPE: tl.constexpr):
+                          COMPLEX: tl.constexpr, ACC: tl.constexpr, ATOMIC_SCOPE: tl.constexpr,
+                          HCU_VECTOR: tl.constexpr):
     Q: tl.constexpr = C * L
     start = tl.program_id(0).to(tl.int64) * Q
     total = tl.cast(M, tl.int64) + tl.cast(Z, tl.int64)
@@ -3439,7 +3460,10 @@ def abc_merge_smem_kernel(A, I, P, X, Y, M, Z, XS, YS,
             owner = tl.min(own, 0)
             one = owner == tl.max(own, 0)
         if one:
-            _abc_merge_write(Y, owner, tl.sum(pr, 0), tl.sum(pi, 0), True, False, YS, COMPLEX, False, ATOMIC_SCOPE)
+            if HCU_VECTOR:
+                _hcu_single_owner_write(Y, owner, tl.sum(pr, 0), tl.sum(pi, 0), False, YS, COMPLEX, False)
+            else:
+                _abc_merge_write(Y, owner, tl.sum(pr, 0), tl.sum(pi, 0), True, False, YS, COMPLEX, False, ATOMIC_SCOPE)
         else:
             sr = _abc_allocate(Q, ACC)
             tl.store(_abc_tle.gpu.local_ptr(sr, [lane]), pr)
@@ -4203,7 +4227,8 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_outp
                 grid = (triton.cdiv(z, cfg["block_nnz"]),)
                 invoke = cuda_launch.bind_stage("flat", abc_flat_smem_kernel, grid) if cuda_launch else abc_flat_smem_kernel[grid]
                 invoke(
-                    *args, m, z, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"], **launch)
+                    *args, m, z, xs, ys, T=cfg["block_nnz"], R=cfg["rows_per_group"], V=cfg["lanes_per_row"],
+                    HCU_VECTOR=cfg.get("hcu_vector_write", False), **launch)
             elif alg == "csr_merge_classified_atomic":
                 q = cfg["strips_per_program"] * cfg["events_per_strip"]
                 grid = (triton.cdiv(m + z, q),)
@@ -4213,7 +4238,8 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_outp
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"],
                     HCU_FRAGMENT_ATOMICS=(policy.is_hcu_caps(prepared.backend_caps)
                                           and cfg["hcu_fragment_merge"] == "strip_atomics"),
-                    ATOMIC_SCOPE=cfg.get("hcu_atomic_scope", "gpu"), **launch)
+                    ATOMIC_SCOPE=cfg.get("hcu_atomic_scope", "gpu"), HCU_VECTOR=cfg.get("hcu_vector_write", False),
+                    **launch)
             elif alg == "csr_merge_smem_atomic":
                 q = cfg["strips_per_program"] * cfg["events_per_strip"]
                 grid = (triton.cdiv(m + z, q),)
@@ -4221,7 +4247,8 @@ def run_abc(prepared, x, out, timing, phase, *, hcu_output_only=False, cuda_outp
                           else abc_merge_smem_kernel[grid])
                 invoke(*args, m, z, xs, ys,
                     C=cfg["strips_per_program"], L=cfg["events_per_strip"], FAST=cfg["single_row_fastpath"],
-                    ATOMIC_SCOPE=cfg.get("hcu_atomic_scope", "gpu"), **launch)
+                    ATOMIC_SCOPE=cfg.get("hcu_atomic_scope", "gpu"), HCU_VECTOR=cfg.get("hcu_vector_write", False),
+                    **launch)
             elif alg == "csr_vector_layout_reduce":
                 invoke = (cuda_launch.bind(abc_vector_layout_kernel, (m,)) if cuda_launch
                           else abc_vector_layout_kernel[(m,)])

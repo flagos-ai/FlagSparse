@@ -312,3 +312,10 @@ tests/test_spmv_csr.py tests/data --alg compare --warmup 5 --iters 20
 Regular 和 Mixed 的 Native、Batch20 都单列 `preprocess_ms` 与 `solve_ms`。hipSPARSE 隔离进程使用对应的 `vendor_preprocess_ms` 与 `vendor_solve_ms`。预处理采用同步墙钟，包含建立计划和实际启用的分析。厂商进程启动、动态库查找与加载、上传输入、公共输出分配在计时外。每轮都需要的清零、工作区操作和边界合并仍计入求解。
 
 旧版 hipSPARSE CSR SpMV 只建立描述符、查询和分配工作区。现按 [QiWu HIP 适配器](https://github.com/QiWu-NCIC/QiWu-KernelPerf/blob/00ce6d7a3c2c11a0194f031e628e10f21d19c851/KernelPerf/submissions/spmv/cusparse/adapter.cu#L235-L291) 在接口存在时调用一次 `hipsparseSpMV_preprocess`。检查 `vendor_preprocess_status`。取值 `called` 表示已调用成功，`symbol_missing` 表示只准备描述符和工作区，`failed` 表示调用返回错误，保留原生错误码。不要将旧结果与启用分析后的新基线混算。
+
+### 2027-01-01 HCU CSR Non 全量中断、超大网格与长行写回
+
+- 现场为 gfx936 wave64，FlagTree 0.7.1a1+hcu3.6。两张历史挂起矩阵的 24 条防卡死对照均通过。GPU 1 的五矩阵 Mixed Native 进程运行 3600.42 秒被 timeout 终止，已写 710/1420 条，最后进度为 wikipedia-20070206 的 legacy_rowpar、BF16 输出、wall_samples。进度记录中的初始 ERROR 在 emit 前不代表已抛出异常。外层等待另一卡结束后才显示异常。大矩阵按单矩阵单精度拆分，进程和 CSV 独立记账。限时基于子任务，避免整批丢失。不要用旧 .ok 跳过修改过的路径。
+- Spielman_k400 有 21,413,602 行。四个 wave 对应每个程序 256 个线程。HIP 单维工作项必须小于 2^32。rowpar 的一行一个程序及 NNZ 低精度 16,777,216 行的输出批次触发 Code 9。HCU 的 legacy_rowpar 和 csr_row_dynamic_reduce 分批移动行指针与输出，数值和列索引保留绝对基址。csr_nnz_tile_reduce 在已有 fixed/compact 行分批上增加启动上限。复验所有六种精度并保存完整 CSV。
+- 四个原子累加算法的 1,224 条逐行失败都涉及至少横跨三个程序的首错行。离线 gfx936 编译显示单行分支使用 global_atomic_cmpswap，全行以外的片段使用 buffer_atomic_add。显式配置 `{"hcu_vector_write":true}` 让单行分支也采用单个有效 lane 的向量写回，维持 gpu 作用域和原累加精度。仅允许 HCU，默认关闭。离线指令变化无法证明实机因果，需比较 test_spmv_csr_hcu_long_row_writes 两种配置和 12month1、as-Skitter 等真实矩阵逐行错误。保留原默认，不能仅凭 allclose 失败或一次 PASS 判定。
+- hipSPARSE 300001 的 Batch20 有非有限输出，专项复验中 Native 同输入通过。默认仍用 NaN 初始化，`FLAGSPARSE_HCU_BATCH20_INIT=zero` 仅作独立对照，两边同步改变初始值，CSV 标记 batch20_output_init 及 vendor_batch20_output_init。禁止用零初值结果覆盖严格结果。

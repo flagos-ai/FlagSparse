@@ -424,6 +424,95 @@ def hcu_caps(**overrides):
                    shared_memory_per_block=65536, multiprocessor_count=104, **overrides)
 
 
+@pytest.mark.parametrize("warps", [1, 2, 4, 8])
+def test_hcu_large_row_grid(warps):
+    limit = (1 << 32) // (64 * warps)
+    for rows in (0, 1, limit - 1, limit, limit + 1, 21413602):
+        step = policy.hcu_row_launch_size(rows, warps)
+        assert step == min(rows, limit - 1)
+        assert step * warps * 64 < 2**32
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+def test_hcu_rowpar_launch_offsets(dynamic):
+    import numpy as np
+    from tests.ci.test_hip_benchmark_metrics import load_functions
+
+    rows = 21413602
+    # Virtual views avoid allocating the 21M-row matrix.
+    class View:
+        dtype = "float64"
+        device = "hcu"
+        def __init__(self, offset=0):
+            self.offset = offset
+        def __getitem__(self, item):
+            return View(item.start)
+        def resolve_neg(self):
+            return self
+    launches = []
+    class Kernel:
+        def __getitem__(self, grid):
+            def invoke(data, indices, ptr, x, out, *args, **kw):
+                assert grid[0] * 64 * kw["num_warps"] < 2**32
+                assert ptr.offset == out.offset and data is a and x is rhs
+                launches.append((ptr.offset, grid[0]))
+            return invoke
+    a, rhs, out = View(), View(), View()
+    p = SimpleNamespace(n_rows=rows, data=a, kernel_indices=View(), kernel_indptr=View(),
+                        block_nnz=256, max_segments=1, _baseline_compute_dtype="float64", backend_caps=hcu_caps())
+    name = "_hcu_rowpar_real" if dynamic else "_triton_spmv_csr_impl_rowpar"
+    api = load_functions("src/flagsparse/sparse_operations/spmv_csr.py", [name],
+                         _csr_config=policy, torch=np, tl=np, _hcu_rowpar_real_kernel=Kernel(),
+                         _spmv_csr_real_kernel=Kernel(), _is_complex_dtype=lambda d: False,
+                         _is_xpu_runtime=lambda: False, _get_spmv_baseline_data=lambda p: ("float64", a))
+    assert (api[name](p, rhs, out) if dynamic else api[name](p, rhs, "float64", out)) is out
+    assert launches == [(0, 16777215), (16777215, rows - 16777215)]
+
+
+@pytest.mark.parametrize("mode", ["compact", "fixed"])
+def test_hcu_nnz_output_row_batches(mode):
+    from contextlib import nullcontext
+    from tests.ci.test_hip_benchmark_metrics import load_functions
+
+    torch = pytest.importorskip("torch")
+    observed = []
+
+    class Output:
+        def __getitem__(self, grid):
+            def launch(acc, ptr, out, first, end, *args, **kw):
+                assert grid == (end - first,) and acc.shape[0] == grid[0]
+                observed.append((first, end))
+                out[first:end] = acc
+            return launch
+
+    ns = load_functions("src/flagsparse/sparse_operations/_spmv_csr_nnz.py",
+                        ["_mixed_compute_bytes", "_tile_stage", "_run_mixed_fixed", "run_mixed"],
+                        torch=torch, triton=SimpleNamespace(cdiv=lambda n, d: (n+d-1)//d),
+                        _mixed_nnz_output=Output())
+    p = SimpleNamespace(data=torch.empty(0), kernel_indptr=torch.zeros(8, dtype=torch.int32))
+    cfg = dict(plan_mode=mode, block_nnz=128, reduce_block_size=256, workspace_bytes=4096, num_warps=4)
+    out = torch.full((7, 1), float("nan"))
+    ns["run_mixed"](p, torch.ones(1, 1), out, cfg, SimpleNamespace(measure=lambda label: nullcontext()),
+                    row_limit=3)
+    assert observed == [(0, 3), (3, 6), (6, 7)]
+    assert torch.equal(out, torch.zeros_like(out))
+
+
+@pytest.mark.parametrize("algorithm", ["csr_nnz_local_reduce_atomic", *policy.ABC_ATOMIC_ALGORITHMS])
+def test_hcu_vector_write_experiment(algorithm):
+    target = hcu_caps()
+    opts = {"hcu_vector_write": True}
+    assert not policy.resolve_config(algorithm, target)[0]["hcu_vector_write"]
+    assert policy.resolve_config(algorithm, target, opts)[0]["hcu_vector_write"]
+    with pytest.raises(ValueError):
+        policy.resolve_config(algorithm, target, {"hcu_vector_write": 1})
+    with pytest.raises(ValueError):
+        policy.resolve_config(algorithm, target, dict(opts, hcu_atomic_scope="sys"))
+    with pytest.raises(ValueError):
+        policy.resolve_config(algorithm, replace(target, backend="cuda", target="cuda",
+                                                compiler_backend="nvidia", subgroup_width=32), opts)
+
+
 @pytest.mark.parametrize("algorithm", policy.ALPHA_ALGORITHMS)
 def test_hcu_alpha_defaults_preserve_thread_budget_and_cuda_profile(algorithm):
     target = hcu_caps()
@@ -1367,7 +1456,7 @@ def test_hcu_row_tile_bound_only_on_named_variant():
 def _numpy_classified_kernel():
     Language, Pointer = _numpy_kernel_language()
 
-    names = {"abc_merge_classified_kernel", "_csr_direct_store", "_nnz_local_owner",
+    names = {"abc_merge_classified_kernel", "_csr_direct_store", "_nnz_local_owner", "_hcu_single_owner_write",
              "_nnz_local_write", "_abc_merge_write", "_short_row_product", "_merge_event_corank", "_merge_event_scan"}
     namespace = _merge_kernel_functions(names, {"tl": Language})
     return namespace["abc_merge_classified_kernel"], Language, Pointer
@@ -1463,7 +1552,8 @@ def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dty
         assert expected[35] == 7 / 128
     tile = strips * events
     grid = range((len(lengths) + len(data) + tile - 1) // tile)
-    for hcu in (False, True):
+    for hcu, vector_write in ([(False, False), (True, False)] +
+                              ([(False, True)] if atomic_scope == "gpu" and fast else [])):
         backing = np.full(len(lengths) * 3, 777, dtype=dtype)
         backing[::3] = 0
         language.writes, language.scan_calls, language.forbid_scan = [], 0, hcu
@@ -1475,7 +1565,7 @@ def test_classified_actual_kernel_preserves_fragments_without_hcu_scan(case, dty
             language.pid = pid
             kernel(pointer(arrays[0]), pointer(columns), pointer(indptr), pointer(arrays[1]),
                    pointer(arrays[2]), len(lengths), len(data), 3, 3,
-                   strips, events, fast, hcu, complex_input, accumulator, atomic_scope)
+                   strips, events, fast, hcu, complex_input, accumulator, atomic_scope, vector_write)
         np.testing.assert_array_equal(backing[::3], expected)
         assert np.all(backing[1::3] == 777) and np.all(backing[2::3] == 777)
         direct = [offset for _, offset, atomic in language.writes if not atomic]

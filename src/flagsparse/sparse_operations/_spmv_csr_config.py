@@ -267,6 +267,8 @@ def resolve_abc_config(alg, caps, config=None):
         raise BackendCapabilityUnavailable("no legal ABC launch")
     desired = 2 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce", "csr_static_layout_reduce") else 4
     if hcu:
+        if alg in ABC_ATOMIC_ALGORITHMS:
+            cfg["hcu_vector_write"] = False
         # Row-vector uses one physical wave; short-row layouts fill two waves.
         # SMEM producer and consumer remain in a bounded 128-thread CTA.
         desired = 1 if alg in ("csr_aligned_vector_reduce", "csr_vector_layout_reduce") else 2
@@ -294,9 +296,9 @@ def resolve_abc_config(alg, caps, config=None):
         raise ValueError(f"unused {alg} config fields: {sorted(set(supplied) - set(cfg))}")
     cfg.update(supplied)
     for key, value in cfg.items():
-        if key == "single_row_fastpath":
+        if key in ("single_row_fastpath", "hcu_vector_write"):
             if type(value) is not bool:
-                raise ValueError("single_row_fastpath must be boolean")
+                raise ValueError(f"{key} must be boolean")
         elif key == "layout_mode":
             if value not in ("compiler", "explicit"):
                 raise ValueError("invalid layout_mode")
@@ -308,6 +310,8 @@ def resolve_abc_config(alg, caps, config=None):
                 raise ValueError("invalid hcu_atomic_scope")
         elif type(value) is not int:
             raise ValueError(f"{key} must be an integer")
+    if cfg.get("hcu_vector_write") and cfg.get("hcu_atomic_scope", "gpu") != "gpu":
+        raise ValueError("hcu_vector_write requires gpu atomic scope")
     for key, candidates in abc_config_candidates(alg).items():
         if cfg[key] not in candidates:
             raise ValueError(f"invalid {alg} {key}: {cfg[key]}")
@@ -344,6 +348,11 @@ class BackendCaps:
 def is_hcu_caps(caps):
     return (caps.backend == "rocm" and caps.target == "hip" and caps.subgroup_width == 64
             and getattr(caps, "compiler_backend", "unknown") == "hcu")
+
+
+def hcu_row_launch_size(rows, num_warps):
+    """HIP requires gridDim.x * blockDim.x < 2**32. HCU uses wave64."""
+    return min(rows, ((1 << 32) - 1) // (64 * num_warps))
 
 
 def hcu_graph_skip_reason(alg, transpose):
@@ -1380,6 +1389,8 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
             raise BackendCapabilityUnavailable("no legal NNZ local reduction launch")
         cfg = dict(block_nnz=256, owner_search="bounded", single_row_fastpath=True,
                    atomic_mode="boundary", num_warps=max((w for w in warps if w <= 4), default=min(warps)), num_stages=1)
+        if is_hcu_caps(caps):
+            cfg["hcu_vector_write"] = False
         supplied = config or {}
         if set(supplied) - set(cfg):
             raise ValueError(f"unused NNZ local config fields: {sorted(set(supplied) - set(cfg))}")
@@ -1387,6 +1398,7 @@ def resolve_config(alg, caps, config=None, *, return_rejections=False, mean_row_
         if (any(type(cfg[k]) is not int for k in ("block_nnz", "num_warps", "num_stages")) or
                 cfg["block_nnz"] not in (128, 256, 512, 1024) or cfg["num_warps"] not in warps or
                 cfg["num_stages"] != 1 or type(cfg["single_row_fastpath"]) is not bool or
+                type(cfg.get("hcu_vector_write", False)) is not bool or
                 cfg["owner_search"] not in ("bounded", "full") or cfg["atomic_mode"] not in ("boundary", "all")):
             raise ValueError("invalid NNZ local reduction configuration")
         result = (cfg, "explicit" if supplied else "nnz-local-conservative-v1")

@@ -889,7 +889,12 @@ def _isolated_benchmark_worker(request, response):
             stage = "vendor_library_load"
             hcu_library = _load_generic_library(True)
             if batch20:
-                out.fill_(float("nan"))
+                from os import getenv
+                init = getenv("FLAGSPARSE_HCU_BATCH20_INIT", "nan")
+                if init not in ("nan", "zero"):
+                    raise ValueError("FLAGSPARSE_HCU_BATCH20_INIT must be nan or zero")
+                result["vendor_batch20_output_init"] = init
+                out.fill_(float("nan") if init == "nan" else 0.)
             stream = torch.cuda.current_stream()
             stream.synchronize()
             stage = "vendor_prepare"

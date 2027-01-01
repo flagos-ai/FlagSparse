@@ -2932,11 +2932,42 @@ def _hcu_merge_writeback_probe(A, I, P, X, Y, M, Z, XS, YS,
         if ALG == "csr_merge_classified_atomic":
             _hcu_probe_kernels.abc_merge_classified_kernel(
                 A, I, P, X, target, M, Z, XS, YS,
-                64, 2, True, False, False, tl.float64, SCOPE)
+                64, 2, True, False, False, tl.float64, SCOPE, False)
         else:
             _hcu_probe_kernels.abc_merge_smem_kernel(
                 A, I, P, X, target, M, Z, XS, YS,
-                64, 2, True, False, tl.float64, SCOPE)
+                64, 2, True, False, tl.float64, SCOPE, False)
+
+
+@pytest.mark.spmv_csr
+@pytest.mark.parametrize("alg", ["csr_nnz_local_reduce_atomic", "csr_merge_classified_atomic",
+                                 "csr_flat_smem_atomic", "csr_merge_smem_atomic"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("vector_write", [False, True], ids=["original", "vector"])
+def test_spmv_csr_hcu_long_row_writes(alg, dtype, vector_write):
+    """Exercise mixed and single-owner CTAs on the same row with exact binary sums."""
+    if not spmv_mod._csr_config.is_hcu_caps(spmv_mod._spmv_backend_caps(accelerator_device())):
+        pytest.skip("requires HCU")
+    from tests.pytest.param_shapes import QUICK_MODE
+
+    lengths = [1, 1025, 0, 511, 256, 257, 0] * (4 if QUICK_MODE else 512) + [65537]
+    a, i, p, x, shape = _native_case(lengths, dtype, torch.int32, torch.int32, n=19)
+    a.fill_(1 / 16)
+    x.fill_(1 / 8)
+    expected = torch.tensor(lengths, device=x.device, dtype=torch.float64) / 128
+    # Keep the final store wide enough to see even a single missing partial.
+    expected = expected.to(torch.float64 if dtype == torch.float64 else torch.float32)
+    plan = _new_prepared(a, i, p, shape, alg, config={"hcu_vector_write": vector_write})
+    assert plan.config["hcu_vector_write"] is vector_write
+    out = torch.empty_like(expected)
+    errors = []
+    for j in range(2 if QUICK_MODE else 16):
+        x.neg_()
+        out.fill_(float("nan"))
+        actual = spmv_mod.flagsparse_spmv_csr_run(plan, x, out=out)
+        match = actual == (-expected if j % 2 == 0 else expected)
+        errors.append(int((~match).sum().item()))
+    assert not any(errors), (alg, dtype, vector_write, errors)
 
 
 @pytest.mark.spmv_csr

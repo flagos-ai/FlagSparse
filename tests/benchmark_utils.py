@@ -1172,7 +1172,7 @@ def hcu_csr_comparison(row):
                 comparison_reason=reason)
 
 
-HCU_BATCH_FIELDS = ("preprocess_ms", "solve_batch_ms", "solve_ms", "solve_gflops",
+HCU_BATCH_FIELDS = ("preprocess_ms", "solve_batch_ms", "solve_ms", "solve_gflops", "batch20_output_init",
                     "event_pairs", "warmup_calls", "solve_calls")
 
 
@@ -1227,8 +1227,12 @@ def _hcu_batch20_fp32_compute(prepared, policy, kernels):
 
 def hcu_batch20_route(prepare, run, arrays, shape, rhs, output_dtype, alg, config):
     """HCU CSR Non only. Upload, reference and fixed output are outside P."""
+    from os import getenv
+    init = getenv("FLAGSPARSE_HCU_BATCH20_INIT", "nan")
+    if init not in ("nan", "zero"):
+        raise ValueError("FLAGSPARSE_HCU_BATCH20_INIT must be nan or zero")
     with torch.cuda.device(rhs.device):
-        out = torch.full((shape[0],), float("nan"), dtype=output_dtype, device=rhs.device)
+        out = torch.full((shape[0],), float("nan") if init == "nan" else 0., dtype=output_dtype, device=rhs.device)
         prepared, prep_ms = hcu_csr_prepare(prepare, arrays, shape, "non", alg, config,
                                            torch.cuda.current_stream())
         value, batch_ms = hcu_batch20_solve(lambda: run(prepared, rhs, out=out), torch.cuda)
@@ -1236,6 +1240,7 @@ def hcu_batch20_route(prepare, run, arrays, shape, rhs, output_dtype, alg, confi
             raise RuntimeError("Batch20 requires the supplied output buffer")
         # No return_meta launch. The benchmark validates this exact buffer.
         fields = hcu_batch20_fields(prep_ms, batch_ms, arrays[0].numel())
+        fields["batch20_output_init"] = init
         ms = fields["solve_ms"]
         meta = dict(prepared.compiler_environment)
         meta.update(alg=prepared.alg, alg_requested=prepared.alg_requested, alg_resolved=prepared.alg,
